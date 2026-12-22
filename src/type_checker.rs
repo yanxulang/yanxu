@@ -64,8 +64,11 @@ enum StaticType {
     List(Box<TypeSet>),
     Tuple(Vec<TypeSet>),
     Map(Box<TypeSet>, Box<TypeSet>),
+    Iterator(Box<TypeSet>),
+    Iterable(Box<TypeSet>),
     Function(Vec<TypeSet>, Box<TypeSet>),
     Task(Box<TypeSet>),
+    TypeVar(&'static str),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -102,6 +105,14 @@ impl TypeSet {
         }
     }
 
+    fn is_any(&self) -> bool {
+        self.variants.iter().any(|ty| matches!(ty, StaticType::Any))
+    }
+
+    fn type_var(name: &'static str) -> Self {
+        Self::single(StaticType::TypeVar(name))
+    }
+
     fn single(ty: StaticType) -> Self {
         Self { variants: vec![ty] }
     }
@@ -134,12 +145,14 @@ impl TypeSet {
 
     fn contains(&self, name: &str) -> bool {
         self.variants.iter().any(|ty| match ty {
-            StaticType::Any => true,
+            StaticType::Any | StaticType::TypeVar(_) => true,
             StaticType::Named(NamedType::Builtin(actual)) => actual == name,
             StaticType::Named(NamedType::Declared(_)) => false,
             StaticType::List(_) => name == "列",
             StaticType::Tuple(_) => name == "元",
             StaticType::Map(_, _) => name == "典",
+            StaticType::Iterator(_) => name == "遍器",
+            StaticType::Iterable(_) => matches!(name, "列" | "元" | "典" | "文" | "遍器"),
             StaticType::Function(_, _) => name == "法",
             StaticType::Task(_) => name == "任务",
         })
@@ -158,29 +171,8 @@ impl TypeSet {
     fn iterable_element(&self) -> Option<Self> {
         let mut elements = Vec::new();
         for ty in &self.variants {
-            match ty {
-                StaticType::Any => elements.push(Self::any()),
-                StaticType::List(element) => elements.push(element.as_ref().clone()),
-                StaticType::Tuple(items) => elements.extend(items.iter().cloned()),
-                StaticType::Map(key, _) => elements.push(key.as_ref().clone()),
-                StaticType::Named(NamedType::Builtin(name)) if name == "文" => {
-                    elements.push(Self::named("文"));
-                }
-                StaticType::Named(NamedType::Builtin(name))
-                    if name == "列" || name == "元" || name == "典" =>
-                {
-                    elements.push(Self::any())
-                }
-                StaticType::Named(NamedType::Builtin(name))
-                    if !matches!(
-                        name.as_str(),
-                        "数" | "理" | "空" | "法" | "类" | "模块" | "误"
-                    ) =>
-                {
-                    elements.push(Self::any())
-                }
-                StaticType::Named(NamedType::Declared(_)) => elements.push(Self::any()),
-                _ => {}
+            if let Some(element) = iterable_element_one(ty) {
+                elements.push(element);
             }
         }
         (!elements.is_empty()).then(|| Self::union(elements))
@@ -220,6 +212,33 @@ impl TypeSet {
     }
 }
 
+fn iterable_element_one(ty: &StaticType) -> Option<TypeSet> {
+    match ty {
+        StaticType::Any | StaticType::TypeVar(_) => Some(TypeSet::any()),
+        StaticType::List(element)
+        | StaticType::Iterator(element)
+        | StaticType::Iterable(element) => Some(element.as_ref().clone()),
+        StaticType::Tuple(items) => Some(TypeSet::union(items.clone())),
+        StaticType::Map(key, _) => Some(key.as_ref().clone()),
+        StaticType::Named(NamedType::Builtin(name)) if name == "文" => Some(TypeSet::named("文")),
+        StaticType::Named(NamedType::Builtin(name))
+            if matches!(name.as_str(), "列" | "元" | "典" | "遍器") =>
+        {
+            Some(TypeSet::any())
+        }
+        StaticType::Named(NamedType::Builtin(name))
+            if !matches!(
+                name.as_str(),
+                "数" | "理" | "空" | "法" | "类" | "模块" | "误" | "任务"
+            ) =>
+        {
+            Some(TypeSet::any())
+        }
+        StaticType::Named(NamedType::Declared(_)) => Some(TypeSet::any()),
+        _ => None,
+    }
+}
+
 impl fmt::Display for TypeSet {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
@@ -237,6 +256,8 @@ impl fmt::Display for TypeSet {
 fn accepts_one(expected: &StaticType, actual: &StaticType) -> bool {
     match (expected, actual) {
         (StaticType::Any, _) | (_, StaticType::Any) => true,
+        (StaticType::TypeVar(expected), StaticType::TypeVar(actual)) => expected == actual,
+        (StaticType::TypeVar(_), _) | (_, StaticType::TypeVar(_)) => true,
         (StaticType::Named(expected), StaticType::Named(actual)) => expected == actual,
         (StaticType::Named(NamedType::Builtin(name)), StaticType::List(_))
         | (StaticType::List(_), StaticType::Named(NamedType::Builtin(name))) => name == "列",
@@ -244,11 +265,17 @@ fn accepts_one(expected: &StaticType, actual: &StaticType) -> bool {
         | (StaticType::Tuple(_), StaticType::Named(NamedType::Builtin(name))) => name == "元",
         (StaticType::Named(NamedType::Builtin(name)), StaticType::Map(_, _))
         | (StaticType::Map(_, _), StaticType::Named(NamedType::Builtin(name))) => name == "典",
+        (StaticType::Named(NamedType::Builtin(name)), StaticType::Iterator(_))
+        | (StaticType::Iterator(_), StaticType::Named(NamedType::Builtin(name))) => name == "遍器",
         (StaticType::Named(NamedType::Builtin(name)), StaticType::Function(_, _))
         | (StaticType::Function(_, _), StaticType::Named(NamedType::Builtin(name))) => name == "法",
         (StaticType::Named(NamedType::Builtin(name)), StaticType::Task(_))
         | (StaticType::Task(_), StaticType::Named(NamedType::Builtin(name))) => name == "任务",
         (StaticType::List(expected), StaticType::List(actual)) => expected.accepts(actual),
+        (StaticType::Iterator(expected), StaticType::Iterator(actual)) => expected.accepts(actual),
+        (StaticType::Iterable(expected), actual) => {
+            iterable_element_one(actual).is_some_and(|element| expected.accepts(&element))
+        }
         (
             StaticType::Map(expected_key, expected_value),
             StaticType::Map(actual_key, actual_value),
@@ -268,7 +295,7 @@ fn accepts_one(expected: &StaticType, actual: &StaticType) -> bool {
                 && expected_params
                     .iter()
                     .zip(actual_params)
-                    .all(|(expected, actual)| expected.accepts(actual))
+                    .all(|(expected, actual)| actual.accepts(expected))
                 && expected_result.accepts(actual_result)
         }
         (StaticType::Task(expected), StaticType::Task(actual)) => expected.accepts(actual),
@@ -291,6 +318,8 @@ fn static_type_name(ty: &StaticType) -> String {
                 .join("，")
         ),
         StaticType::Map(key, value) => format!("典<{key}，{value}>"),
+        StaticType::Iterator(element) => format!("遍器<{element}>"),
+        StaticType::Iterable(element) => format!("可遍<{element}>"),
         StaticType::Function(params, result) => format!(
             "法（{}）：{result}",
             params
@@ -300,6 +329,7 @@ fn static_type_name(ty: &StaticType) -> String {
                 .join("，")
         ),
         StaticType::Task(result) => format!("任务<{result}>"),
+        StaticType::TypeVar(name) => (*name).into(),
     }
 }
 
@@ -307,6 +337,15 @@ fn static_type_name(ty: &StaticType) -> String {
 struct FunctionType {
     params: Vec<TypeSet>,
     result: TypeSet,
+}
+
+impl FunctionType {
+    fn to_type_set(&self) -> TypeSet {
+        TypeSet::single(StaticType::Function(
+            self.params.clone(),
+            Box::new(self.result.clone()),
+        ))
+    }
 }
 
 #[derive(Clone)]
@@ -656,6 +695,12 @@ impl Checker {
                 TypeSet::single(StaticType::Map(Box::new(key), Box::new(value)))
             }
             TypeKind::Generic { base, arguments }
+                if base.is_single("遍器") && arguments.len() == 1 =>
+            {
+                let element = self.type_set_from_kind(&arguments[0]);
+                TypeSet::single(StaticType::Iterator(Box::new(element)))
+            }
+            TypeKind::Generic { base, arguments }
                 if base.is_single("任务") && arguments.len() == 1 =>
             {
                 let result = self.type_set_from_kind(&arguments[0]);
@@ -862,7 +907,7 @@ impl Checker {
             shape.methods.insert(
                 name.clone(),
                 MemberType {
-                    ty: TypeSet::named("法"),
+                    ty: function.to_type_set(),
                     function: Some(function),
                     is_static: method.is_static,
                     readonly: true,
@@ -1007,12 +1052,13 @@ impl Checker {
 
     fn validate_public_binding(&mut self, name: &str, binding: &Binding, span: &Span) {
         let mut referenced = Vec::new();
-        collect_declared_types(&binding.ty, &mut referenced);
         if let Some(function) = &binding.function {
             for parameter in &function.params {
                 collect_declared_types(parameter, &mut referenced);
             }
             collect_declared_types(&function.result, &mut referenced);
+        } else {
+            collect_declared_types(&binding.ty, &mut referenced);
         }
         for type_id in referenced {
             let private_local = self
@@ -1087,7 +1133,7 @@ impl Checker {
                     scope.insert(
                         name.clone(),
                         Binding {
-                            ty: TypeSet::named("法"),
+                            ty: function.to_type_set(),
                             mutable: false,
                             function: Some(function),
                             class_id: None,
@@ -1451,12 +1497,14 @@ impl Checker {
                 } else {
                     None
                 };
-                let function = if let Some(name) = builtin_name {
-                    scope
-                        .get(name)
-                        .cloned()
-                        .or_else(|| builtin(name))
-                        .and_then(|item| item.function)
+                let scoped = builtin_name.and_then(|name| scope.get(name).cloned());
+                if scoped.is_none()
+                    && let Some(scheme) = builtin_name.and_then(builtin_scheme)
+                {
+                    return self.check_builtin_call(&scheme, arguments, &expression.span, scope);
+                }
+                let function = if let Some(binding) = scoped {
+                    binding.function
                 } else {
                     callee_type.function()
                 };
@@ -1471,23 +1519,14 @@ impl Checker {
                             expression.span.clone(),
                         );
                     }
-                    let mut actuals = Vec::with_capacity(arguments.len());
                     for (expected, argument) in function.params.iter().zip(arguments) {
                         let actual = self.expression(argument, scope);
                         self.require(expected, &actual, &argument.span, "参数".into());
-                        actuals.push(actual);
                     }
                     for argument in arguments.iter().skip(function.params.len()) {
-                        actuals.push(self.expression(argument, scope));
+                        self.expression(argument, scope);
                     }
-                    if builtin_name == Some("折叠") {
-                        actuals
-                            .get(1)
-                            .cloned()
-                            .unwrap_or_else(|| function.result.clone())
-                    } else {
-                        function.result
-                    }
+                    function.result
                 } else {
                     for argument in arguments {
                         self.expression(argument, scope);
@@ -2002,6 +2041,42 @@ impl Checker {
         narrow_value_condition(condition, scope, truthy);
     }
 
+    fn check_builtin_call(
+        &mut self,
+        scheme: &BuiltinScheme,
+        arguments: &[Expr],
+        span: &Span,
+        scope: &Scope,
+    ) -> TypeSet {
+        if scheme.params.len() != arguments.len() {
+            self.error(
+                format!(
+                    "调用须给 {} 个参数，实给 {} 个",
+                    scheme.params.len(),
+                    arguments.len()
+                ),
+                span.clone(),
+            );
+        }
+        let actuals = arguments
+            .iter()
+            .map(|argument| self.expression(argument, scope))
+            .collect::<Vec<_>>();
+        let mut bindings = BTreeMap::new();
+        for (pattern, actual) in scheme.params.iter().zip(&actuals) {
+            bind_type_vars(pattern, actual, &mut bindings, true, false);
+        }
+        let resolved = bindings
+            .into_iter()
+            .map(|(name, binding)| (name, binding.ty))
+            .collect::<BTreeMap<_, _>>();
+        for ((pattern, argument), actual) in scheme.params.iter().zip(arguments).zip(&actuals) {
+            let expected = substitute_type_vars(pattern, &resolved);
+            self.require(&expected, actual, &argument.span, "参数".into());
+        }
+        substitute_type_vars(&scheme.result, &resolved)
+    }
+
     fn error(&mut self, message: impl Into<String>, span: Span) {
         self.coded_error("TYPE000", message, span);
     }
@@ -2090,7 +2165,10 @@ fn collect_declared_types(types: &TypeSet, output: &mut Vec<TypeId>) {
     for ty in &types.variants {
         match ty {
             StaticType::Named(NamedType::Declared(type_id)) => output.push(type_id.clone()),
-            StaticType::List(element) | StaticType::Task(element) => {
+            StaticType::List(element)
+            | StaticType::Iterator(element)
+            | StaticType::Iterable(element)
+            | StaticType::Task(element) => {
                 collect_declared_types(element, output);
             }
             StaticType::Tuple(items) => {
@@ -2108,7 +2186,8 @@ fn collect_declared_types(types: &TypeSet, output: &mut Vec<TypeId>) {
                 }
                 collect_declared_types(result, output);
             }
-            StaticType::Any | StaticType::Named(NamedType::Builtin(_)) => {}
+            StaticType::Any | StaticType::Named(NamedType::Builtin(_)) | StaticType::TypeVar(_) => {
+            }
         }
     }
 }
@@ -2972,6 +3051,7 @@ fn insert_module_member(
     ty: TypeSet,
     function: Option<FunctionType>,
 ) {
+    let ty = function.as_ref().map_or(ty, FunctionType::to_type_set);
     shape.fields.insert(
         name.into(),
         MemberType {
@@ -3066,52 +3146,378 @@ fn narrow_name(scope: &mut Scope, name: &str, type_name: &str, matches_branch: b
     binding.function = binding.ty.function();
 }
 
-fn builtin(name: &str) -> Option<Binding> {
-    let (params, result) = match name {
-        "时刻" => (vec![], "数"),
-        "长度" => (vec![TypeSet::any()], "数"),
-        "类型" => (vec![TypeSet::any()], "文"),
-        "追加" => (vec![TypeSet::named("列"), TypeSet::any()], "列"),
-        "弹出" => (vec![TypeSet::named("列")], "任意"),
-        "有键" => (vec![TypeSet::named("典"), TypeSet::any()], "理"),
-        "插入" => (
-            vec![TypeSet::named("列"), TypeSet::named("数"), TypeSet::any()],
-            "列",
+struct BuiltinScheme {
+    name: &'static str,
+    type_params: &'static [&'static str],
+    params: Vec<TypeSet>,
+    result: TypeSet,
+}
+
+impl BuiltinScheme {
+    fn display_signature(&self) -> String {
+        let params = self
+            .params
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("，");
+        if self.type_params.is_empty() {
+            format!("法（{params}）：{}", self.result)
+        } else {
+            format!(
+                "法<{}>（{params}）：{}",
+                self.type_params.join("，"),
+                self.result
+            )
+        }
+    }
+}
+
+const BUILTIN_NAMES: &[&str] = &[
+    "时刻",
+    "长度",
+    "类型",
+    "追加",
+    "弹出",
+    "有键",
+    "插入",
+    "删除",
+    "键列",
+    "值列",
+    "遍",
+    "续",
+    "范围",
+    "步进范围",
+    "映射",
+    "筛选",
+    "折叠",
+    "排序",
+    "反转",
+    "包含",
+    "寻找",
+    "取消",
+    "任务状态",
+    "并候",
+];
+
+fn list_of(element: TypeSet) -> TypeSet {
+    TypeSet::single(StaticType::List(Box::new(element)))
+}
+
+fn map_of(key: TypeSet, value: TypeSet) -> TypeSet {
+    TypeSet::single(StaticType::Map(Box::new(key), Box::new(value)))
+}
+
+fn iterator_of(element: TypeSet) -> TypeSet {
+    TypeSet::single(StaticType::Iterator(Box::new(element)))
+}
+
+fn iterable_of(element: TypeSet) -> TypeSet {
+    TypeSet::single(StaticType::Iterable(Box::new(element)))
+}
+
+fn task_of(result: TypeSet) -> TypeSet {
+    TypeSet::single(StaticType::Task(Box::new(result)))
+}
+
+fn tuple_of(items: Vec<TypeSet>) -> TypeSet {
+    TypeSet::single(StaticType::Tuple(items))
+}
+
+fn func_of(params: Vec<TypeSet>, result: TypeSet) -> TypeSet {
+    TypeSet::single(StaticType::Function(params, Box::new(result)))
+}
+
+fn nullable_of(inner: TypeSet) -> TypeSet {
+    TypeSet::union(vec![inner, TypeSet::named("空")])
+}
+
+fn builtin_scheme(name: &str) -> Option<BuiltinScheme> {
+    let a = || TypeSet::type_var("甲");
+    let b = || TypeSet::type_var("乙");
+    let k = || TypeSet::type_var("键");
+    let v = || TypeSet::type_var("值");
+    let (type_params, params, result): (&'static [&'static str], Vec<TypeSet>, TypeSet) = match name
+    {
+        "时刻" => (&[], vec![], TypeSet::named("数")),
+        "长度" => (&[], vec![TypeSet::any()], TypeSet::named("数")),
+        "类型" => (&[], vec![TypeSet::any()], TypeSet::named("文")),
+        "追加" => (&["甲"], vec![list_of(a()), a()], list_of(a())),
+        "弹出" => (&["甲"], vec![list_of(a())], a()),
+        "有键" => (
+            &["键", "值"],
+            vec![map_of(k(), v()), k()],
+            TypeSet::named("理"),
         ),
-        "删除" => (vec![TypeSet::named("列"), TypeSet::named("数")], "任意"),
-        "键列" => (vec![TypeSet::named("典")], "列"),
-        "值列" => (vec![TypeSet::named("典")], "列"),
-        "遍" => (vec![TypeSet::any()], "遍器"),
-        "续" => (vec![TypeSet::named("遍器")], "元"),
-        "范围" => (vec![TypeSet::named("数"), TypeSet::named("数")], "遍器"),
+        "插入" => (
+            &["甲"],
+            vec![list_of(a()), TypeSet::named("数"), a()],
+            list_of(a()),
+        ),
+        "删除" => (&["甲"], vec![list_of(a()), TypeSet::named("数")], a()),
+        "键列" => (&["键", "值"], vec![map_of(k(), v())], list_of(k())),
+        "值列" => (&["键", "值"], vec![map_of(k(), v())], list_of(v())),
+        "遍" => (&["甲"], vec![iterable_of(a())], iterator_of(a())),
+        "续" => (
+            &["甲"],
+            vec![iterator_of(a())],
+            tuple_of(vec![TypeSet::named("理"), nullable_of(a())]),
+        ),
+        "范围" => (
+            &[],
+            vec![TypeSet::named("数"), TypeSet::named("数")],
+            iterator_of(TypeSet::named("数")),
+        ),
         "步进范围" => (
+            &[],
             vec![
                 TypeSet::named("数"),
                 TypeSet::named("数"),
                 TypeSet::named("数"),
             ],
-            "遍器",
+            iterator_of(TypeSet::named("数")),
         ),
-        "映射" | "筛选" => (vec![TypeSet::any(), TypeSet::named("法")], "遍器"),
+        "映射" => (
+            &["甲", "乙"],
+            vec![iterable_of(a()), func_of(vec![a()], b())],
+            iterator_of(b()),
+        ),
+        "筛选" => (
+            &["甲"],
+            vec![iterable_of(a()), func_of(vec![a()], TypeSet::named("理"))],
+            iterator_of(a()),
+        ),
         "折叠" => (
-            vec![TypeSet::any(), TypeSet::any(), TypeSet::named("法")],
-            "任意",
+            &["甲", "乙"],
+            vec![iterable_of(a()), b(), func_of(vec![b(), a()], b())],
+            b(),
         ),
-        "排序" | "反转" => (vec![TypeSet::any()], "列"),
-        "包含" => (vec![TypeSet::any(), TypeSet::any()], "理"),
-        "寻找" => (vec![TypeSet::any(), TypeSet::named("法")], "元"),
-        "取消" => (vec![TypeSet::named("任务")], "理"),
-        "任务状态" => (vec![TypeSet::named("任务")], "文"),
-        "并候" => (vec![TypeSet::named("列")], "列"),
+        "排序" | "反转" => (&["甲"], vec![iterable_of(a())], list_of(a())),
+        "包含" => (
+            &[],
+            vec![iterable_of(TypeSet::any()), TypeSet::any()],
+            TypeSet::named("理"),
+        ),
+        "寻找" => (
+            &["甲"],
+            vec![iterable_of(a()), func_of(vec![a()], TypeSet::named("理"))],
+            tuple_of(vec![TypeSet::named("理"), nullable_of(a())]),
+        ),
+        "取消" => (&["甲"], vec![task_of(a())], TypeSet::named("理")),
+        "任务状态" => (&["甲"], vec![task_of(a())], TypeSet::named("文")),
+        "并候" => (&["甲"], vec![list_of(task_of(a()))], list_of(a())),
         _ => return None,
     };
+    let canonical_name = BUILTIN_NAMES.iter().copied().find(|&n| n == name)?;
+    Some(BuiltinScheme {
+        name: canonical_name,
+        type_params,
+        params,
+        result,
+    })
+}
+
+pub(crate) fn builtin_signatures() -> Vec<(&'static str, String)> {
+    BUILTIN_NAMES
+        .iter()
+        .filter_map(|&name| {
+            builtin_scheme(name).map(|scheme| (scheme.name, scheme.display_signature()))
+        })
+        .collect()
+}
+
+pub(crate) fn builtin_signature(name: &str) -> Option<String> {
+    builtin_scheme(name).map(|scheme| scheme.display_signature())
+}
+
+struct TypeVarBinding {
+    ty: TypeSet,
+    locked: bool,
+}
+
+fn bind_type_vars(
+    pattern: &TypeSet,
+    actual: &TypeSet,
+    bindings: &mut BTreeMap<&'static str, TypeVarBinding>,
+    allow_widen: bool,
+    lock_var: bool,
+) {
+    if actual.is_any() {
+        return;
+    }
+    let [single] = pattern.variants.as_slice() else {
+        return;
+    };
+    match single {
+        StaticType::TypeVar(var) => match bindings.get_mut(var) {
+            None => {
+                bindings.insert(
+                    var,
+                    TypeVarBinding {
+                        ty: actual.clone(),
+                        locked: lock_var,
+                    },
+                );
+            }
+            Some(existing) => {
+                if lock_var {
+                    existing.locked = true;
+                } else if allow_widen && !existing.locked {
+                    existing.ty = TypeSet::union(vec![existing.ty.clone(), actual.clone()]);
+                }
+            }
+        },
+        StaticType::Iterable(elem_pat) => {
+            if let Some(actual_elem) = actual.iterable_element() {
+                bind_type_vars(elem_pat, &actual_elem, bindings, allow_widen, lock_var);
+            }
+        }
+        StaticType::List(elem_pat) => {
+            let elements = actual
+                .variants
+                .iter()
+                .filter_map(|ty| match ty {
+                    StaticType::List(element) => Some(element.as_ref().clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            if !elements.is_empty() {
+                bind_type_vars(elem_pat, &TypeSet::union(elements), bindings, false, true);
+            }
+        }
+        StaticType::Iterator(elem_pat) => {
+            let elements = actual
+                .variants
+                .iter()
+                .filter_map(|ty| match ty {
+                    StaticType::Iterator(element) => Some(element.as_ref().clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            if !elements.is_empty() {
+                bind_type_vars(
+                    elem_pat,
+                    &TypeSet::union(elements),
+                    bindings,
+                    allow_widen,
+                    lock_var,
+                );
+            }
+        }
+        StaticType::Map(key_pat, val_pat) => {
+            let mut keys = Vec::new();
+            let mut values = Vec::new();
+            for ty in &actual.variants {
+                if let StaticType::Map(k, v) = ty {
+                    keys.push(k.as_ref().clone());
+                    values.push(v.as_ref().clone());
+                }
+            }
+            if !keys.is_empty() {
+                bind_type_vars(key_pat, &TypeSet::union(keys), bindings, false, true);
+                bind_type_vars(val_pat, &TypeSet::union(values), bindings, false, true);
+            }
+        }
+        StaticType::Task(res_pat) => {
+            let results = actual
+                .variants
+                .iter()
+                .filter_map(|ty| match ty {
+                    StaticType::Task(result) => Some(result.as_ref().clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            if !results.is_empty() {
+                bind_type_vars(
+                    res_pat,
+                    &TypeSet::union(results),
+                    bindings,
+                    allow_widen,
+                    lock_var,
+                );
+            }
+        }
+        StaticType::Tuple(item_pats) => {
+            for ty in &actual.variants {
+                if let StaticType::Tuple(actual_items) = ty
+                    && actual_items.len() == item_pats.len()
+                {
+                    for (pat, act) in item_pats.iter().zip(actual_items) {
+                        bind_type_vars(pat, act, bindings, allow_widen, lock_var);
+                    }
+                }
+            }
+        }
+        StaticType::Function(param_pats, res_pat) => {
+            for ty in &actual.variants {
+                if let StaticType::Function(actual_params, actual_res) = ty
+                    && actual_params.len() == param_pats.len()
+                {
+                    for (pat, act) in param_pats.iter().zip(actual_params) {
+                        bind_type_vars(pat, act, bindings, false, false);
+                    }
+                    bind_type_vars(res_pat, actual_res, bindings, allow_widen, false);
+                }
+            }
+        }
+        StaticType::Any | StaticType::Named(_) => {}
+    }
+}
+
+fn substitute_type_vars(ty: &TypeSet, bindings: &BTreeMap<&'static str, TypeSet>) -> TypeSet {
+    let variants = ty
+        .variants
+        .iter()
+        .map(|variant| substitute_static_type(variant, bindings))
+        .collect::<Vec<_>>();
+    TypeSet::union(variants)
+}
+
+fn substitute_static_type(ty: &StaticType, bindings: &BTreeMap<&'static str, TypeSet>) -> TypeSet {
+    match ty {
+        StaticType::TypeVar(var) => bindings.get(var).cloned().unwrap_or_else(TypeSet::any),
+        StaticType::Any => TypeSet::any(),
+        StaticType::Named(named) => TypeSet::single(StaticType::Named(named.clone())),
+        StaticType::List(element) => list_of(substitute_type_vars(element, bindings)),
+        StaticType::Iterator(element) => iterator_of(substitute_type_vars(element, bindings)),
+        StaticType::Iterable(element) => iterable_of(substitute_type_vars(element, bindings)),
+        StaticType::Map(key, value) => map_of(
+            substitute_type_vars(key, bindings),
+            substitute_type_vars(value, bindings),
+        ),
+        StaticType::Task(result) => task_of(substitute_type_vars(result, bindings)),
+        StaticType::Tuple(items) => tuple_of(
+            items
+                .iter()
+                .map(|item| substitute_type_vars(item, bindings))
+                .collect(),
+        ),
+        StaticType::Function(params, result) => func_of(
+            params
+                .iter()
+                .map(|param| substitute_type_vars(param, bindings))
+                .collect(),
+            substitute_type_vars(result, bindings),
+        ),
+    }
+}
+
+fn builtin(name: &str) -> Option<Binding> {
+    let scheme = builtin_scheme(name)?;
+    let empty = BTreeMap::new();
+    let params = scheme
+        .params
+        .iter()
+        .map(|param| substitute_type_vars(param, &empty))
+        .collect::<Vec<_>>();
+    let result = substitute_type_vars(&scheme.result, &empty);
     Some(Binding {
-        ty: TypeSet::named("法"),
+        ty: TypeSet::single(StaticType::Function(
+            params.clone(),
+            Box::new(result.clone()),
+        )),
         mutable: false,
-        function: Some(FunctionType {
-            params,
-            result: TypeSet::named(result),
-        }),
+        function: Some(FunctionType { params, result }),
         class_id: None,
         module: None,
     })
@@ -3513,5 +3919,168 @@ mod tests {
                 .any(|error| error.message.contains("模块类型检查循环相引")
                     && error.message.contains('→'))
         );
+    }
+
+    #[test]
+    fn infers_builtin_type_variables_across_iterators_collections_and_tasks() {
+        let source = r#"
+            引「标准:数学」为 数学；
+            法 转文（值：数）：文 则 归「数」；终
+            法 宽判（值：数|文）：理 则 归 真；终
+            法 拼文（累计：文，项：数）：文 则 归 累计；终
+            法 可空累（累计：数?，项：数）：数? 则 归 项；终
+            法 窄返累（累计：数?，项：数）：数 则 归 项；终
+            异 法 产数（）：数 则 归 1；终
+            异 法 产文（）：文 则 归「甲」；终
+
+            定 数列：列<数> 为【1，2，3】；
+            定 文流：遍器<文> 为 映射（数列，转文）；
+            定 绝对流：遍器<数> 为 映射（数列，数学.绝对值）；
+            定 筛流：遍器<数> 为 筛选（数列，宽判）；
+            定 排后：列<数> 为 排序（筛流）；
+            定 反后：列<文> 为 反转（文流）；
+            定 长流：遍器<数> 为 映射（【「甲」，「乙丙」】，长度）；
+            定 范围流：遍器<数> 为 范围（1，5）；
+            定 步进流：遍器<数> 为 步进范围（0，10，2）；
+            定 首步：元<理，数|空> 为 续（遍（数列））；
+            定 寻果：元<理，数|空> 为 寻找（数列，宽判）；
+            定 折文：文 为 折叠（数列，「初」，拼文）；
+            定 折可空：数? 为 折叠（数列，空，可空累）；
+            定 折窄返：数? 为 折叠（数列，空，窄返累）；
+
+            逐 项 于 文流 则
+                定 单项：文 为 项；
+            终
+            逐 正数 于 绝对流 则
+                定 正值：数 为 正数；
+            终
+
+            令 可变列：列<数> 为【1，2】；
+            定 追后：列<数> 为 追加（可变列，3）；
+            定 插后：列<数> 为 插入（可变列，0，4）；
+            定 弹项：数 为 弹出（可变列）；
+            定 删项：数 为 删除（可变列，0）；
+
+            定 字典：典<文，数> 为 {「甲」：1，「乙」：2}；
+            定 有甲：理 为 有键（字典，「甲」）；
+            定 全部键：列<文> 为 键列（字典）；
+            定 全部值：列<数> 为 值列（字典）；
+            定 含数：理 为 包含（数列，2）；
+
+            定 任务一：任务<数> 为 产数（）；
+            定 任务二：任务<数> 为 产数（）；
+            定 取消果：理 为 取消（任务一）；
+            定 状态文：文 为 任务状态（任务一）；
+            定 并果：列<数> 为 并候（【任务一，任务二】）；
+            定 混合任务：列<任务<数>|任务<文>> 为【产数（），产文（）】；
+            定 混合果：列<数|文> 为 并候（混合任务）；
+        "#;
+        let statements = crate::parse(source).unwrap();
+        check(&statements).unwrap();
+    }
+
+    #[test]
+    fn rejects_builtin_type_variable_conflicts_and_container_widening() {
+        let cases = [
+            (
+                "法 需文（值：文）：数 则 归 1；终\n定 错：遍器<数> 为 映射（【1，2】，需文）；",
+                "参数应为 法（数）：数，实为 法（文）：数",
+            ),
+            (
+                "法 转文（值：数）：文 则 归「甲」；终\n定 错：遍器<数> 为 映射（【1，2】，转文）；",
+                "应为 遍器<数>，实为 遍器<文>",
+            ),
+            (
+                "引「标准:数学」为 数学；\n定 错：遍器<数> 为 映射（【「甲」】，数学.绝对值）；",
+                "参数应为 法（文）：数，实为 法（数）：数",
+            ),
+            (
+                "法 非理（值：数）：文 则 归「假」；终\n定 错 为 筛选（【1，2】，非理）；",
+                "参数应为 法（数）：理，实为 法（数）：文",
+            ),
+            (
+                "法 恒真（值：数）：理 则 归 真；终\n定 错 为 筛选（123，恒真）；",
+                "参数应为 可遍<数>，实为 数",
+            ),
+            (
+                "法 原样（值：数）：数 则 归 值；终\n定 可空列：列<数>? 为 空；\n定 错 为 映射（可空列，原样）；",
+                "参数应为 可遍<数>，实为 空|列<数>",
+            ),
+            (
+                "法 错累（累计：文，项：数）：文 则 归 累计；终\n定 错 为 折叠（【1，2】，0，错累）；",
+                "参数应为 法（数|文，数）：数|文，实为 法（文，数）：文",
+            ),
+            (
+                "法 扩返（累计：数，项：数）：数|文 则 归「坏」；终\n定 错 为 折叠（【1，2】，0，扩返）；",
+                "参数应为 法（数|文，数）：数|文，实为 法（数，数）：数|文",
+            ),
+            (
+                "令 列表：列<数> 为【1，2】；\n定 混：数|文 为 1；\n追加（列表，混）；",
+                "参数应为 数，实为 数|文",
+            ),
+            (
+                "令 列表：列<数> 为【1，2】；\n定 混：数|文 为 1；\n插入（列表，0，混）；",
+                "参数应为 数，实为 数|文",
+            ),
+            (
+                "令 列表：列<数> 为【1，2】；\n定 错：文 为 弹出（列表）；",
+                "应为 文，实为 数",
+            ),
+            (
+                "令 列表：列<数> 为【1，2】；\n定 错：文 为 删除（列表，0）；",
+                "应为 文，实为 数",
+            ),
+            (
+                "定 字典：典<文，数> 为 {「甲」：1}；\n定 错：理 为 有键（字典，1）；",
+                "参数应为 文，实为 数",
+            ),
+            (
+                "定 字典：典<文，数> 为 {「甲」：1}；\n定 错：列<数> 为 键列（字典）；",
+                "应为 列<数>，实为 列<文>",
+            ),
+            (
+                "定 字典：典<文，数> 为 {「甲」：1}；\n定 错：列<文> 为 值列（字典）；",
+                "应为 列<文>，实为 列<数>",
+            ),
+            (
+                "定 错 为 并候（【1，2】）；",
+                "参数应为 列<任务<任意>>，实为 列<数>",
+            ),
+            (
+                "异 法 产数（）：数 则 归 1；终\n定 坏列：列<任务<数>|数> 为【产数（），1】；\n定 错 为 并候（坏列）；",
+                "参数应为 列<任务<数>>，实为 列<数|任务<数>>",
+            ),
+            ("定 错 为 包含（123，1）；", "参数应为 可遍<任意>，实为 数"),
+        ];
+        for (source, expected_snippet) in cases {
+            let statements = crate::parse(source).unwrap();
+            let errors =
+                check(&statements).expect_err(&format!("预期以下源码报类型错：\n{source}"));
+            assert!(
+                errors
+                    .iter()
+                    .any(|error| error.message.contains(expected_snippet)),
+                "源码：\n{source}\n实际错误：{errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn preserves_dynamic_unannotated_builtin_calls_and_local_shadowing() {
+        let source = r#"
+            法 倍（项） 则 归 项 乘 2；终
+            法 大于一（项） 则 归 项 大于 1；终
+            法 累加（累计，项） 则 归 累计 加 项；终
+            定 流 为 映射（【1，2，3】，倍）；
+            定 筛 为 筛选（流，大于一）；
+            定 总：数 为 折叠（【1，2，3】，0，累加）；
+            定 寻 为 寻找（【1，2，3】，大于一）；
+            定 补后：列<数> 为 追加（【】，1）；
+
+            法 排序（值：数）：文 则 归「局部覆盖」；终
+            定 覆盖果：文 为 排序（42）；
+        "#;
+        let statements = crate::parse(source).unwrap();
+        check(&statements).unwrap();
     }
 }
