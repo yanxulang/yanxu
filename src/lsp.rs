@@ -21,33 +21,6 @@ const KEYWORDS: &[&str] = &[
     "真", "假", "空", "是", "且", "或", "非",
 ];
 
-const INTRINSICS: &[(&str, &str)] = &[
-    ("时刻", "法（）：数"),
-    ("长度", "法（任意）：数"),
-    ("类型", "法（任意）：文"),
-    ("追加", "法（列<任意>，任意）：列<任意>"),
-    ("弹出", "法（列<任意>）：任意"),
-    ("有键", "法（典<任意，任意>，任意）：理"),
-    ("插入", "法（列<任意>，数，任意）：列<任意>"),
-    ("删除", "法（列<任意>，数）：任意"),
-    ("键列", "法（典<任意，任意>）：列<任意>"),
-    ("值列", "法（典<任意，任意>）：列<任意>"),
-    ("遍", "法（任意）：遍器"),
-    ("续", "法（遍器）：元<理，任意>"),
-    ("范围", "法（数，数）：遍器"),
-    ("步进范围", "法（数，数，数）：遍器"),
-    ("映射", "法（任意，法）：遍器"),
-    ("筛选", "法（任意，法）：遍器"),
-    ("折叠", "法（任意，任意，法）：任意"),
-    ("排序", "法（任意）：列<任意>"),
-    ("反转", "法（任意）：列<任意>"),
-    ("包含", "法（任意，任意）：理"),
-    ("寻找", "法（任意，法）：元<理，任意>"),
-    ("取消", "法（任务<任意>）：理"),
-    ("任务状态", "法（任务<任意>）：文"),
-    ("并候", "法（列<任务<任意>>）：列<任意>"),
-];
-
 pub fn serve() -> io::Result<()> {
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -1537,7 +1510,7 @@ fn completion_items(
             }));
         }
     }
-    for (name, signature) in INTRINSICS {
+    for (name, signature) in crate::type_checker::builtin_signatures() {
         items.push(json!({
             "label": name,
             "kind": 3,
@@ -1683,16 +1656,45 @@ fn rename(
 }
 
 fn hover(index: &SemanticIndex, source: &str, line: usize, column: usize) -> Value {
-    index.symbol_at(line, column).map_or(Value::Null, |symbol| {
+    if let Some(symbol) = index.symbol_at(line, column) {
         let mut markdown = format!("```yanxu\n{}\n```", symbol.detail);
         if let Some(documentation) = &symbol.documentation {
             markdown.push_str("\n\n");
             markdown.push_str(documentation);
         }
-        json!({
+        return json!({
             "contents": {"kind": "markdown", "value": markdown},
             "range": range(&symbol.selection, source)
-        })
+        });
+    }
+    builtin_hover(source, line, column)
+}
+
+fn builtin_hover(source: &str, line: usize, column: usize) -> Value {
+    let Ok(tokens) = crate::lexer::scan(source) else {
+        return Value::Null;
+    };
+    let Some(selected) = tokens.iter().position(|token| {
+        matches!(token.kind, TokenKind::Identifier(_))
+            && token.span.line == line
+            && column >= token.span.column
+            && column <= token.span.end_column
+    }) else {
+        return Value::Null;
+    };
+    if selected > 0 && matches!(tokens[selected - 1].kind, TokenKind::Dot) {
+        return Value::Null;
+    }
+    let TokenKind::Identifier(name) = &tokens[selected].kind else {
+        return Value::Null;
+    };
+    let Some(signature) = crate::type_checker::builtin_signature(name) else {
+        return Value::Null;
+    };
+    let markdown = format!("```yanxu\n{signature}\n```\n\n言序内置函数");
+    json!({
+        "contents": {"kind": "markdown", "value": markdown},
+        "range": range(&tokens[selected].span, source)
     })
 }
 
@@ -2753,5 +2755,97 @@ mod tests {
         assert_eq!(session.parsed_modules, parsed + 3);
         assert!(cached_file(&session, "right.yx"));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn builtin_completion_and_hover_share_type_checker_schemes() {
+        let source = concat!(
+            "法 转文（项：数）：文 则 归「甲」；终\n",
+            "法 累加（累计：数，项：数）：数 则 归 累计 加 项；终\n",
+            "定 流 为 映射（【1，2】，转文）；\n",
+            "定 合 为 折叠（【1，2】，0，累加）；\n",
+            "定 假对象 为 {「映射」：1}；\n",
+            "定 成员 为 假对象.映射；\n",
+        );
+        let uri = "file:///builtin-hover.yx";
+        let mut session = LspSession::default();
+        session.set_document(uri, source);
+
+        let completion = session.semantic_response(
+            "textDocument/completion",
+            uri,
+            source,
+            &request_for(uri, "textDocument/completion", 0, 0, "未用"),
+        );
+        let items = completion["items"].as_array().unwrap();
+        for (name, expected_sig) in crate::type_checker::builtin_signatures() {
+            let item = items
+                .iter()
+                .find(|item| item["label"] == name && item["kind"] == 3)
+                .unwrap_or_else(|| panic!("补全缺少内置函数 {name}"));
+            assert_eq!(item["detail"].as_str(), Some(expected_sig.as_str()));
+        }
+
+        let (line, character) = last_position(source, "映射（", 0);
+        let map_hover = session.semantic_response(
+            "textDocument/hover",
+            uri,
+            source,
+            &request_for(uri, "textDocument/hover", line, character, "未用"),
+        );
+        let expected_map = crate::type_checker::builtin_signature("映射").unwrap();
+        assert!(
+            map_hover["contents"]["value"]
+                .as_str()
+                .unwrap()
+                .contains(&expected_map),
+            "{map_hover}"
+        );
+        assert!(expected_map.contains("法<甲，乙>"));
+        assert!(expected_map.contains("遍器<乙>"));
+
+        let (line, character) = last_position(source, "折叠（", 0);
+        let fold_hover = session.semantic_response(
+            "textDocument/hover",
+            uri,
+            source,
+            &request_for(uri, "textDocument/hover", line, character, "未用"),
+        );
+        let expected_fold = crate::type_checker::builtin_signature("折叠").unwrap();
+        assert!(
+            fold_hover["contents"]["value"]
+                .as_str()
+                .unwrap()
+                .contains(&expected_fold),
+            "{fold_hover}"
+        );
+
+        let (line, character) = last_position(source, "假对象.映射", 4);
+        let member_hover = session.semantic_response(
+            "textDocument/hover",
+            uri,
+            source,
+            &request_for(uri, "textDocument/hover", line, character, "未用"),
+        );
+        assert!(
+            member_hover.is_null(),
+            "成员访问不应触发内置函数悬停：{member_hover}"
+        );
+
+        let shadowed = "法 映射（值：数）：数 则 归 值；终\n定 值 为 映射（1）；\n";
+        let shadow_uri = "file:///builtin-shadow.yx";
+        session.set_document(shadow_uri, shadowed);
+        let (line, character) = last_position(shadowed, "映射（1）", 0);
+        let shadow_hover = session.semantic_response(
+            "textDocument/hover",
+            shadow_uri,
+            shadowed,
+            &request_for(shadow_uri, "textDocument/hover", line, character, "未用"),
+        );
+        let shadow_text = shadow_hover["contents"]["value"].as_str().unwrap();
+        assert!(
+            !shadow_text.contains("言序内置函数"),
+            "局部同名函数应覆盖内置悬停：{shadow_hover}"
+        );
     }
 }
