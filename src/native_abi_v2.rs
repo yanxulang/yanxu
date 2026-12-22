@@ -1354,7 +1354,7 @@ unsafe fn decode_borrowed_value(
                 .ok_or_else(|| native_error("NATIVE_VALUE_LIMIT", "映射长度溢出"))?;
             let items = unsafe { pointer_slice_v2(value.data.items, length, "映射元素") }?;
             let mut entries = Vec::with_capacity(pairs);
-            for pair in items.chunks_exact(2) {
+            for pair in items.as_chunks::<2>().0 {
                 entries.push((
                     unsafe { decode_borrowed_value(&pair[0], depth + 1) }?,
                     unsafe { decode_borrowed_value(&pair[1], depth + 1) }?,

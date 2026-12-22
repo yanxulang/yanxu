@@ -405,7 +405,9 @@ pub fn hex_decode(text: &str) -> Result<String, String> {
     }
     let bytes = text
         .as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| {
             let high = hex_digit(pair[0]).ok_or_else(|| "含有非十六进制字符".to_string())?;
             let low = hex_digit(pair[1]).ok_or_else(|| "含有非十六进制字符".to_string())?;
@@ -1154,15 +1156,20 @@ impl SocketQuota {
         }
     }
 
+    fn try_increment_bounded(counter: &AtomicUsize, limit: usize) -> bool {
+        let mut current = counter.load(Ordering::SeqCst);
+        while current < limit {
+            match counter.compare_exchange(current, current + 1, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => return true,
+                Err(observed) => current = observed,
+            }
+        }
+        false
+    }
+
     fn acquire(&self, listener: bool) -> Result<SocketLease, SocketError> {
-        if listener
-            && self
-                .inner
-                .listeners
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
-                    (count < self.inner.max_listeners).then_some(count + 1)
-                })
-                .is_err()
+        if listener && !Self::try_increment_bounded(&self.inner.listeners, self.inner.max_listeners)
         {
             return Err(SocketError::new(
                 "SOCKET_LIMIT",
@@ -1172,14 +1179,7 @@ impl SocketQuota {
                 ),
             ));
         }
-        if self
-            .inner
-            .resources
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
-                (count < self.inner.max_resources).then_some(count + 1)
-            })
-            .is_err()
-        {
+        if !Self::try_increment_bounded(&self.inner.resources, self.inner.max_resources) {
             if listener {
                 self.inner.listeners.fetch_sub(1, Ordering::SeqCst);
             }
