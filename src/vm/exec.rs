@@ -284,9 +284,19 @@ pub(super) enum ExecOp {
     LoadLocal(u16),
     StoreLocal(u16),
     DefineLocal(u16),
-    LoadEnv { name: u32, ic: u32 },
-    StoreEnv { name: u32, ic: u32 },
-    DefineEnv { name: u32, mutable: bool, type_idx: u32 },
+    LoadEnv {
+        name: u32,
+        ic: u32,
+    },
+    StoreEnv {
+        name: u32,
+        ic: u32,
+    },
+    DefineEnv {
+        name: u32,
+        mutable: bool,
+        type_idx: u32,
+    },
     EnterScope,
     ExitScope,
     Nop,
@@ -310,9 +320,15 @@ pub(super) enum ExecOp {
     Index,
     Slice,
     SetIndex,
-    GetProperty { name: u32, ic: u32 },
+    GetProperty {
+        name: u32,
+        ic: u32,
+    },
     GetSuper(u32),
-    SetProperty { name: u32, ic: u32 },
+    SetProperty {
+        name: u32,
+        ic: u32,
+    },
     IsType(u32),
     JumpIfFalse(u32),
     JumpIfTrue(u32),
@@ -325,7 +341,10 @@ pub(super) enum ExecOp {
     IteratorNext(u32),
     DefineClass(u32),
     DefineProtocol(u32),
-    Import { path: u32, alias: u32 },
+    Import {
+        path: u32,
+        alias: u32,
+    },
     TryBegin(u32),
     TryEnd,
     BindError(u32),
@@ -662,12 +681,9 @@ impl ExecChunk {
                             ExecOp::ExitScope
                         }
                     }
-                    other => lower_common_op(
-                        other,
-                        &mut intern_name,
-                        &mut push_type,
-                        &mut prop_ic_count,
-                    ),
+                    other => {
+                        lower_common_op(other, &mut intern_name, &mut push_type, &mut prop_ic_count)
+                    }
                 };
                 ops.push(op);
             }

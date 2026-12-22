@@ -1251,7 +1251,12 @@ impl Vm {
         let mut exec = self.frames.last().expect("active frame").exec_chunk.clone();
         let mut ip = self.frames.last().expect("active frame").ip;
         let mut local_base = self.frames.last().expect("active frame").local_base;
-        let mut current_env = self.frames.last().expect("active frame").current_env.clone();
+        let mut current_env = self
+            .frames
+            .last()
+            .expect("active frame")
+            .current_env
+            .clone();
         let mut last = std::mem::replace(
             &mut self.frames.last_mut().expect("active frame").last,
             VmValue::Nil,
@@ -1367,8 +1372,8 @@ impl Vm {
                                 &value,
                                 &exec.spans[offset],
                             )),
-                            None => {
-                                self.ensure_fast_type_slow(
+                            None => self
+                                .ensure_fast_type_slow(
                                     &format!("变量“{}”", meta.name),
                                     expected,
                                     &value,
@@ -1378,8 +1383,7 @@ impl Vm {
                                 .map(|()| {
                                     self.locals[local_base + usize::from(slot)] = value.clone();
                                     last = value;
-                                })
-                            }
+                                }),
                         }
                     }
                 }
@@ -1792,12 +1796,7 @@ impl Vm {
                                     _ => {
                                         let arguments = self.stack.split_off(callee_idx + 1);
                                         self.stack.pop();
-                                        self.call_native(
-                                            native.kind,
-                                            &arguments,
-                                            &span,
-                                            &directory,
-                                        )
+                                        self.call_native(native.kind, &arguments, &span, &directory)
                                     }
                                 };
                                 match call_res {
@@ -1990,16 +1989,18 @@ impl Vm {
                     _ => Err(error(&exec.spans[offset], "值栈为空")),
                 },
                 ExecOp::SetIndex => match (self.stack.pop(), self.stack.pop(), self.stack.pop()) {
-                    (Some(value), Some(index), Some(object)) => {
-                        self.set_index(object, index, value.clone(), &exec.spans[offset])
-                            .map(|()| last = value)
-                    }
+                    (Some(value), Some(index), Some(object)) => self
+                        .set_index(object, index, value.clone(), &exec.spans[offset])
+                        .map(|()| last = value),
                     _ => Err(error(&exec.spans[offset], "值栈为空")),
                 },
-                ExecOp::GetSuper(name) => {
-                    self.get_super(&current_env, &exec.names[name as usize], &exec.spans[offset])
-                        .map(|value| self.stack.push(value))
-                }
+                ExecOp::GetSuper(name) => self
+                    .get_super(
+                        &current_env,
+                        &exec.names[name as usize],
+                        &exec.spans[offset],
+                    )
+                    .map(|value| self.stack.push(value)),
                 ExecOp::IsType(type_idx) => match self.stack.pop() {
                     Some(value) => {
                         let expected = &exec.types[type_idx as usize];
@@ -2338,55 +2339,56 @@ impl Vm {
         }
 
         let new_local_base = self.locals.len();
-        let frame_env = if exec_chunk.uses_fast_slots && exec_chunk.has_this_slot == instance.is_some()
-        {
-            let total_slots = exec_chunk.local_meta.len();
-            self.locals.reserve(total_slots);
-            if let Some(inst) = instance {
-                self.locals.push(VmValue::Instance(inst));
-            }
-            self.locals.extend(self.stack.drain(callee_idx + 1..));
-            self.stack.pop(); // pop callee
-            let filled = usize::from(exec_chunk.has_this_slot) + arg_count;
-            if total_slots > filled {
-                self.locals.resize(new_local_base + total_slots, VmValue::Nil);
-            }
-            closure.closure.clone()
-        } else {
-            let environment = self.child_env(closure.closure.clone());
-            {
-                let mut env_mut = environment.borrow_mut();
+        let frame_env =
+            if exec_chunk.uses_fast_slots && exec_chunk.has_this_slot == instance.is_some() {
+                let total_slots = exec_chunk.local_meta.len();
+                self.locals.reserve(total_slots);
                 if let Some(inst) = instance {
-                    env_mut.insert(
-                        "此".into(),
-                        Binding {
-                            value: VmValue::Instance(inst),
-                            mutable: false,
-                            fast_type: None,
-                            type_environment: None,
-                        },
-                    );
+                    self.locals.push(VmValue::Instance(inst));
                 }
-                for ((name, fast_type), value) in func
-                    .param_names
-                    .iter()
-                    .zip(func.param_types.iter())
-                    .zip(self.stack.drain(callee_idx + 1..))
+                self.locals.extend(self.stack.drain(callee_idx + 1..));
+                self.stack.pop(); // pop callee
+                let filled = usize::from(exec_chunk.has_this_slot) + arg_count;
+                if total_slots > filled {
+                    self.locals
+                        .resize(new_local_base + total_slots, VmValue::Nil);
+                }
+                closure.closure.clone()
+            } else {
+                let environment = self.child_env(closure.closure.clone());
                 {
-                    env_mut.insert(
-                        name.to_string(),
-                        Binding {
-                            value,
-                            mutable: true,
-                            fast_type: fast_type.clone(),
-                            type_environment: Some(Rc::downgrade(&closure.closure)),
-                        },
-                    );
+                    let mut env_mut = environment.borrow_mut();
+                    if let Some(inst) = instance {
+                        env_mut.insert(
+                            "此".into(),
+                            Binding {
+                                value: VmValue::Instance(inst),
+                                mutable: false,
+                                fast_type: None,
+                                type_environment: None,
+                            },
+                        );
+                    }
+                    for ((name, fast_type), value) in func
+                        .param_names
+                        .iter()
+                        .zip(func.param_types.iter())
+                        .zip(self.stack.drain(callee_idx + 1..))
+                    {
+                        env_mut.insert(
+                            name.to_string(),
+                            Binding {
+                                value,
+                                mutable: true,
+                                fast_type: fast_type.clone(),
+                                type_environment: Some(Rc::downgrade(&closure.closure)),
+                            },
+                        );
+                    }
                 }
-            }
-            self.stack.pop(); // pop callee
-            environment
-        };
+                self.stack.pop(); // pop callee
+                environment
+            };
 
         self.frames.push(CallFrame {
             exec_chunk: exec_chunk.clone(),
@@ -2758,12 +2760,9 @@ impl Vm {
     ) -> Result<(), VmError> {
         match expected.fast_matches(value) {
             Some(true) => Ok(()),
-            Some(false) => Err(self.type_mismatch_error(
-                &format!("变量“{var_name}”"),
-                expected,
-                value,
-                span,
-            )),
+            Some(false) => {
+                Err(self.type_mismatch_error(&format!("变量“{var_name}”"), expected, value, span))
+            }
             None => self.ensure_fast_type_slow(
                 &format!("变量“{var_name}”"),
                 expected,
@@ -3049,7 +3048,10 @@ impl Vm {
             .map_or_else(Vec::new, |sc| sc.instance_field_metas.clone());
 
         for field in &prototype.fields {
-            let initial = field.prototype.initial_slot.map(|slot| initials[slot].clone());
+            let initial = field
+                .prototype
+                .initial_slot
+                .map(|slot| initials[slot].clone());
             if let Some(value) = &initial {
                 self.ensure_fast_type_with_subject(
                     &format!("域“{}”", field.prototype.name),
@@ -3268,8 +3270,7 @@ impl Vm {
         let stack_base = self.stack.len();
         let new_local_base = self.locals.len();
 
-        for (idx, (param_type, value)) in
-            func.param_types.iter().zip(arguments.iter()).enumerate()
+        for (idx, (param_type, value)) in func.param_types.iter().zip(arguments.iter()).enumerate()
         {
             if let Some(expected) = param_type
                 && let Err(err) = self.ensure_fast_type_for_var(
@@ -4025,7 +4026,9 @@ impl Vm {
                 value => Err(error(span, format!("“弹出”不适用于{}", value.type_name()))),
             },
             NativeKind::HasKey => match &arguments[0] {
-                VmValue::Map(value) => Ok(VmValue::Bool(value.borrow().contains_key(&arguments[1]))),
+                VmValue::Map(value) => {
+                    Ok(VmValue::Bool(value.borrow().contains_key(&arguments[1])))
+                }
                 value => Err(error(span, format!("“有键”不适用于{}", value.type_name()))),
             },
             NativeKind::Insert => match &arguments[0] {
