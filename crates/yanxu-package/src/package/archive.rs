@@ -460,6 +460,12 @@ fn extract_tar_reader_with_limits<R: Read>(
             continue;
         }
         if entry_type.is_dir() {
+            if relative
+                .components()
+                .all(|component| matches!(component, Component::CurDir))
+            {
+                continue;
+            }
             paths
                 .insert_directory(&relative)
                 .map_err(|error| package_path_manifest_error(archive, error))?;
@@ -926,6 +932,68 @@ mod tests {
                 .unwrap_err()
                 .code,
             crate::path_policy::PACKAGE_PATH_COLLISION_CODE
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn curdir_root_directory_entry_in_tar_is_accepted() {
+        let root = temporary_directory("curdir-root-directory");
+        let archive_path = root.join("curdir.tar.gz");
+        let encoder = flate2::write::GzEncoder::new(
+            fs::File::create(&archive_path).unwrap(),
+            flate2::Compression::fast(),
+        );
+        let mut builder = tar::Builder::new(encoder);
+
+        let mut root_dir = tar::Header::new_gnu();
+        root_dir.set_entry_type(tar::EntryType::Directory);
+        root_dir.set_size(0);
+        root_dir.set_mode(0o755);
+        root_dir.set_cksum();
+        builder
+            .append_data(&mut root_dir, "./", io::empty())
+            .unwrap();
+
+        let mut manifest = tar::Header::new_gnu();
+        let manifest_bytes =
+            "[包]\n格式=2\n名称='示例'\n版本='1.0.0'\n入口='src/主.yx'\n".as_bytes();
+        manifest.set_size(manifest_bytes.len() as u64);
+        manifest.set_mode(0o644);
+        manifest.set_cksum();
+        builder
+            .append_data(&mut manifest, "./言序.toml", manifest_bytes)
+            .unwrap();
+
+        let mut src_dir = tar::Header::new_gnu();
+        src_dir.set_entry_type(tar::EntryType::Directory);
+        src_dir.set_size(0);
+        src_dir.set_mode(0o755);
+        src_dir.set_cksum();
+        builder
+            .append_data(&mut src_dir, "./src/", io::empty())
+            .unwrap();
+
+        let mut entry = tar::Header::new_gnu();
+        let entry_bytes = "言 1；\n".as_bytes();
+        entry.set_size(entry_bytes.len() as u64);
+        entry.set_mode(0o644);
+        entry.set_cksum();
+        builder
+            .append_data(&mut entry, "./src/主.yx", entry_bytes)
+            .unwrap();
+
+        builder.into_inner().unwrap().finish().unwrap();
+
+        let destination = root.join("out");
+        extract_archive_with_limits(&archive_path, &destination, ARCHIVE_LIMITS).unwrap();
+        assert_eq!(
+            fs::read(destination.join("言序.toml")).unwrap(),
+            manifest_bytes
+        );
+        assert_eq!(
+            fs::read(destination.join("src/主.yx")).unwrap(),
+            entry_bytes
         );
         fs::remove_dir_all(root).unwrap();
     }
