@@ -90,7 +90,17 @@ fn main() -> ExitCode {
         [command, flag] if (command == "原生" || command == "native") && flag == "--json" => {
             cli_info::native_abi()
         }
-        [command, path] if command == "查" || command == "check" => check_file(path),
+        [command] if command == "查" || command == "check" => check_target(".", false),
+        [command, flag] if (command == "查" || command == "check") && flag == "--json" => {
+            check_target(".", true)
+        }
+        [command, path] if command == "查" || command == "check" => check_target(path, false),
+        [command, path, flag] if (command == "查" || command == "check") && flag == "--json" => {
+            check_target(path, true)
+        }
+        [command, flag, path] if (command == "查" || command == "check") && flag == "--json" => {
+            check_target(path, true)
+        }
         [command] if command == "包" || command == "package" => package_info("."),
         [command, action]
             if (command == "包" || command == "package")
@@ -254,28 +264,37 @@ fn run_file(path: &str, arguments: &[String]) -> ExitCode {
     }
 }
 
-fn check_file(path: &str) -> ExitCode {
-    let (canonical, source, statements) = match source_file(path) {
-        Ok(result) => result,
+fn check_target(path: &str, as_json: bool) -> ExitCode {
+    let report = match yanxu::diagnostic::check_path(path) {
+        Ok(report) => report,
         Err(error) => return fail(error),
     };
-    for finding in yanxu::migration::analyze(&source) {
-        eprintln!("{}", finding.render(path));
-    }
-    match yanxu::type_checker::check_in_directory(
-        &statements,
-        canonical.parent().unwrap_or_else(|| Path::new(".")),
-    ) {
-        Ok(()) => {
-            println!("类型检查通过：{path}");
+    if as_json {
+        match serde_json::to_string_pretty(&report.to_json_value()) {
+            Ok(text) => println!("{text}"),
+            Err(error) => return fail(format!("序列化诊断报告失败：{error}")),
+        }
+        return if report.summary.passed {
             ExitCode::SUCCESS
-        }
-        Err(errors) => {
-            for error in errors {
-                eprintln!("{error}");
-            }
+        } else {
             ExitCode::from(1)
+        };
+    }
+    for diagnostic in &report.diagnostics {
+        eprintln!("{}", diagnostic.render_human());
+    }
+    if report.summary.passed {
+        if Path::new(path).is_dir() {
+            println!(
+                "项目检查通过：{path}（共 {} 个文件，0 错误，{} 警告）",
+                report.files_checked, report.summary.warnings
+            );
+        } else {
+            println!("类型检查通过：{path}");
         }
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
     }
 }
 
@@ -811,7 +830,8 @@ fn help() {
 
 用法：
   yanxu [文卷.yx] [-- 参数...]  以树解释器执行（兼容模式，不限制宿主能力）
-  yanxu 查 <文卷>        静态类型检查并报告弃用
+  yanxu 查 <文卷>        静态类型检查、弃用提示与默认 Lint
+  yanxu 查 [目录] [--json]  项目级或单文件静态检查并输出结构化诊断 JSON
   yanxu 字节 <文卷> [-- 参数...]  以字节码 VM 执行
   yanxu 编 <文卷或包目录> [-o 输出] [--release] [--standalone|--bundle]
                          编译完整 YXB、独立程序或当前平台桌面应用 Bundle

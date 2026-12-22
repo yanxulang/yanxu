@@ -1,0 +1,85 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://yanxu.dev/schemas/diagnostic-report-v1.json",
+  "type": "object",
+  "required": [
+    "schema",
+    "schema_version",
+    "target",
+    "files_checked",
+    "summary",
+    "diagnostics"
+  ],
+  "properties": {
+    "schema": {
+      "const": "https://yanxu.dev/schemas/diagnostic-report-v1.json"
+    },
+    "schema_version": {
+      "const": 1
+    },
+    "target": {
+      "type": "string"
+    },
+    "files_checked": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "summary": {
+      "type": "object",
+      "required": ["errors", "warnings", "notes", "passed"],
+      "properties": {
+        "errors": { "type": "integer", "minimum": 0 },
+        "warnings": { "type": "integer", "minimum": 0 },
+        "notes": { "type": "integer", "minimum": 0 },
+        "passed": { "type": "boolean" }
+      },
+      "additionalProperties": false
+    },
+    "diagnostics": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "code",
+          "category",
+          "severity",
+          "file",
+          "line",
+          "column",
+          "end_line",
+          "end_column",
+          "message"
+        ],
+        "properties": {
+          "code": { "type": "string" },
+          "category": {
+            "enum": [
+              "lex",
+              "parse",
+              "name",
+              "type",
+              "runtime",
+              "permission",
+              "package",
+              "deprecation",
+              "lint"
+            ]
+          },
+          "severity": {
+            "enum": ["error", "warning", "note"]
+          },
+          "file": { "type": "string" },
+          "line": { "type": "integer", "minimum": 1 },
+          "column": { "type": "integer", "minimum": 1 },
+          "end_line": { "type": "integer", "minimum": 1 },
+          "end_column": { "type": "integer", "minimum": 1 },
+          "message": { "type": "string" },
+          "hint": { "type": "string" },
+          "help_url": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  "additionalProperties": false
+}
