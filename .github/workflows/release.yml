@@ -79,7 +79,7 @@ jobs:
               git diff --name-only "$tag_commit" "$GITHUB_SHA" |
                 while IFS= read -r path; do
                   case "$path" in
-                    .github/workflows/auto-release.yml|.github/workflows/dynamic-safety.yml|.github/workflows/release.yml) ;;
+                    .github/workflows/auto-release.yml|.github/workflows/dynamic-safety.yml|.github/workflows/package-release.yml|.github/workflows/quality.yml|.github/workflows/release.yml) ;;
                     *) printf '%s\n' "$path" ;;
                   esac
                 done
@@ -183,7 +183,7 @@ jobs:
           - target: x86_64-apple-darwin
             runner: macos-15-intel
           - target: aarch64-apple-darwin
-            runner: macos-latest
+            runner: macos-15
           - target: x86_64-pc-windows-msvc
             runner: windows-latest
           - target: aarch64-pc-windows-msvc
@@ -586,7 +586,7 @@ jobs:
           - target: x86_64-apple-darwin
             runner: macos-15-intel
           - target: aarch64-apple-darwin
-            runner: macos-latest
+            runner: macos-15
           - target: x86_64-pc-windows-msvc
             runner: windows-latest
           - target: aarch64-pc-windows-msvc

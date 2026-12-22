@@ -5829,6 +5829,7 @@ fn publish_registry_tree_locked(
     validate_registry_root(key, candidate.path(), Some(tree_checksum))?;
     candidate.publish(&generation)?;
     sync_registry_directory_parent(&generation)?;
+    finalize_published_resolution_generation_root(&generation)?;
     validate_registry_generation(key, &generation, tree_checksum)
 }
 
@@ -8308,6 +8309,13 @@ fn sync_resolution_directories(_root: &Path) -> Result<(), ManifestError> {
 }
 
 fn set_resolution_generation_read_only(path: &Path) -> Result<(), ManifestError> {
+    set_resolution_generation_read_only_inner(path, true)
+}
+
+fn set_resolution_generation_read_only_inner(
+    path: &Path,
+    lock_self: bool,
+) -> Result<(), ManifestError> {
     let metadata = fs::symlink_metadata(path).map_err(|error| {
         manifest_error(path, None, format!("不能检查依赖 generation 权限：{error}"))
     })?;
@@ -8333,7 +8341,7 @@ fn set_resolution_generation_read_only(path: &Path) -> Result<(), ManifestError>
                     format!("不能读取依赖 generation 目录项：{error}"),
                 )
             })?;
-            set_resolution_generation_read_only(&entry.path())?;
+            set_resolution_generation_read_only_inner(&entry.path(), true)?;
         }
     } else if !metadata.is_file() {
         return Err(manifest_error(
@@ -8341,6 +8349,9 @@ fn set_resolution_generation_read_only(path: &Path) -> Result<(), ManifestError>
             None,
             "依赖 generation 只能包含普通目录和文件",
         ));
+    }
+    if !lock_self {
+        return Ok(());
     }
     let mut permissions = metadata.permissions();
     #[cfg(unix)]
@@ -8356,8 +8367,58 @@ fn set_resolution_generation_read_only(path: &Path) -> Result<(), ManifestError>
 }
 
 fn prepare_resolution_generation_for_publish(path: &Path) -> Result<(), ManifestError> {
-    set_resolution_generation_read_only(path)?;
+    // 保持临时根目录本身可写，避免 macOS 15 APFS / BSD 上 rename(2) 对 0o500 目录返回 EACCES；
+    // 全部子目录与文件仍在原子发布前收紧为只读并落盘，发布后立即锁定根目录权限。
+    set_resolution_generation_read_only_inner(path, false)?;
     sync_resolution_generation_metadata(path)
+}
+
+fn finalize_published_resolution_generation_root(path: &Path) -> Result<(), ManifestError> {
+    let metadata = fs::symlink_metadata(path).map_err(|error| {
+        manifest_error(
+            path,
+            None,
+            format!("不能检查已发布 generation 权限：{error}"),
+        )
+    })?;
+    if metadata.file_type().is_symlink()
+        || standard_metadata_is_reparse(&metadata)
+        || !metadata.is_dir()
+    {
+        return Err(manifest_error(
+            path,
+            None,
+            "已发布 generation 根目录必须是普通目录",
+        ));
+    }
+    let mut permissions = metadata.permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        permissions.set_mode(0o500);
+    }
+    #[cfg(not(unix))]
+    permissions.set_readonly(true);
+    fs::set_permissions(path, permissions).map_err(|error| {
+        manifest_error(
+            path,
+            None,
+            format!("不能锁定已发布 generation 根目录权限：{error}"),
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        fs::File::open(path)
+            .and_then(|entry| entry.sync_all())
+            .map_err(|error| {
+                manifest_error(
+                    path,
+                    None,
+                    format!("不能同步已发布 generation 根目录：{error}"),
+                )
+            })?;
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -11803,6 +11864,7 @@ mod tests {
         let generation_root = resolved.root.clone();
         let generation_parent = generation_root.parent().unwrap();
         fs::set_permissions(generation_parent, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&generation_root, fs::Permissions::from_mode(0o700)).unwrap();
         let captured = generation_parent.join("captured-package");
         fs::rename(&generation_root, &captured).unwrap();
         write(&generation_root.join("主.yx"), "公 定 值：数 为 9；\n");
@@ -11810,6 +11872,7 @@ mod tests {
 
         fs::remove_dir_all(&generation_root).unwrap();
         fs::rename(captured, &generation_root).unwrap();
+        fs::set_permissions(&generation_root, fs::Permissions::from_mode(0o500)).unwrap();
         fs::set_permissions(generation_parent, fs::Permissions::from_mode(0o500)).unwrap();
         fs::remove_dir_all(root).ok();
     }
