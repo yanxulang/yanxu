@@ -638,6 +638,35 @@ fn resolve_existing_discovered_path(path: &Path) -> Result<Option<PathBuf>, Mani
     }
 }
 
+fn has_nested_manifest_between(root: &Path, target: &Path) -> Result<bool, ManifestError> {
+    let mut current = if target.is_dir() {
+        target.to_path_buf()
+    } else {
+        target
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf()
+    };
+    while current != root && current.starts_with(root) {
+        let candidate = current.join(MANIFEST_NAME);
+        match fs::symlink_metadata(&candidate) {
+            Ok(_) => return Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(manifest_error(
+                    &candidate,
+                    None,
+                    format!("不能检查包清单候选：{error}"),
+                ));
+            }
+        }
+        if !current.pop() {
+            break;
+        }
+    }
+    Ok(false)
+}
+
 impl TrustedPackageRoots {
     /// 发现包含 `start` 的最深包并把其规范根加入当前授权集合。
     ///
@@ -709,6 +738,34 @@ impl TrustedPackageRoots {
         requested_or_joined: &Path,
         allow_cross_package: bool,
     ) -> Result<(ResolvedImportFile, ModuleAuthority), ManifestError> {
+        if let Some(root_identity) = self
+            .matching_root_identity(requested_or_joined)
+            .map(Path::to_path_buf)
+            && requested_or_joined.starts_with(&root_identity)
+            && current_base.starts_with(&root_identity)
+            && !has_nested_manifest_between(&root_identity, requested_or_joined)?
+        {
+            self.validate_requested_portability(requested_or_joined)
+                .map_err(|error| package_path_manifest_error(requested_or_joined, error))?;
+            self.validate_requested_import(current_base, requested_or_joined, allow_cross_package)
+                .map_err(|error| package_path_manifest_error(requested_or_joined, error))?;
+            if let Ok(Some(resolved)) = self.resolve_existing_module_file(requested_or_joined) {
+                let canonical = resolved.path().to_path_buf();
+                if canonical == requested_or_joined
+                    || !has_nested_manifest_between(&root_identity, &canonical)?
+                {
+                    let authority = self
+                        .authorize_import(
+                            current_base,
+                            requested_or_joined,
+                            &canonical,
+                            allow_cross_package,
+                        )
+                        .map_err(|error| package_path_manifest_error(requested_or_joined, error))?;
+                    return Ok((ResolvedImportFile::package(resolved), authority));
+                }
+            }
+        }
         self.prepare_import(current_base, requested_or_joined, allow_cross_package)?;
         let resolved_requested = resolve_existing_discovered_path(requested_or_joined)?;
         let requested_for_resolution = resolved_requested.as_deref().unwrap_or(requested_or_joined);
