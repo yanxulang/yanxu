@@ -1,7 +1,8 @@
 //! 言序 Language Server Protocol 实现。
 //!
 //! 服务以 UTF-16 LSP 坐标对外，语义功能共享 [`crate::semantic::SemanticIndex`]，
-//! 包括补全、定义、引用、重命名、悬停和文档符号。
+//! 包括补全、定义、引用、重命名、悬停和文档符号。同一会话中，未变化的补全、
+//! 定义和悬停复用模块图与语义索引；文档全文替换只丢掉该文档和它的反向依赖。
 
 use crate::ast::{Stmt, StmtKind, TypePath, Visibility};
 use crate::semantic::{SemanticIndex, Symbol, SymbolKind};
@@ -9,7 +10,7 @@ use crate::source::{SourceFile, Span};
 use crate::token::TokenKind;
 use crate::type_model::{ModuleId, TypeDeclarationKind, TypeId};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -54,7 +55,7 @@ pub fn serve() -> io::Result<()> {
 }
 
 fn serve_io<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> io::Result<()> {
-    let mut documents = HashMap::<String, String>::new();
+    let mut session = LspSession::default();
     while let Some(message) = read_message(&mut reader)? {
         let method = message.get("method").and_then(Value::as_str).unwrap_or("");
         let id = message.get("id").cloned();
@@ -68,9 +69,9 @@ fn serve_io<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> io::Result<()
                     let uri = document.get("uri").and_then(Value::as_str).unwrap_or("");
                     let text = document.get("text").and_then(Value::as_str).unwrap_or("");
                     if validate_lsp_source_size(uri, text).is_ok() {
-                        documents.insert(uri.into(), text.into());
+                        session.set_document(uri, text);
                     } else {
-                        documents.remove(uri);
+                        session.close_document(uri);
                     }
                     publish(&mut writer, uri, text)?;
                 }
@@ -82,27 +83,28 @@ fn serve_io<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> io::Result<()
                     .and_then(Value::as_str)
                 {
                     if validate_lsp_source_size(uri, text).is_ok() {
-                        documents.insert(uri.into(), text.into());
+                        session.set_document(uri, text);
                     } else {
-                        documents.remove(uri);
+                        session.close_document(uri);
                     }
                     publish(&mut writer, uri, text)?;
                 }
             }
             "textDocument/didClose" => {
                 let uri = document_uri(&message);
-                documents.remove(uri);
+                session.close_document(uri);
                 publish_diagnostics(&mut writer, uri, &[])?;
             }
             "textDocument/formatting" => {
                 let uri = document_uri(&message);
+                let source = session.document_source(uri).map(str::to_owned);
                 let edits = validate_lsp_document_path(uri)
                     .ok()
-                    .and_then(|()| documents.get(uri))
+                    .and(source)
                     .and_then(|source| {
-                        crate::parse_named(source, uri).ok().map(|statements| {
+                        crate::parse_named(&source, uri).ok().map(|statements| {
                             json!([{
-                                "range": full_document_range(source),
+                                "range": full_document_range(&source),
                                 "newText": crate::formatter::format(&statements)
                             }])
                         })
@@ -117,8 +119,9 @@ fn serve_io<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> io::Result<()
             | "textDocument/hover"
             | "textDocument/documentSymbol" => {
                 let uri = document_uri(&message);
-                let result = documents.get(uri).map_or(Value::Null, |source| {
-                    semantic_response(method, uri, source, &message)
+                let source = session.document_source(uri).map(str::to_owned);
+                let result = source.map_or(Value::Null, |source| {
+                    session.semantic_response(method, uri, &source, &message)
                 });
                 respond(&mut writer, id, result)?;
             }
@@ -146,102 +149,15 @@ fn initialize_result() -> Value {
     })
 }
 
+#[cfg(test)]
 fn semantic_response(method: &str, uri: &str, source: &str, request: &Value) -> Value {
-    if validate_lsp_document_path(uri).is_err() || validate_lsp_source_size(uri, source).is_err() {
-        return if matches!(
-            method,
-            "textDocument/completion" | "textDocument/references" | "textDocument/documentSymbol"
-        ) {
-            json!([])
-        } else {
-            Value::Null
-        };
-    }
-    let (line, utf16_column) = request_position(request);
-    let column = character_column(source, line, utf16_column);
-    let Ok(index) = SemanticIndex::build(source, uri) else {
-        return if method == "textDocument/completion" {
-            with_package_completions(
-                completion_items(
-                    None,
-                    line,
-                    column,
-                    standard_module_at_completion(source, line, column).as_deref(),
-                ),
-                uri,
-                source,
-                line,
-                column,
-            )
-        } else if method == "textDocument/documentSymbol" {
-            json!([])
-        } else {
-            Value::Null
-        };
-    };
-    match method {
-        "textDocument/completion" => with_package_completions(
-            completion_items(
-                Some(&index),
-                line,
-                column,
-                standard_module_at_completion(source, line, column).as_deref(),
-            ),
-            uri,
-            source,
-            line,
-            column,
-        ),
-        "textDocument/definition" => qualified_definition(uri, source, line, column)
-            .unwrap_or_else(|| definition(&index, uri, source, line, column)),
-        "textDocument/references" => references(
-            &index,
-            uri,
-            source,
-            line,
-            column,
-            request
-                .pointer("/params/context/includeDeclaration")
-                .and_then(Value::as_bool)
-                .unwrap_or(true),
-        ),
-        "textDocument/prepareRename" => {
-            if qualified_external_symbol(uri, source, line, column) {
-                Value::Null
-            } else {
-                prepare_rename(&index, source, line, column)
-            }
-        }
-        "textDocument/rename" => {
-            if qualified_external_symbol(uri, source, line, column) {
-                Value::Null
-            } else {
-                rename(&index, uri, source, line, column, request)
-            }
-        }
-        "textDocument/hover" => qualified_hover(uri, source, line, column)
-            .unwrap_or_else(|| hover(&index, source, line, column)),
-        "textDocument/documentSymbol" => document_symbols(&index, source),
-        _ => Value::Null,
-    }
-}
-
-fn with_package_completions(
-    mut completion: Value,
-    uri: &str,
-    source: &str,
-    line: usize,
-    column: usize,
-) -> Value {
-    if let Some(items) = completion["items"].as_array_mut() {
-        items.extend(package_completion_items(uri, source, line, column));
-        items.extend(qualified_module_completion_items(uri, source, line, column));
-        items.extend(package_member_completion_items(uri, source, line, column));
-    }
-    completion
+    let mut session = LspSession::default();
+    session.set_document(uri, source);
+    session.semantic_response(method, uri, source, request)
 }
 
 fn package_member_completion_items(
+    session: &mut LspSession,
     uri: &str,
     source: &str,
     line: usize,
@@ -327,9 +243,13 @@ fn package_member_completion_items(
             _ => None,
         })
         .collect::<std::collections::HashSet<_>>();
-    let Ok(index) = SemanticIndex::build(&module_source, &module_name) else {
+    if session
+        .ensure_external_index(&module_name, &module_source)
+        .is_err()
+    {
         return Vec::new();
-    };
+    }
+    let index = &session.external_indexes[&module_name].1;
     index
         .symbols()
         .iter()
@@ -528,10 +448,28 @@ fn validate_lsp_file_path(path: &Path) -> Result<Option<PathBuf>, LspPathError> 
     Ok(canonical)
 }
 
-struct LspModuleGraph {
-    root: ModuleId,
+#[derive(Default)]
+struct LspSession {
+    documents: HashMap<String, OpenDocument>,
     modules: BTreeMap<ModuleId, LspModule>,
+    complete_modules: BTreeSet<ModuleId>,
+    dependencies: BTreeMap<ModuleId, BTreeSet<ModuleId>>,
+    reverse_dependencies: BTreeMap<ModuleId, BTreeSet<ModuleId>>,
+    fresh_roots: HashMap<String, FreshRoot>,
+    loading: BTreeSet<ModuleId>,
+    external_indexes: HashMap<String, (String, SemanticIndex)>,
     trusted_package_roots: crate::package::TrustedPackageRoots,
+    parsed_modules: usize,
+}
+
+struct OpenDocument {
+    source: String,
+    index: Option<SemanticIndex>,
+}
+
+struct FreshRoot {
+    source: String,
+    root: ModuleId,
 }
 
 struct LspModule {
@@ -556,8 +494,236 @@ struct QualifiedSelection {
     span: Span,
 }
 
-impl LspModuleGraph {
-    fn build(uri: &str, source: &str) -> Result<Self, String> {
+fn resolve_module<'a>(
+    modules: &'a BTreeMap<ModuleId, LspModule>,
+    root: &ModuleId,
+    segments: &[String],
+) -> Option<&'a LspModule> {
+    let root = modules.get(root)?;
+    let (alias, rest) = segments.split_first()?;
+    let mut module_id = root.imports.get(alias)?;
+    for segment in rest {
+        let module = modules.get(module_id)?;
+        module_id = module.exports.get(segment)?.target_module.as_ref()?;
+    }
+    modules.get(module_id)
+}
+
+fn resolve_export<'a>(
+    modules: &'a BTreeMap<ModuleId, LspModule>,
+    root: &ModuleId,
+    segments: &[String],
+) -> Option<&'a LspExport> {
+    let (last, module_segments) = segments.split_last()?;
+    let module = resolve_module(modules, root, module_segments)?;
+    module.exports.get(last)
+}
+
+fn resolve_type(
+    modules: &BTreeMap<ModuleId, LspModule>,
+    module_id: &ModuleId,
+    path: &TypePath,
+) -> Option<TypeId> {
+    let names = path.names().map(str::to_owned).collect::<Vec<_>>();
+    let module = modules.get(module_id)?;
+    match names.as_slice() {
+        [name] => module.local_types.get(name).cloned(),
+        [alias, rest @ ..] => {
+            let mut target = module.imports.get(alias)?;
+            for segment in &rest[..rest.len().saturating_sub(1)] {
+                let module = modules.get(target)?;
+                target = module.exports.get(segment)?.target_module.as_ref()?;
+            }
+            let module = modules.get(target)?;
+            module.exports.get(rest.last()?)?.type_id.clone()
+        }
+        [] => None,
+    }
+}
+
+struct ParsedModuleSurface {
+    imports: Vec<(String, String, bool, Stmt)>,
+    exports: BTreeMap<String, LspExport>,
+    local_types: BTreeMap<String, TypeId>,
+    public_modules: Vec<(String, Symbol, Stmt)>,
+}
+
+fn parse_module_surface(
+    statements: &[Stmt],
+    semantic: &SemanticIndex,
+    module_id: &ModuleId,
+) -> ParsedModuleSurface {
+    let imports = statements
+        .iter()
+        .filter_map(|statement| match &statement.kind {
+            StmtKind::Import { path, alias } => Some((
+                path.clone(),
+                alias.clone(),
+                statement.public,
+                statement.clone(),
+            )),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let mut exports = BTreeMap::new();
+    let mut local_types = BTreeMap::new();
+    for statement in statements {
+        let (name, kind, declaration_kind) = match &statement.kind {
+            StmtKind::Let { name, mutable, .. } => (
+                name,
+                if *mutable {
+                    SymbolKind::Variable
+                } else {
+                    SymbolKind::Constant
+                },
+                None,
+            ),
+            StmtKind::Function { name, .. } => (name, SymbolKind::Function, None),
+            StmtKind::Class { name, .. } => {
+                (name, SymbolKind::Class, Some(TypeDeclarationKind::Class))
+            }
+            StmtKind::Protocol { name, .. } => (
+                name,
+                SymbolKind::Protocol,
+                Some(TypeDeclarationKind::Protocol),
+            ),
+            _ => continue,
+        };
+        let type_id =
+            declaration_kind.map(|kind| TypeId::new(module_id.clone(), name.clone(), kind));
+        if let Some(type_id) = &type_id {
+            local_types.insert(name.clone(), type_id.clone());
+        }
+        if statement.public
+            && let Some(symbol) = top_level_symbol(semantic, name, kind)
+        {
+            exports.insert(
+                name.clone(),
+                LspExport {
+                    symbol: symbol.clone(),
+                    statement: statement.clone(),
+                    module_id: module_id.clone(),
+                    type_id,
+                    target_module: None,
+                },
+            );
+        }
+    }
+    let public_modules = imports
+        .iter()
+        .filter_map(|(_, alias, public, statement)| {
+            if !public {
+                return None;
+            }
+            top_level_symbol(semantic, alias, SymbolKind::Module)
+                .cloned()
+                .map(|symbol| (alias.clone(), symbol, statement.clone()))
+        })
+        .collect();
+    ParsedModuleSurface {
+        imports,
+        exports,
+        local_types,
+        public_modules,
+    }
+}
+
+impl LspSession {
+    fn document_source(&self, uri: &str) -> Option<&str> {
+        self.documents
+            .get(uri)
+            .map(|document| document.source.as_str())
+    }
+
+    fn document_index(&self, uri: &str) -> &SemanticIndex {
+        self.documents
+            .get(uri)
+            .and_then(|document| document.index.as_ref())
+            .expect("语义索引已建立")
+    }
+
+    fn set_document(&mut self, uri: &str, text: &str) {
+        if self
+            .documents
+            .get(uri)
+            .is_some_and(|document| document.source == text)
+        {
+            return;
+        }
+        if !self.documents.contains_key(uri)
+            && self
+                .cached_source_for_uri(uri)
+                .is_some_and(|cached| cached == text)
+        {
+            self.documents.insert(
+                uri.to_owned(),
+                OpenDocument {
+                    source: text.to_owned(),
+                    index: None,
+                },
+            );
+            return;
+        }
+        if let Some(document) = self.documents.get_mut(uri) {
+            document.source = text.to_owned();
+            document.index = None;
+        } else {
+            self.documents.insert(
+                uri.to_owned(),
+                OpenDocument {
+                    source: text.to_owned(),
+                    index: None,
+                },
+            );
+        }
+        self.invalidate_uri(uri);
+    }
+
+    fn close_document(&mut self, uri: &str) {
+        self.documents.remove(uri);
+        self.invalidate_uri(uri);
+    }
+
+    fn ensure_index(&mut self, uri: &str, source: &str) -> Result<(), crate::YanxuError> {
+        let source_changed = self
+            .documents
+            .get(uri)
+            .is_some_and(|document| document.source != source);
+        if source_changed || !self.documents.contains_key(uri) {
+            self.set_document(uri, source);
+        }
+        if self
+            .documents
+            .get(uri)
+            .is_some_and(|document| document.index.is_some())
+        {
+            return Ok(());
+        }
+        let index = SemanticIndex::build(source, uri)?;
+        if let Some(document) = self.documents.get_mut(uri) {
+            document.index = Some(index);
+        }
+        Ok(())
+    }
+
+    fn ensure_external_index(&mut self, key: &str, source: &str) -> Result<(), crate::YanxuError> {
+        if self
+            .external_indexes
+            .get(key)
+            .is_some_and(|(cached, _)| cached == source)
+        {
+            return Ok(());
+        }
+        let index = SemanticIndex::build(source, key)?;
+        self.external_indexes
+            .insert(key.to_owned(), (source.to_owned(), index));
+        Ok(())
+    }
+
+    fn ensure_graph(&mut self, uri: &str, source: &str) -> Result<ModuleId, String> {
+        if let Some(root) = self.fresh_root(uri, source) {
+            return Ok(root);
+        }
         validate_lsp_source_size(uri, source)
             .map_err(|error| format!("[{}] {}", error.code(), error.diagnostic_message()))?;
         let path = uri_file_path(uri).ok_or_else(|| "文档 URI 不是文件".to_owned())?;
@@ -565,21 +731,317 @@ impl LspModuleGraph {
             .map_err(|error| format!("[{}] {}", error.code, error.message))?
             .unwrap_or_else(|| path.clone());
         let root = ModuleId::for_path(&canonical);
-        let mut trusted_package_roots = crate::package::TrustedPackageRoots::default();
-        trusted_package_roots
+        if self.complete_modules.contains(&root)
+            && self
+                .modules
+                .get(&root)
+                .is_some_and(|module| module.source == source)
+            && !self.closure_complete(&root)
+        {
+            self.clear_outgoing(&root);
+            self.modules.remove(&root);
+            self.complete_modules.remove(&root);
+        }
+        self.trusted_package_roots = crate::package::TrustedPackageRoots::default();
+        self.trusted_package_roots
             .insert_discovered(&canonical)
             .map_err(|error| error.to_string())?;
-        let mut graph = Self {
-            root: root.clone(),
-            modules: BTreeMap::new(),
-            trusted_package_roots,
-        };
         let directory = canonical
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf();
-        graph.load_module(root, canonical, source.to_owned(), &directory)?;
-        Ok(graph)
+        self.load_module(root.clone(), canonical, source.to_owned(), &directory)?;
+        if !self.closure_complete(&root) {
+            return Err("模块图依赖没有完成".to_owned());
+        }
+        self.fresh_roots.insert(
+            uri.to_owned(),
+            FreshRoot {
+                source: source.to_owned(),
+                root: root.clone(),
+            },
+        );
+        Ok(root)
+    }
+
+    fn semantic_response(
+        &mut self,
+        method: &str,
+        uri: &str,
+        source: &str,
+        request: &Value,
+    ) -> Value {
+        if validate_lsp_document_path(uri).is_err()
+            || validate_lsp_source_size(uri, source).is_err()
+        {
+            return if matches!(
+                method,
+                "textDocument/completion"
+                    | "textDocument/references"
+                    | "textDocument/documentSymbol"
+            ) {
+                json!([])
+            } else {
+                Value::Null
+            };
+        }
+        let (line, utf16_column) = request_position(request);
+        let column = character_column(source, line, utf16_column);
+        let index_ready = self.ensure_index(uri, source).is_ok();
+        if request_needs_module_graph(method, uri, source, line, column) {
+            let _ = self.ensure_graph(uri, source);
+        }
+        if !index_ready {
+            return if method == "textDocument/completion" {
+                self.with_package_completions(
+                    completion_items(
+                        None,
+                        line,
+                        column,
+                        standard_module_at_completion(source, line, column).as_deref(),
+                    ),
+                    uri,
+                    source,
+                    line,
+                    column,
+                )
+            } else if method == "textDocument/documentSymbol" {
+                json!([])
+            } else {
+                Value::Null
+            };
+        }
+        match method {
+            "textDocument/completion" => {
+                let items = {
+                    let index = self
+                        .documents
+                        .get(uri)
+                        .and_then(|document| document.index.as_ref());
+                    completion_items(
+                        index,
+                        line,
+                        column,
+                        standard_module_at_completion(source, line, column).as_deref(),
+                    )
+                };
+                self.with_package_completions(items, uri, source, line, column)
+            }
+            "textDocument/definition" => self
+                .cached_qualified_definition(uri, source, line, column)
+                .unwrap_or_else(|| definition(self.document_index(uri), uri, source, line, column)),
+            "textDocument/references" => references(
+                self.document_index(uri),
+                uri,
+                source,
+                line,
+                column,
+                request
+                    .pointer("/params/context/includeDeclaration")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+            ),
+            "textDocument/prepareRename" => {
+                if self.cached_external_symbol(uri, source, line, column) {
+                    Value::Null
+                } else {
+                    prepare_rename(self.document_index(uri), source, line, column)
+                }
+            }
+            "textDocument/rename" => {
+                if self.cached_external_symbol(uri, source, line, column) {
+                    Value::Null
+                } else {
+                    rename(self.document_index(uri), uri, source, line, column, request)
+                }
+            }
+            "textDocument/hover" => self
+                .cached_qualified_hover(uri, source, line, column)
+                .unwrap_or_else(|| hover(self.document_index(uri), source, line, column)),
+            "textDocument/documentSymbol" => document_symbols(self.document_index(uri), source),
+            _ => Value::Null,
+        }
+    }
+
+    fn with_package_completions(
+        &mut self,
+        mut completion: Value,
+        uri: &str,
+        source: &str,
+        line: usize,
+        column: usize,
+    ) -> Value {
+        if let Some(items) = completion["items"].as_array_mut() {
+            items.extend(package_completion_items(uri, source, line, column));
+        }
+        if let Some(root) = self.fresh_root(uri, source) {
+            let qualified =
+                qualified_module_completion_items(&self.modules, &root, source, line, column);
+            if let Some(items) = completion["items"].as_array_mut() {
+                items.extend(qualified);
+            }
+        }
+        let members = package_member_completion_items(self, uri, source, line, column);
+        if let Some(items) = completion["items"].as_array_mut() {
+            items.extend(members);
+        }
+        completion
+    }
+
+    fn cached_qualified_definition(
+        &self,
+        uri: &str,
+        source: &str,
+        line: usize,
+        column: usize,
+    ) -> Option<Value> {
+        let root = self.fresh_root(uri, source)?;
+        qualified_definition(&self.modules, &root, uri, source, line, column)
+    }
+
+    fn cached_qualified_hover(
+        &self,
+        uri: &str,
+        source: &str,
+        line: usize,
+        column: usize,
+    ) -> Option<Value> {
+        let root = self.fresh_root(uri, source)?;
+        qualified_hover(&self.modules, &root, uri, source, line, column)
+    }
+
+    fn cached_external_symbol(&self, uri: &str, source: &str, line: usize, column: usize) -> bool {
+        let Some(root) = self.fresh_root(uri, source) else {
+            return false;
+        };
+        qualified_external_symbol(&self.modules, &root, uri, source, line, column)
+    }
+
+    fn fresh_root(&self, uri: &str, source: &str) -> Option<ModuleId> {
+        let fresh = self.fresh_roots.get(uri)?;
+        if fresh.source != source || !self.closure_complete(&fresh.root) {
+            return None;
+        }
+        Some(fresh.root.clone())
+    }
+
+    fn closure_complete(&self, root: &ModuleId) -> bool {
+        let mut stack = vec![root.clone()];
+        let mut seen = BTreeSet::new();
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            if matches!(id, ModuleId::Standard { .. }) {
+                continue;
+            }
+            if !self.complete_modules.contains(&id) || !self.modules.contains_key(&id) {
+                return false;
+            }
+            if let Some(dependencies) = self.dependencies.get(&id) {
+                stack.extend(dependencies.iter().cloned());
+            }
+        }
+        true
+    }
+
+    fn cached_source_for_uri(&self, uri: &str) -> Option<&str> {
+        if let Some(module) = self.modules.values().find(|module| module.uri == uri) {
+            return Some(module.source.as_str());
+        }
+        let id = module_id_for_uri(uri)?;
+        self.modules.get(&id).map(|module| module.source.as_str())
+    }
+
+    fn invalidate_uri(&mut self, uri: &str) {
+        self.fresh_roots.remove(uri);
+        let mut ids = BTreeSet::new();
+        if let Some(id) = module_id_for_uri(uri) {
+            ids.insert(id);
+        }
+        let canonical_uri = uri_file_path(uri).and_then(|path| {
+            let canonical = fs::canonicalize(&path).unwrap_or(path);
+            url::Url::from_file_path(canonical)
+                .ok()
+                .map(|url| url.to_string())
+        });
+        for (id, module) in &self.modules {
+            if module.uri == uri || canonical_uri.as_ref() == Some(&module.uri) {
+                ids.insert(id.clone());
+            }
+        }
+        for id in ids {
+            self.invalidate_module_tree(&id);
+        }
+    }
+
+    fn invalidate_module_tree(&mut self, origin: &ModuleId) {
+        let mut drop_ids = BTreeSet::new();
+        let mut stack = vec![origin.clone()];
+        while let Some(current) = stack.pop() {
+            if !drop_ids.insert(current.clone()) {
+                continue;
+            }
+            if let Some(importers) = self.reverse_dependencies.get(&current) {
+                stack.extend(importers.iter().cloned());
+            }
+        }
+        let mut uris = Vec::new();
+        for id in &drop_ids {
+            if let Some(module) = self.modules.get(id) {
+                uris.push(module.uri.clone());
+            }
+        }
+        uris.extend(
+            self.documents
+                .keys()
+                .filter(|uri| module_id_for_uri(uri).is_some_and(|id| drop_ids.contains(&id)))
+                .cloned(),
+        );
+        for id in &drop_ids {
+            self.clear_outgoing(id);
+            self.modules.remove(id);
+            self.complete_modules.remove(id);
+            self.reverse_dependencies.remove(id);
+            self.loading.remove(id);
+        }
+        for uri in uris {
+            if let Some(document) = self.documents.get_mut(&uri) {
+                document.index = None;
+            }
+        }
+        self.external_indexes.clear();
+        let roots = self
+            .fresh_roots
+            .iter()
+            .map(|(uri, fresh)| (uri.clone(), fresh.root.clone()))
+            .collect::<Vec<_>>();
+        for (uri, root) in roots {
+            if drop_ids.contains(&root) || !self.closure_complete(&root) {
+                self.fresh_roots.remove(&uri);
+            }
+        }
+    }
+
+    fn clear_outgoing(&mut self, module_id: &ModuleId) {
+        if let Some(dependencies) = self.dependencies.remove(module_id) {
+            for dependency in dependencies {
+                if let Some(importers) = self.reverse_dependencies.get_mut(&dependency) {
+                    importers.remove(module_id);
+                }
+            }
+        }
+    }
+
+    fn rollback_incomplete(&mut self, module_id: &ModuleId, imported: &BTreeSet<ModuleId>) {
+        for target in imported {
+            if let Some(importers) = self.reverse_dependencies.get_mut(target) {
+                importers.remove(module_id);
+            }
+        }
+        self.modules.remove(module_id);
+        self.complete_modules.remove(module_id);
+        self.dependencies.remove(module_id);
     }
 
     fn load_module(
@@ -589,71 +1051,40 @@ impl LspModuleGraph {
         source: String,
         directory: &Path,
     ) -> Result<(), String> {
-        if self.modules.contains_key(&module_id) {
+        if self.loading.contains(&module_id) {
             return Ok(());
         }
+        if self.complete_modules.contains(&module_id)
+            && self
+                .modules
+                .get(&module_id)
+                .is_some_and(|module| module.source == source)
+        {
+            return Ok(());
+        }
+        self.loading.insert(module_id.clone());
+        let result = self.load_module_uncached(module_id.clone(), path, source, directory);
+        self.loading.remove(&module_id);
+        result
+    }
+
+    fn load_module_uncached(
+        &mut self,
+        module_id: ModuleId,
+        path: PathBuf,
+        source: String,
+        directory: &Path,
+    ) -> Result<(), String> {
+        self.clear_outgoing(&module_id);
+        self.modules.remove(&module_id);
+        self.complete_modules.remove(&module_id);
         let parsed_source = lsp_parseable_source(&source);
         let source_name = path.display().to_string();
         let statements = crate::parse_named(&parsed_source, source_name.clone())
             .map_err(|error| error.to_string())?;
         let semantic = SemanticIndex::build(&parsed_source, &source_name)
             .map_err(|errors| format!("语义索引失败：{errors:?}"))?;
-        let imports = statements
-            .iter()
-            .filter_map(|statement| match &statement.kind {
-                StmtKind::Import { path, alias } => Some((
-                    path.clone(),
-                    alias.clone(),
-                    statement.public,
-                    statement.clone(),
-                )),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        let mut exports = BTreeMap::new();
-        let mut local_types = BTreeMap::new();
-        for statement in &statements {
-            let (name, kind, declaration_kind) = match &statement.kind {
-                StmtKind::Let { name, mutable, .. } => (
-                    name,
-                    if *mutable {
-                        SymbolKind::Variable
-                    } else {
-                        SymbolKind::Constant
-                    },
-                    None,
-                ),
-                StmtKind::Function { name, .. } => (name, SymbolKind::Function, None),
-                StmtKind::Class { name, .. } => {
-                    (name, SymbolKind::Class, Some(TypeDeclarationKind::Class))
-                }
-                StmtKind::Protocol { name, .. } => (
-                    name,
-                    SymbolKind::Protocol,
-                    Some(TypeDeclarationKind::Protocol),
-                ),
-                _ => continue,
-            };
-            let type_id =
-                declaration_kind.map(|kind| TypeId::new(module_id.clone(), name.clone(), kind));
-            if let Some(type_id) = &type_id {
-                local_types.insert(name.clone(), type_id.clone());
-            }
-            if statement.public
-                && let Some(symbol) = top_level_symbol(&semantic, name, kind)
-            {
-                exports.insert(
-                    name.clone(),
-                    LspExport {
-                        symbol: symbol.clone(),
-                        statement: statement.clone(),
-                        module_id: module_id.clone(),
-                        type_id,
-                        target_module: None,
-                    },
-                );
-            }
-        }
+        let surface = parse_module_surface(&statements, &semantic, &module_id);
         let uri = url::Url::from_file_path(&path)
             .map_err(|_| format!("不能把模块路径转换为 URI：{}", path.display()))?
             .to_string();
@@ -663,24 +1094,40 @@ impl LspModuleGraph {
                 uri,
                 source,
                 imports: BTreeMap::new(),
-                exports,
-                local_types,
+                exports: surface.exports,
+                local_types: surface.local_types,
             },
         );
-        for (requested, alias, public, statement) in imports {
-            let target = self.load_import(&requested, directory)?;
+        let mut imported = BTreeSet::new();
+        for (requested, alias, public, _) in surface.imports {
+            let target = match self.load_import(&requested, directory) {
+                Ok(target) => target,
+                Err(error) => {
+                    self.rollback_incomplete(&module_id, &imported);
+                    return Err(error);
+                }
+            };
+            imported.insert(target.clone());
+            self.reverse_dependencies
+                .entry(target.clone())
+                .or_default()
+                .insert(module_id.clone());
             let module = self
                 .modules
                 .get_mut(&module_id)
-                .expect("module inserted before imports are linked");
+                .expect("模块在链接导入前已放入缓存");
             module.imports.insert(alias.clone(), target.clone());
-            if public && let Some(symbol) = top_level_symbol(&semantic, &alias, SymbolKind::Module)
+            if public
+                && let Some((_, symbol, statement)) = surface
+                    .public_modules
+                    .iter()
+                    .find(|(name, _, _)| name == &alias)
             {
                 module.exports.insert(
                     alias,
                     LspExport {
                         symbol: symbol.clone(),
-                        statement,
+                        statement: statement.clone(),
                         module_id: module_id.clone(),
                         type_id: None,
                         target_module: Some(target),
@@ -688,6 +1135,9 @@ impl LspModuleGraph {
                 );
             }
         }
+        self.dependencies.insert(module_id.clone(), imported);
+        self.complete_modules.insert(module_id);
+        self.parsed_modules += 1;
         Ok(())
     }
 
@@ -719,50 +1169,62 @@ impl LspModuleGraph {
             .map_err(|error| error.to_string())?;
         let canonical = resolved.path().to_path_buf();
         let module_id = ModuleId::for_path(&canonical);
-        if self.modules.contains_key(&module_id) {
+        if self.loading.contains(&module_id) {
             return Ok(module_id);
         }
-        let resolved = resolved.open().map_err(|error| error.to_string())?;
-        let source = crate::package::read_resolved_module_source_snapshot(resolved)
-            .map_err(|error| format!("不能读取 LSP 模块“{}”：{error}", canonical.display()))?;
+        let open_source = self.open_source_for_path(&canonical);
+        let reusable = self.complete_modules.contains(&module_id)
+            && self.modules.get(&module_id).is_some_and(|module| {
+                open_source
+                    .as_ref()
+                    .is_none_or(|source| source == &module.source)
+            });
+        if reusable {
+            return Ok(module_id);
+        }
+        let source = if let Some(source) = open_source {
+            source
+        } else {
+            let resolved = resolved.open().map_err(|error| error.to_string())?;
+            crate::package::read_resolved_module_source_snapshot(resolved)
+                .map_err(|error| format!("不能读取 LSP 模块“{}”：{error}", canonical.display()))?
+        };
         let child_directory = canonical.parent().unwrap_or(directory).to_path_buf();
         self.load_module(module_id.clone(), canonical, source, &child_directory)?;
         Ok(module_id)
     }
 
-    fn resolve_module(&self, segments: &[String]) -> Option<&LspModule> {
-        let root = self.modules.get(&self.root)?;
-        let (alias, rest) = segments.split_first()?;
-        let mut module_id = root.imports.get(alias)?;
-        for segment in rest {
-            let module = self.modules.get(module_id)?;
-            module_id = module.exports.get(segment)?.target_module.as_ref()?;
-        }
-        self.modules.get(module_id)
+    fn open_source_for_path(&self, path: &Path) -> Option<String> {
+        let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        self.documents.iter().find_map(|(uri, document)| {
+            let document_path = uri_file_path(uri)?;
+            let document_canonical = fs::canonicalize(&document_path).unwrap_or(document_path);
+            (document_canonical == canonical).then(|| document.source.clone())
+        })
     }
+}
 
-    fn resolve_export(&self, segments: &[String]) -> Option<&LspExport> {
-        let (last, modules) = segments.split_last()?;
-        let module = self.resolve_module(modules)?;
-        module.exports.get(last)
-    }
+fn module_id_for_uri(uri: &str) -> Option<ModuleId> {
+    let path = uri_file_path(uri)?;
+    let canonical = validate_lsp_file_path(&path).ok().flatten().unwrap_or(path);
+    Some(ModuleId::for_path(&canonical))
+}
 
-    fn resolve_type(&self, module_id: &ModuleId, path: &TypePath) -> Option<TypeId> {
-        let names = path.names().map(str::to_owned).collect::<Vec<_>>();
-        let module = self.modules.get(module_id)?;
-        match names.as_slice() {
-            [name] => module.local_types.get(name).cloned(),
-            [alias, rest @ ..] => {
-                let mut target = module.imports.get(alias)?;
-                for segment in &rest[..rest.len().saturating_sub(1)] {
-                    let module = self.modules.get(target)?;
-                    target = module.exports.get(segment)?.target_module.as_ref()?;
-                }
-                let module = self.modules.get(target)?;
-                module.exports.get(rest.last()?)?.type_id.clone()
-            }
-            [] => None,
-        }
+fn request_needs_module_graph(
+    method: &str,
+    uri: &str,
+    source: &str,
+    line: usize,
+    column: usize,
+) -> bool {
+    match method {
+        "textDocument/completion" => module_path_at_completion(source, line, column).is_some(),
+        "textDocument/definition"
+        | "textDocument/hover"
+        | "textDocument/prepareRename"
+        | "textDocument/rename" => qualified_path_at(uri, source, line, column)
+            .is_some_and(|selection| selection.selected > 0),
+        _ => false,
     }
 }
 
@@ -842,7 +1304,8 @@ fn module_path_at_completion(
 }
 
 fn qualified_module_completion_items(
-    uri: &str,
+    modules: &BTreeMap<ModuleId, LspModule>,
+    root: &ModuleId,
     source: &str,
     line: usize,
     column: usize,
@@ -850,10 +1313,7 @@ fn qualified_module_completion_items(
     let Some((segments, type_context)) = module_path_at_completion(source, line, column) else {
         return Vec::new();
     };
-    let Ok(graph) = LspModuleGraph::build(uri, source) else {
-        return Vec::new();
-    };
-    let Some(module) = graph.resolve_module(&segments) else {
+    let Some(module) = resolve_module(modules, root, &segments) else {
         return Vec::new();
     };
     module
@@ -923,50 +1383,62 @@ fn qualified_path_at(
     })
 }
 
-fn qualified_definition(uri: &str, source: &str, line: usize, column: usize) -> Option<Value> {
+fn qualified_definition(
+    modules: &BTreeMap<ModuleId, LspModule>,
+    root: &ModuleId,
+    uri: &str,
+    source: &str,
+    line: usize,
+    column: usize,
+) -> Option<Value> {
     let selection = qualified_path_at(uri, source, line, column)?;
     if selection.selected == 0 {
         return None;
     }
-    let graph = LspModuleGraph::build(uri, source).ok()?;
-    let export = graph.resolve_export(&selection.segments[..=selection.selected])?;
-    let module = graph.modules.get(&export.module_id)?;
+    let export = resolve_export(modules, root, &selection.segments[..=selection.selected])?;
+    let module = modules.get(&export.module_id)?;
     Some(json!({
         "uri": module.uri,
         "range": range(&export.symbol.selection, &module.source)
     }))
 }
 
-fn qualified_external_symbol(uri: &str, source: &str, line: usize, column: usize) -> bool {
+fn qualified_external_symbol(
+    modules: &BTreeMap<ModuleId, LspModule>,
+    root: &ModuleId,
+    uri: &str,
+    source: &str,
+    line: usize,
+    column: usize,
+) -> bool {
     let Some(selection) = qualified_path_at(uri, source, line, column) else {
         return false;
     };
     selection.selected > 0
-        && LspModuleGraph::build(uri, source)
-            .ok()
-            .and_then(|graph| {
-                graph
-                    .resolve_export(&selection.segments[..=selection.selected])
-                    .map(|_| ())
-            })
-            .is_some()
+        && resolve_export(modules, root, &selection.segments[..=selection.selected]).is_some()
 }
 
-fn qualified_hover(uri: &str, source: &str, line: usize, column: usize) -> Option<Value> {
+fn qualified_hover(
+    modules: &BTreeMap<ModuleId, LspModule>,
+    root: &ModuleId,
+    uri: &str,
+    source: &str,
+    line: usize,
+    column: usize,
+) -> Option<Value> {
     let selection = qualified_path_at(uri, source, line, column)?;
     if selection.selected == 0 {
         return None;
     }
-    let graph = LspModuleGraph::build(uri, source).ok()?;
-    let export = graph.resolve_export(&selection.segments[..=selection.selected])?;
-    let markdown = qualified_hover_markdown(&graph, export);
+    let export = resolve_export(modules, root, &selection.segments[..=selection.selected])?;
+    let markdown = qualified_hover_markdown(modules, export);
     Some(json!({
         "contents": {"kind": "markdown", "value": markdown},
         "range": range(&selection.span, source)
     }))
 }
 
-fn qualified_hover_markdown(graph: &LspModuleGraph, export: &LspExport) -> String {
+fn qualified_hover_markdown(modules: &BTreeMap<ModuleId, LspModule>, export: &LspExport) -> String {
     let mut markdown = format!("```yanxu\n{}\n```", export.symbol.detail);
     if let Some(type_id) = &export.type_id {
         markdown.push_str(&format!(
@@ -987,19 +1459,17 @@ fn qualified_hover_markdown(graph: &LspModuleGraph, export: &LspExport) -> Strin
             ..
         } => {
             if let Some(superclass) = superclass {
-                let resolved = graph
-                    .resolve_type(&export.module_id, superclass)
-                    .map_or_else(
-                        || superclass.to_string(),
-                        |type_id| type_id.qualified_name(),
-                    );
+                let resolved = resolve_type(modules, &export.module_id, superclass).map_or_else(
+                    || superclass.to_string(),
+                    |type_id| type_id.qualified_name(),
+                );
                 markdown.push_str(&format!("\n- 父类：`{resolved}`"));
             }
             if !protocols.is_empty() {
                 let protocols = protocols
                     .iter()
                     .map(|protocol| {
-                        graph.resolve_type(&export.module_id, protocol).map_or_else(
+                        resolve_type(modules, &export.module_id, protocol).map_or_else(
                             || protocol.to_string(),
                             |type_id| type_id.qualified_name(),
                         )
@@ -1762,8 +2232,14 @@ mod tests {
         assert!(exports.iter().any(|item| item["label"] == "配置"));
 
         let member_source = "引「包:工具别名」为 工具；\n工具.";
-        let members =
-            package_member_completion_items(&uri, member_source, 2, "工具.".chars().count() + 1);
+        let mut session = LspSession::default();
+        let members = package_member_completion_items(
+            &mut session,
+            &uri,
+            member_source,
+            2,
+            "工具.".chars().count() + 1,
+        );
         assert!(members.iter().any(|item| {
             item["label"] == "值"
                 && item["documentation"]
@@ -1773,6 +2249,7 @@ mod tests {
 
         let unicode_member_source = "引「包:工具别名/重音」为 重音；\n重音.";
         let unicode_members = package_member_completion_items(
+            &mut session,
             &uri,
             unicode_member_source,
             2,
@@ -1877,10 +2354,12 @@ mod tests {
 
         let requested = root.join("src/e\u{301}/主.yx");
         let uri = url::Url::from_file_path(&requested).unwrap().to_string();
-        let graph = LspModuleGraph::build(&uri, source).unwrap();
-        assert_eq!(graph.modules.len(), 2);
+        let mut session = LspSession::default();
+        session.set_document(&uri, source);
+        let root_module = session.ensure_graph(&uri, source).unwrap();
+        assert_eq!(session.modules.len(), 2);
         assert_eq!(
-            graph.root,
+            root_module,
             ModuleId::for_path(&std::fs::canonicalize(actual_directory.join("主.yx")).unwrap())
         );
 
@@ -2091,6 +2570,188 @@ mod tests {
             );
             assert_eq!(definition["uri"], canonical_uri(root.join(target)));
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn cached_file(session: &LspSession, name: &str) -> bool {
+        session
+            .modules
+            .values()
+            .any(|module| module.uri.ends_with(name))
+    }
+
+    #[test]
+    fn reuses_module_graph_until_the_document_or_reverse_dependency_changes() {
+        let root = std::env::temp_dir().join(format!(
+            "yanxu-lsp-reuse-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let main_path = root.join("main.yx");
+        let left_path = root.join("left.yx");
+        let right_path = root.join("right.yx");
+        let shared_path = root.join("shared.yx");
+        let main_uri = url::Url::from_file_path(&main_path).unwrap().to_string();
+        let right_uri = url::Url::from_file_path(&right_path).unwrap().to_string();
+        let shared_uri = url::Url::from_file_path(&shared_path).unwrap().to_string();
+        let shared_source = "公 定 共享值：数 为 1；\n";
+        let left_source = "引「shared.yx」为 共享；\n公 定 左值：数 为 共享.共享值；\n";
+        let right_source = "公 定 右值：数 为 2；\n";
+        let main_source =
+            "引「left.yx」为 左；\n引「right.yx」为 右；\n定 合计：数 为 左.左值 加 右.右值；\n";
+        std::fs::write(&shared_path, shared_source).unwrap();
+        std::fs::write(&left_path, left_source).unwrap();
+        std::fs::write(&right_path, right_source).unwrap();
+        std::fs::write(&main_path, main_source).unwrap();
+
+        let mut session = LspSession::default();
+        session.set_document(&main_uri, main_source);
+        let symbols = session.semantic_response(
+            "textDocument/documentSymbol",
+            &main_uri,
+            main_source,
+            &request_for(&main_uri, "textDocument/documentSymbol", 0, 0, "未用"),
+        );
+        assert!(
+            symbols
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|symbol| symbol["name"] == "合计")
+        );
+        assert_eq!(session.parsed_modules, 0, "文档符号不应构建模块图");
+
+        let (line, character) = last_position(main_source, "左.左值", 2);
+        let hover = session.semantic_response(
+            "textDocument/hover",
+            &main_uri,
+            main_source,
+            &request_for(&main_uri, "textDocument/hover", line, character, "未用"),
+        );
+        assert!(
+            hover["contents"]["value"]
+                .as_str()
+                .unwrap()
+                .contains("左值"),
+            "{hover}"
+        );
+        assert_eq!(session.parsed_modules, 4);
+        let parsed = session.parsed_modules;
+        let hover_again = session.semantic_response(
+            "textDocument/hover",
+            &main_uri,
+            main_source,
+            &request_for(&main_uri, "textDocument/hover", line, character, "未用"),
+        );
+        assert_eq!(hover_again, hover);
+        assert_eq!(session.parsed_modules, parsed);
+        let _ = session.semantic_response(
+            "textDocument/documentSymbol",
+            &main_uri,
+            main_source,
+            &request_for(&main_uri, "textDocument/documentSymbol", 0, 0, "未用"),
+        );
+        assert_eq!(session.parsed_modules, parsed);
+
+        let changed_right = "公 定 右值：数 为 3；\n公 定 新值：数 为 4；\n";
+        std::fs::write(&right_path, changed_right).unwrap();
+        session.set_document(&right_uri, changed_right);
+        assert!(cached_file(&session, "left.yx"));
+        assert!(cached_file(&session, "shared.yx"));
+        assert!(!cached_file(&session, "right.yx"));
+        assert!(!cached_file(&session, "main.yx"));
+        let parsed = session.parsed_modules;
+        let _ = session.semantic_response(
+            "textDocument/hover",
+            &main_uri,
+            main_source,
+            &request_for(&main_uri, "textDocument/hover", line, character, "未用"),
+        );
+        assert_eq!(
+            session.parsed_modules,
+            parsed + 2,
+            "只应重读变更文档和它的反向依赖"
+        );
+        assert!(cached_file(&session, "right.yx"));
+        let parsed = session.parsed_modules;
+        let _ = session.semantic_response(
+            "textDocument/definition",
+            &main_uri,
+            main_source,
+            &request_for(
+                &main_uri,
+                "textDocument/definition",
+                line,
+                character,
+                "未用",
+            ),
+        );
+        assert_eq!(session.parsed_modules, parsed);
+
+        let changed_main = format!("{main_source}定 本地变化：数 为 1；\n");
+        std::fs::write(&main_path, &changed_main).unwrap();
+        session.set_document(&main_uri, &changed_main);
+        assert!(cached_file(&session, "left.yx"));
+        assert!(cached_file(&session, "right.yx"));
+        assert!(cached_file(&session, "shared.yx"));
+        assert!(!cached_file(&session, "main.yx"));
+        let parsed = session.parsed_modules;
+        let (line, character) = last_position(&changed_main, "左.", 2);
+        let completion = session.semantic_response(
+            "textDocument/completion",
+            &main_uri,
+            &changed_main,
+            &request_for(
+                &main_uri,
+                "textDocument/completion",
+                line,
+                character,
+                "未用",
+            ),
+        );
+        assert!(
+            completion["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["label"] == "左值")
+        );
+        assert_eq!(session.parsed_modules, parsed + 1);
+        let parsed = session.parsed_modules;
+        let _ = session.semantic_response(
+            "textDocument/completion",
+            &main_uri,
+            &changed_main,
+            &request_for(
+                &main_uri,
+                "textDocument/completion",
+                line,
+                character,
+                "未用",
+            ),
+        );
+        assert_eq!(session.parsed_modules, parsed);
+
+        let changed_shared = "公 定 共享值：数 为 5；\n公 定 额外：数 为 6；\n";
+        std::fs::write(&shared_path, changed_shared).unwrap();
+        session.set_document(&shared_uri, changed_shared);
+        assert!(cached_file(&session, "right.yx"));
+        assert!(!cached_file(&session, "shared.yx"));
+        assert!(!cached_file(&session, "left.yx"));
+        assert!(!cached_file(&session, "main.yx"));
+        let parsed = session.parsed_modules;
+        let (line, character) = last_position(&changed_main, "右.右值", 2);
+        let _ = session.semantic_response(
+            "textDocument/hover",
+            &main_uri,
+            &changed_main,
+            &request_for(&main_uri, "textDocument/hover", line, character, "未用"),
+        );
+        assert_eq!(session.parsed_modules, parsed + 3);
+        assert!(cached_file(&session, "right.yx"));
         std::fs::remove_dir_all(root).unwrap();
     }
 }

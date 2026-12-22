@@ -1221,7 +1221,7 @@ impl Vm {
                 let mut map = VmMap {
                     entries: Vec::new(),
                 };
-                for pair in values.chunks_exact(2) {
+                for pair in values.as_chunks::<2>().0 {
                     map_insert(&mut map, pair[0].clone(), pair[1].clone(), span)?;
                 }
                 self.stack.push(VmValue::Map(Rc::new(RefCell::new(map))));
