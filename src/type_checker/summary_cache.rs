@@ -13,7 +13,9 @@ use std::rc::Rc;
 #[cfg(not(target_family = "wasm"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(not(target_family = "wasm"))]
 const SUMMARY_CACHE_SCHEMA_VERSION: u32 = 1;
+#[cfg(not(target_family = "wasm"))]
 const SUMMARY_CACHE_DIR_NAME: &str = "type-summary-v1";
 #[cfg(not(target_family = "wasm"))]
 const MAX_CACHE_ENTRY_BYTES: u64 = 4 * 1024 * 1024;
