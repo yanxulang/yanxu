@@ -1757,21 +1757,68 @@ pub fn diagnostics(source: &str, name: &str) -> Vec<Value> {
         )];
     }
     let mut diagnostics = Vec::new();
+    for finding in crate::migration::analyze(source) {
+        let span = Span::new(
+            SourceFile::new(name, source),
+            finding.line,
+            finding.column,
+            finding.line,
+            finding.column + finding.deprecation.old.chars().count(),
+        );
+        let severity = match finding.deprecation.level {
+            crate::migration::DiagnosticLevel::Note => 3,
+            crate::migration::DiagnosticLevel::Warning => 2,
+            crate::migration::DiagnosticLevel::Error => 1,
+        };
+        diagnostics.push(diagnostic_with_code(
+            &span,
+            source,
+            finding.deprecation.id,
+            &format!(
+                "{}；请改为“{}”（预计 {} 移除）",
+                finding.deprecation.message,
+                finding.deprecation.replacement,
+                finding.deprecation.removal
+            ),
+            severity,
+        ));
+    }
     let statements = match crate::lexer::scan_named(source, name) {
         Err(error) => {
-            diagnostics.push(diagnostic(&error.span, source, &error.message, 1));
+            let (code, _) = crate::diagnostic::classify_lex_error(&error);
+            diagnostics.push(diagnostic_with_code(
+                &error.span,
+                source,
+                code,
+                &error.message,
+                1,
+            ));
             return diagnostics;
         }
         Ok(tokens) => match crate::parser::parse(tokens) {
             Err(error) => {
-                diagnostics.push(diagnostic(&error.span, source, &error.message, 1));
+                let (code, _) = crate::diagnostic::classify_parse_error(&error);
+                diagnostics.push(diagnostic_with_code(
+                    &error.span,
+                    source,
+                    code,
+                    &error.message,
+                    1,
+                ));
                 return diagnostics;
             }
             Ok(statements) => statements,
         },
     };
     if let Err(error) = crate::resolver::resolve(&statements) {
-        diagnostics.push(diagnostic(&error.span, source, &error.message, 1));
+        let (code, _) = crate::diagnostic::classify_semantic_error(&error);
+        diagnostics.push(diagnostic_with_code(
+            &error.span,
+            source,
+            code,
+            &error.message,
+            1,
+        ));
         return diagnostics;
     }
     let type_check = uri_file_path(name).map_or_else(
@@ -1789,24 +1836,29 @@ pub fn diagnostics(source: &str, name: &str) -> Vec<Value> {
             .unwrap_or_default()
             .into_iter()
             .map(|error| {
-                diagnostic_with_code(
-                    &error.span,
-                    source,
-                    error.code(),
-                    error.diagnostic_message(),
-                    1,
-                )
+                let (code, _) = crate::diagnostic::classify_type_error(&error);
+                diagnostic_with_code(&error.span, source, code, error.diagnostic_message(), 1)
             }),
     );
+    for warning in crate::lint::analyze(&statements) {
+        diagnostics.push(diagnostic_with_code(
+            &warning.span,
+            source,
+            warning.code,
+            &format!("{}；{}", warning.message, warning.hint),
+            2,
+        ));
+    }
     if let Some(path) = uri_file_path(name)
         && let Ok(Some(manifest)) = crate::package::discover(&path)
     {
         if let Err(error) = crate::package::validate_lock(&manifest) {
             let span = Span::new(SourceFile::new(name, source), 1, 1, 1, 1);
+            let (code, _) = crate::diagnostic::classify_manifest_error(&error);
             diagnostics.push(diagnostic_with_code(
                 &span,
                 source,
-                error.code(),
+                code,
                 &format!("{}：{}", error.path.display(), error.diagnostic_message()),
                 2,
             ));
@@ -1821,9 +1873,10 @@ pub fn diagnostics(source: &str, name: &str) -> Vec<Value> {
                     if !manifest.dependencies.contains_key(alias)
                         && !manifest.dev_dependencies.contains_key(alias)
                     {
-                        diagnostics.push(diagnostic(
+                        diagnostics.push(diagnostic_with_code(
                             &pair[1].span,
                             source,
+                            "YXE701",
                             &format!("未声明包依赖别名“{alias}”；请先执行 yanbao add {alias}"),
                             1,
                         ));
@@ -1833,10 +1886,6 @@ pub fn diagnostics(source: &str, name: &str) -> Vec<Value> {
         }
     }
     diagnostics
-}
-
-fn diagnostic(span: &Span, source: &str, message: &str, severity: u8) -> Value {
-    diagnostic_with_code(span, source, "LSP000", message, severity)
 }
 
 fn diagnostic_with_code(
@@ -2846,6 +2895,41 @@ mod tests {
         assert!(
             !shadow_text.contains("言序内置函数"),
             "局部同名函数应覆盖内置悬停：{shadow_hover}"
+        );
+    }
+
+    #[test]
+    fn emits_stable_diagnostic_codes_and_non_breaking_lint_warnings() {
+        let lex = diagnostics("定 文 为「未闭合", "file:///lex.yx");
+        assert_eq!(lex[0]["code"], "YXE101");
+        assert_eq!(lex[0]["severity"], 1);
+
+        let parse = diagnostics("定 缺值；", "file:///parse.yx");
+        assert_eq!(parse[0]["code"], "YXE202");
+        assert_eq!(parse[0]["severity"], 1);
+
+        let name = diagnostics("定 甲 为 1；定 甲 为 2；", "file:///name.yx");
+        assert_eq!(name[0]["code"], "YXE301");
+        assert_eq!(name[0]["severity"], 1);
+
+        let ty = diagnostics("定 错：数 为「文」；", "file:///type.yx");
+        assert_eq!(ty[0]["code"], "YXE402");
+        assert_eq!(ty[0]["severity"], 1);
+
+        let warnings = diagnostics(
+            "引「标准:csv」为 表；\n法 示（入：数）：数 则\n    令 不变 为 入 加 1；\n    定 未用 为 0；\n    归 不变；\n终\n",
+            "file:///warn.yx",
+        );
+        let codes = warnings
+            .iter()
+            .filter_map(|item| item["code"].as_str())
+            .collect::<Vec<_>>();
+        assert!(codes.contains(&"YXD001"), "{warnings:?}");
+        assert!(codes.contains(&"YXW001"), "{warnings:?}");
+        assert!(codes.contains(&"YXW002"), "{warnings:?}");
+        assert!(
+            warnings.iter().all(|item| item["severity"] == 2),
+            "弃用与默认 Lint 必须为非破坏性警告：{warnings:?}"
         );
     }
 }
