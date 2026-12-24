@@ -3,16 +3,19 @@
 //! 运行时仍保留类型防线，本模块在执行前发现显式注解、
 //! 运算符和法调用中能够确定的冲突。无法确定的动态成员会降级为 `任意`。
 
+mod summary_cache;
+
 use crate::ast::{
     Expr, ExprKind, Literal, Parameter, Stmt, StmtKind, TypeKind, TypePath, TypeRef, Visibility,
 };
-use crate::source::Span;
+use crate::source::{SourceFile, Span};
 use crate::token::TokenKind;
 use crate::type_model::{ModuleId, TypeDeclarationKind, TypeId};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use summary_cache::{CachedDependency, CachedModuleSummary};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypeError {
@@ -434,6 +437,10 @@ pub fn check_in_directory(
     let mut checker = Checker::new();
     let directory = directory.as_ref();
     checker.configure_directory(statements, directory);
+    let _resolution_cache_scope = checker
+        .package_root
+        .as_deref()
+        .map(crate::package::resolution_cache_scope);
     checker.check_root_module(statements);
     checker.finish()
 }
@@ -446,6 +453,10 @@ pub fn check_in_directory_with_permissions(
     let mut checker = Checker::new();
     let directory = directory.as_ref();
     checker.configure_directory(statements, directory);
+    let _resolution_cache_scope = checker
+        .package_root
+        .as_deref()
+        .map(crate::package::resolution_cache_scope);
     checker.permissions = Some(permissions);
     checker.check_root_module(statements);
     checker.finish()
@@ -463,9 +474,16 @@ struct Checker {
     package_root: Option<PathBuf>,
     package_module_roots: crate::package::TrustedPackageRoots,
     module_cache: HashMap<PathBuf, ModuleSummary>,
+    module_digests: HashMap<PathBuf, String>,
+    dep_stack: Vec<Vec<CachedDependency>>,
     loading_modules: Vec<PathBuf>,
     module_contexts: Vec<ModuleContext>,
     permissions: Option<crate::permissions::PermissionSet>,
+    cache_root: Option<PathBuf>,
+    #[cfg(test)]
+    disk_cache_hits: usize,
+    #[cfg(test)]
+    disk_cache_misses: usize,
 }
 
 impl Checker {
@@ -482,9 +500,16 @@ impl Checker {
             package_root: None,
             package_module_roots: crate::package::TrustedPackageRoots::default(),
             module_cache: HashMap::new(),
+            module_digests: HashMap::new(),
+            dep_stack: Vec::new(),
             loading_modules: Vec::new(),
             module_contexts: Vec::new(),
             permissions: None,
+            cache_root: summary_cache::default_cache_root(),
+            #[cfg(test)]
+            disk_cache_hits: 0,
+            #[cfg(test)]
+            disk_cache_misses: 0,
         }
     }
 
@@ -1759,8 +1784,11 @@ impl Checker {
             self.error(error.to_string(), import_span.clone());
             return None;
         }
-        if let Some(summary) = self.module_cache.get(&canonical) {
-            return Some(summary.clone());
+        if let Some(summary) = self.module_cache.get(&canonical).cloned() {
+            if let Some(digest) = self.module_digests.get(&canonical).cloned() {
+                self.record_dependency(requested, &canonical, digest);
+            }
+            return Some(summary);
         }
         if let Some(cycle_start) = self
             .loading_modules
@@ -1800,6 +1828,67 @@ impl Checker {
                 return None;
             }
         };
+        let source_sha256 = summary_cache::sha256_str(&source);
+
+        if let Some(cache_root) = self.cache_root.as_deref()
+            && let Some(entry) = summary_cache::load_entry(cache_root, &canonical, &source_sha256)
+        {
+            let errors_before = self.errors.len();
+            self.loading_modules.push(canonical.clone());
+            self.dep_stack.push(Vec::new());
+            let previous_dir = self.current_dir.replace(
+                canonical
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .to_path_buf(),
+            );
+            let mut all_deps_valid = true;
+            for dep in &entry.dependencies {
+                if dep.requested.starts_with("标准:") {
+                    continue;
+                }
+                let loaded = self.load_module_summary(&dep.requested, import_span);
+                let valid = self.errors.len() == errors_before
+                    && loaded
+                        .as_ref()
+                        .and_then(|summary| summary.source_path.as_deref())
+                        == Some(dep.canonical_path.as_path())
+                    && self
+                        .module_digests
+                        .get(&dep.canonical_path)
+                        .map(String::as_str)
+                        == Some(dep.summary_sha256.as_str());
+                if !valid {
+                    all_deps_valid = false;
+                    break;
+                }
+            }
+            self.current_dir = previous_dir;
+            self.dep_stack.pop();
+            self.loading_modules.pop();
+
+            if all_deps_valid {
+                let source_file = SourceFile::new(canonical.display().to_string(), source);
+                let summary = entry.summary.to_summary(Some(source_file));
+                self.hydrate_summary_types(&summary);
+                self.module_cache.insert(canonical.clone(), summary.clone());
+                self.module_digests
+                    .insert(canonical.clone(), entry.summary_sha256.clone());
+                self.record_dependency(requested, &canonical, entry.summary_sha256);
+                #[cfg(test)]
+                {
+                    self.disk_cache_hits += 1;
+                }
+                return Some(summary);
+            }
+            // Any failed or changed dependency falls back to fresh checking with exact spans.
+            self.errors.truncate(errors_before);
+        }
+
+        #[cfg(test)]
+        {
+            self.disk_cache_misses += 1;
+        }
         let tokens = match crate::lexer::scan_named(&source, canonical.display().to_string()) {
             Ok(tokens) => tokens,
             Err(error) => {
@@ -1819,7 +1908,9 @@ impl Checker {
             return None;
         }
 
+        let errors_before = self.errors.len();
         self.loading_modules.push(canonical.clone());
+        self.dep_stack.push(Vec::new());
         let previous_dir = self.current_dir.replace(
             canonical
                 .parent()
@@ -1832,9 +1923,77 @@ impl Checker {
             Some(canonical.clone()),
         );
         self.current_dir = previous_dir;
+        let dependencies = self.dep_stack.pop().unwrap_or_default();
         self.loading_modules.pop();
+
+        if let Some(cached_summary) = CachedModuleSummary::from_summary(&summary)
+            && let Some(summary_sha256) = cached_summary.digest()
+        {
+            if self.errors.len() == errors_before
+                && let Some(cache_root) = self.cache_root.as_deref()
+            {
+                summary_cache::save_entry(
+                    cache_root,
+                    &canonical,
+                    source_sha256,
+                    summary_sha256.clone(),
+                    dependencies,
+                    cached_summary,
+                );
+            }
+            self.module_digests
+                .insert(canonical.clone(), summary_sha256.clone());
+            self.record_dependency(requested, &canonical, summary_sha256);
+        }
         self.module_cache.insert(canonical, summary.clone());
         Some(summary)
+    }
+
+    fn record_dependency(&mut self, requested: &str, canonical: &Path, summary_sha256: String) {
+        if let Some(deps) = self.dep_stack.last_mut() {
+            if deps.iter().any(|existing| {
+                existing.requested == requested && existing.canonical_path == canonical
+            }) {
+                return;
+            }
+            deps.push(CachedDependency {
+                requested: requested.to_owned(),
+                canonical_path: canonical.to_path_buf(),
+                summary_sha256,
+            });
+        }
+    }
+
+    fn hydrate_summary_types(&mut self, summary: &ModuleSummary) {
+        for symbol in summary.exports.values() {
+            match symbol {
+                ExportedSymbol::Class {
+                    type_id,
+                    shape,
+                    superclass,
+                    protocols,
+                    ..
+                } => {
+                    self.classes.insert(type_id.clone(), shape.clone());
+                    if let Some(parent) = superclass {
+                        self.class_parents.insert(type_id.clone(), parent.clone());
+                    }
+                    self.class_protocols
+                        .insert(type_id.clone(), protocols.iter().cloned().collect());
+                }
+                ExportedSymbol::Protocol { type_id, shape, .. } => {
+                    self.protocols.insert(type_id.clone(), shape.clone());
+                }
+                ExportedSymbol::Module { summary, .. } => {
+                    self.hydrate_summary_types(summary);
+                }
+                ExportedSymbol::Value { binding, .. } => {
+                    if let Some(nested) = &binding.module {
+                        self.hydrate_summary_types(nested);
+                    }
+                }
+            }
+        }
     }
 
     fn member(&self, type_id: &TypeId, member_name: &str) -> Option<&MemberType> {
@@ -4082,5 +4241,177 @@ mod tests {
         "#;
         let statements = crate::parse(source).unwrap();
         check(&statements).unwrap();
+    }
+
+    fn run_checked_with_cache(
+        entry: &Path,
+        cache_root: &Path,
+    ) -> (Result<(), Vec<TypeError>>, usize, usize) {
+        let source = fs::read_to_string(entry).unwrap();
+        let statements = crate::parse_named(&source, entry.display().to_string()).unwrap();
+        let mut checker = Checker::new();
+        checker.cache_root = Some(cache_root.to_path_buf());
+        let dir = entry.parent().unwrap_or_else(|| Path::new("."));
+        checker.configure_directory(&statements, dir);
+        checker.check_root_module(&statements);
+        let hits = checker.disk_cache_hits;
+        let misses = checker.disk_cache_misses;
+        (checker.finish(), hits, misses)
+    }
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "yanxu-type-cache-{label}-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn persistent_summary_cache_reuses_classes_protocols_and_early_cutoffs() {
+        let root = unique_temp_dir("hit-and-early-cutoff");
+        let cache = root.join("cache");
+        let src = root.join("src");
+        fs::create_dir_all(&src).unwrap();
+
+        let base = src.join("基.yx");
+        let mid = src.join("中.yx");
+        let main = src.join("主.yx");
+
+        fs::write(
+            &base,
+            r#"
+                公 协 可读 则 法 取（）：数；终
+                公 类 盒 纳 可读 则
+                    公 域 值：数 为 1；
+                    公 法 取（）：数 则 归 此.值；终
+                终
+                公 法 造（）：数 则 归 10；终
+            "#,
+        )
+        .unwrap();
+        fs::write(
+            &mid,
+            r#"
+                引「基.yx」为 基；
+                公 类 子盒 承 基.盒 则
+                    公 法 双倍（）：数 则 归 此.取（）乘 2；终
+                终
+                公 定 常量：数 为 基.造（）；
+            "#,
+        )
+        .unwrap();
+        fs::write(
+            &main,
+            r#"
+                引「基.yx」为 基；
+                引「中.yx」为 中；
+                定 器：基.可读 为 中.子盒（）；
+                定 乙：数 为 器.取（）加 中.常量；
+            "#,
+        )
+        .unwrap();
+
+        // 1. Cold run: both 基.yx and 中.yx miss and populate disk cache.
+        let (res, hits, misses) = run_checked_with_cache(&main, &cache);
+        res.unwrap();
+        assert_eq!(hits, 0);
+        assert_eq!(misses, 2);
+
+        // 2. Warm run: both 基.yx and 中.yx hit disk cache, preserving class/protocol hierarchy.
+        let (res, hits, misses) = run_checked_with_cache(&main, &cache);
+        res.unwrap();
+        assert_eq!(hits, 2);
+        assert_eq!(misses, 0);
+
+        // 3. Private body change in 基.yx without changing public API:
+        //    基.yx misses and re-checks, while 中.yx still hits via early-cutoff!
+        fs::write(
+            &base,
+            r#"
+                公 协 可读 则 法 取（）：数；终
+                公 类 盒 纳 可读 则
+                    公 域 值：数 为 99；
+                    公 法 取（）：数 则 归 此.值 加 1；终
+                终
+                公 法 造（）：数 则 归 42；终
+            "#,
+        )
+        .unwrap();
+        let (res, hits, misses) = run_checked_with_cache(&main, &cache);
+        res.unwrap();
+        assert_eq!(misses, 1);
+        assert_eq!(hits, 1);
+
+        // 4. Breaking public API change in 基.yx invalidates 中.yx transitively and reports error!
+        fs::write(
+            &base,
+            r#"
+                公 协 可读 则 法 取（）：数；终
+                公 类 盒 纳 可读 则
+                    公 域 值：数 为 99；
+                    公 法 取（）：数 则 归 此.值；终
+                终
+                公 法 造（）：文 则 归「变了」；终
+            "#,
+        )
+        .unwrap();
+        let (res, _, misses) = run_checked_with_cache(&main, &cache);
+        let errors = res.expect_err("expected transitive type error after public API change");
+        assert!(misses >= 2);
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.message.contains("数") && e.message.contains("文"))
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn persistent_summary_cache_fails_closed_on_corrupt_or_mismatched_entries() {
+        let root = unique_temp_dir("corrupt-fail-closed");
+        let cache = root.join("cache");
+        let src = root.join("src");
+        fs::create_dir_all(&src).unwrap();
+
+        let dep = src.join("子.yx");
+        let main = src.join("主.yx");
+        fs::write(&dep, "公 定 值：数 为 7；\n").unwrap();
+        fs::write(&main, "引「子.yx」为 子；\n定 甲：数 为 子.值；\n").unwrap();
+
+        let (res, hits, misses) = run_checked_with_cache(&main, &cache);
+        res.unwrap();
+        assert_eq!((hits, misses), (0, 1));
+
+        let canonical_dep = fs::canonicalize(&dep).unwrap();
+        let entry_path = summary_cache::cache_entry_path(&cache, &canonical_dep);
+        assert!(entry_path.is_file());
+
+        // 1. Corrupt JSON -> fail closed, re-check cleanly, overwrite with valid cache.
+        fs::write(&entry_path, b"{not-valid-json").unwrap();
+        let (res, hits, misses) = run_checked_with_cache(&main, &cache);
+        res.unwrap();
+        assert_eq!((hits, misses), (0, 1));
+
+        // 2. Tampered compiler_version -> fail closed and refresh.
+        let raw = fs::read_to_string(&entry_path).unwrap();
+        let tampered = raw.replace(env!("CARGO_PKG_VERSION"), "0.0.0-old");
+        fs::write(&entry_path, tampered).unwrap();
+        let (res, hits, misses) = run_checked_with_cache(&main, &cache);
+        res.unwrap();
+        assert_eq!((hits, misses), (0, 1));
+
+        // 3. Subsequent run hits the refreshed entry cleanly.
+        let (res, hits, misses) = run_checked_with_cache(&main, &cache);
+        res.unwrap();
+        assert_eq!((hits, misses), (1, 0));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

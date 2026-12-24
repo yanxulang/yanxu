@@ -474,7 +474,16 @@ impl PortablePackagePaths {
     }
 }
 
+#[inline]
+fn is_nfc_and_caseless_or_ascii(text: &str) -> bool {
+    text.chars()
+        .all(|ch| ch.is_ascii() || ('\u{4E00}'..='\u{9FFF}').contains(&ch))
+}
+
 pub(crate) fn portable_case_fold(component: &str) -> String {
+    if is_nfc_and_caseless_or_ascii(component) {
+        return component.to_ascii_lowercase();
+    }
     component
         .nfc()
         .flat_map(char::to_uppercase)
@@ -2014,6 +2023,7 @@ fn select_capability_package_component(
     component: &str,
 ) -> Result<CapabilityPackageDirectoryEntry, PackagePathError> {
     let requested_key = component.nfc().collect::<String>();
+    let requested_folded = portable_case_fold(&requested_key);
     let entries = directory.entries().map_err(|error| PackagePathError {
         code: PACKAGE_PATH_INVALID_CODE,
         message: format!(
@@ -2061,7 +2071,7 @@ fn select_capability_package_component(
             identities.insert(&name)?;
         }
         let portable_name = portable_package_path(&name)?;
-        if portable_case_fold(&portable_name) == portable_case_fold(&requested_key) {
+        if portable_case_fold(&portable_name) == requested_folded {
             folded_match = Some(name.clone());
         }
         if portable_name == requested_key {

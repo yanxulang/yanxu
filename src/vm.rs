@@ -3,15 +3,18 @@
 //! VM 只消费字节码和原型，不调用树解释器。词法环境、闭包、对象与模块
 //! 都有独立的运行时表示。
 
+mod exec;
 mod native;
 
 use crate::ast::Visibility;
-use crate::bytecode::{
-    Chunk, ClassPrototype, Constant, FieldPrototype, FunctionPrototype, Instruction,
-};
+use crate::bytecode::{Chunk, FieldPrototype};
 use crate::source::Span;
 use crate::type_model::{ModuleId, RuntimeType, TypeId, TypeLink};
 use crate::{host_events, host_handles, native_abi_v2};
+use exec::{
+    CompiledClassPrototype, EnvIc, ExecChunk, ExecFunction, ExecOp, FastMap, FastType, NO_TYPE,
+    PropIc, PropIcTarget,
+};
 pub use native::VmNative;
 use native::{NativeKind, StandardNative};
 use std::cell::{Cell, RefCell};
@@ -21,8 +24,11 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
-use std::sync::atomic::{AtomicPtr, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering as AtomicOrdering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static NEXT_ENV_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_CLASS_ID: AtomicU64 = AtomicU64::new(1);
 
 type EnvRef = Rc<RefCell<Environment>>;
 
@@ -122,8 +128,8 @@ impl fmt::Display for VmValue {
                     .join("，");
                 write!(formatter, "{{{rendered}}}")
             }
-            Self::Closure(function) => write!(formatter, "<法 {}>", function.prototype.name),
-            Self::BoundMethod(function, _) => write!(formatter, "<法 {}>", function.prototype.name),
+            Self::Closure(function) => write!(formatter, "<法 {}>", function.function.name),
+            Self::BoundMethod(function, _) => write!(formatter, "<法 {}>", function.function.name),
             Self::Native(function) => write!(formatter, "<天授之法 {}>", function.name),
             Self::Class(class) => write!(formatter, "<类 {}>", class.type_id.name),
             Self::Instance(instance) => {
@@ -190,39 +196,207 @@ impl VmError {
 struct Binding {
     value: VmValue,
     mutable: bool,
-    type_ref: Option<RuntimeType>,
+    fast_type: Option<FastType>,
     type_environment: Option<Weak<RefCell<Environment>>>,
 }
 
-#[derive(Default)]
 struct Environment {
-    values: HashMap<String, Binding>,
+    id: u64,
+    version: u64,
+    values: FastMap<String, usize>,
+    slots: Vec<Binding>,
     parent: Option<EnvRef>,
 }
 
+impl Default for Environment {
+    fn default() -> Self {
+        Self::new(None)
+    }
+}
+
 impl Environment {
-    fn get(&self, name: &str) -> Option<VmValue> {
+    fn new(parent: Option<EnvRef>) -> Self {
+        Self {
+            id: NEXT_ENV_ID.fetch_add(1, AtomicOrdering::Relaxed),
+            version: 1,
+            values: FastMap::default(),
+            slots: Vec::new(),
+            parent,
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, name: String, binding: Binding) {
+        if let Some(&slot_idx) = self.values.get(&name) {
+            self.slots[slot_idx] = binding;
+        } else {
+            let slot_idx = self.slots.len();
+            self.slots.push(binding);
+            self.values.insert(name, slot_idx);
+        }
+        self.version = self.version.wrapping_add(1);
+    }
+
+    #[inline]
+    fn get_local_value(&self, name: &str) -> Option<VmValue> {
         self.values
             .get(name)
-            .map(|binding| binding.value.clone())
+            .map(|&idx| self.slots[idx].value.clone())
+    }
+
+    fn get(&self, name: &str) -> Option<VmValue> {
+        self.get_local_value(name)
             .or_else(|| self.parent.as_ref()?.borrow().get(name))
+    }
+
+    fn clear(&mut self) {
+        self.values.clear();
+        self.slots.clear();
+        self.parent = None;
+        self.version = self.version.wrapping_add(1);
     }
 }
 
 pub struct VmClosure {
-    prototype: Rc<FunctionPrototype>,
+    function: Rc<ExecFunction>,
     closure: EnvRef,
-    directory: PathBuf,
+    directory: Rc<PathBuf>,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum MapKey {
+    Number(u64),
+    String(String),
+    Bool(bool),
+    Nil,
+}
+
+impl MapKey {
+    #[inline]
+    fn from_value(value: &VmValue) -> Option<Self> {
+        match value {
+            VmValue::Number(number) => {
+                if number.is_nan() {
+                    None
+                } else {
+                    let canonical = if *number == 0.0 { 0.0_f64 } else { *number };
+                    Some(Self::Number(canonical.to_bits()))
+                }
+            }
+            VmValue::String(text) => Some(Self::String(text.clone())),
+            VmValue::Bool(flag) => Some(Self::Bool(*flag)),
+            VmValue::Nil => Some(Self::Nil),
+            _ => None,
+        }
+    }
 }
 
 pub struct VmMap {
     entries: Vec<(VmValue, VmValue)>,
+    index: Option<FastMap<MapKey, usize>>,
+}
+
+impl VmMap {
+    const HASH_THRESHOLD: usize = 16;
+
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            index: None,
+        }
+    }
+
+    fn from_entries(entries: Vec<(VmValue, VmValue)>) -> Self {
+        let mut map = Self {
+            entries,
+            index: None,
+        };
+        if map.entries.len() >= Self::HASH_THRESHOLD {
+            map.rebuild_index();
+        }
+        map
+    }
+
+    fn rebuild_index(&mut self) {
+        let mut index = FastMap::with_capacity_and_hasher(self.entries.len(), Default::default());
+        for (slot, (key, _)) in self.entries.iter().enumerate() {
+            if let Some(map_key) = MapKey::from_value(key) {
+                index.insert(map_key, slot);
+            }
+        }
+        self.index = Some(index);
+    }
+
+    #[inline]
+    fn get(&self, key: &VmValue) -> Option<&VmValue> {
+        if let Some(index) = &self.index
+            && let Some(map_key) = MapKey::from_value(key)
+        {
+            return index.get(&map_key).map(|&slot| &self.entries[slot].1);
+        }
+        self.entries
+            .iter()
+            .find(|(existing, _)| values_equal(existing, key))
+            .map(|(_, value)| value)
+    }
+
+    #[inline]
+    fn contains_key(&self, key: &VmValue) -> bool {
+        self.get(key).is_some()
+    }
+
+    fn insert_checked(&mut self, key: VmValue, value: VmValue) {
+        if let Some(index) = &mut self.index {
+            if let Some(map_key) = MapKey::from_value(&key) {
+                if let Some(&slot) = index.get(&map_key) {
+                    self.entries[slot].1 = value;
+                } else {
+                    let slot = self.entries.len();
+                    self.entries.push((key, value));
+                    index.insert(map_key, slot);
+                }
+                return;
+            }
+            if let Some((_, old_value)) = self
+                .entries
+                .iter_mut()
+                .find(|(old_key, _)| values_equal(old_key, &key))
+            {
+                *old_value = value;
+            } else {
+                self.entries.push((key, value));
+            }
+            return;
+        }
+        if let Some((_, old_value)) = self
+            .entries
+            .iter_mut()
+            .find(|(old_key, _)| values_equal(old_key, &key))
+        {
+            *old_value = value;
+        } else {
+            self.entries.push((key, value));
+            if self.entries.len() >= Self::HASH_THRESHOLD {
+                self.rebuild_index();
+            }
+        }
+    }
 }
 
 struct RuntimeField {
     prototype: FieldPrototype,
-    initial: Option<VmValue>,
+    fast_type: FastType,
     owner: TypeId,
+    type_environment: EnvRef,
+}
+
+#[derive(Clone)]
+struct InstanceFieldMeta {
+    visibility: Visibility,
+    owner: TypeId,
+    readonly: bool,
+    fast_type: FastType,
+    initial: Option<VmValue>,
     type_environment: EnvRef,
 }
 
@@ -232,12 +406,16 @@ struct RuntimeMethod {
 }
 
 pub struct VmClass {
+    id: u64,
     type_id: TypeId,
     superclass: Option<Rc<VmClass>>,
     protocols: HashSet<TypeId>,
-    fields: HashMap<String, RuntimeField>,
-    methods: HashMap<String, RuntimeMethod>,
-    static_values: RefCell<HashMap<String, VmValue>>,
+    fields: FastMap<String, RuntimeField>,
+    methods: FastMap<String, RuntimeMethod>,
+    static_values: RefCell<FastMap<String, VmValue>>,
+    has_instance_fields_cached: bool,
+    instance_field_slots: FastMap<String, usize>,
+    instance_field_metas: Vec<InstanceFieldMeta>,
 }
 
 impl VmClass {
@@ -253,30 +431,19 @@ impl VmClass {
             .or_else(|| self.superclass.as_ref()?.method(name))
     }
 
+    #[inline]
     fn has_instance_fields(&self) -> bool {
-        self.fields.values().any(|field| !field.prototype.is_static)
-            || self
-                .superclass
-                .as_ref()
-                .is_some_and(|class| class.has_instance_fields())
+        self.has_instance_fields_cached
     }
 
-    fn initial_fields(&self) -> HashMap<String, VmValue> {
-        let mut values = self
-            .superclass
-            .as_ref()
-            .map_or_else(HashMap::new, |class| class.initial_fields());
-        for (name, field) in &self.fields {
-            if !field.prototype.is_static
-                && let Some(initial) = &field.initial
-            {
-                values.insert(name.clone(), deep_clone(initial));
-            }
-        }
-        values
+    fn initial_field_slots(&self) -> Vec<Option<VmValue>> {
+        self.instance_field_metas
+            .iter()
+            .map(|meta| meta.initial.as_ref().map(deep_clone))
+            .collect()
     }
 
-    fn static_storage(&self, name: &str) -> Option<&RefCell<HashMap<String, VmValue>>> {
+    fn static_storage(&self, name: &str) -> Option<&RefCell<FastMap<String, VmValue>>> {
         if self
             .fields
             .get(name)
@@ -310,7 +477,8 @@ impl VmClass {
 
 pub struct VmInstance {
     class: Rc<VmClass>,
-    fields: HashMap<String, VmValue>,
+    field_slots: Vec<Option<VmValue>>,
+    extra_fields: FastMap<String, VmValue>,
 }
 
 pub struct VmProtocol {
@@ -362,7 +530,7 @@ enum VmTaskState {
         closure: Rc<VmClosure>,
         instance: Option<Rc<RefCell<VmInstance>>>,
         arguments: Vec<VmValue>,
-        directory: PathBuf,
+        directory: Rc<PathBuf>,
     },
     Running,
     Completed(VmValue),
@@ -397,12 +565,25 @@ pub struct CacheStats {
     pub module_misses: usize,
 }
 
-#[derive(Clone)]
-struct FrameInfo {
-    name: String,
+struct CallFrame {
+    exec_chunk: Rc<ExecChunk>,
+    ip: usize,
+    stack_base: usize,
+    local_base: usize,
+    handler_base: usize,
+    current_env: EnvRef,
+    last: VmValue,
+    pending_error: Option<VmValue>,
+    name: Rc<str>,
     span: Span,
+    call_span: Option<Span>,
+    directory: Rc<PathBuf>,
     owner_class: Option<TypeId>,
-    environment: EnvRef,
+    return_type: Option<FastType>,
+    return_subject: Option<Rc<str>>,
+    return_env: Option<EnvRef>,
+    charged_call_depth: bool,
+    initializer_instance: Option<Rc<RefCell<VmInstance>>>,
 }
 
 struct Handler {
@@ -414,7 +595,7 @@ struct Handler {
 struct CachedChunk {
     length: u64,
     modified: Option<SystemTime>,
-    chunk: Rc<Chunk>,
+    exec_chunk: Rc<ExecChunk>,
 }
 
 struct VmHostShared {
@@ -706,13 +887,15 @@ unsafe extern "C" fn native_host_resource_get(
 
 pub struct Vm {
     stack: Vec<VmValue>,
+    locals: Vec<VmValue>,
+    handlers: Vec<Handler>,
     globals: EnvRef,
     output: Vec<String>,
     echo: bool,
-    frames: Vec<FrameInfo>,
+    frames: Vec<CallFrame>,
     heap_environments: Vec<Weak<RefCell<Environment>>>,
     gc_stats: GcStats,
-    property_cache: HashSet<(usize, String, bool)>,
+    property_cache: HashSet<(u64, String, bool)>,
     cache_stats: CacheStats,
     module_cache: HashMap<PathBuf, Rc<VmModule>>,
     bytecode_cache: HashMap<PathBuf, CachedChunk>,
@@ -732,11 +915,6 @@ pub struct Vm {
     resources: crate::budget::ResourceMeter,
     native_extensions_v2: HashMap<String, Rc<native_abi_v2::NativeExtensionV2>>,
     host_state: Box<VmHostState>,
-}
-
-enum Step {
-    Continue,
-    Return(VmValue),
 }
 
 impl Vm {
@@ -770,11 +948,13 @@ impl Vm {
         let permissions = crate::permissions::PermissionSet::unrestricted();
         let host_state = VmHostState::new(permissions.clone());
         let vm = Self {
-            stack: Vec::new(),
+            stack: Vec::with_capacity(64),
+            locals: Vec::with_capacity(64),
+            handlers: Vec::new(),
             globals: globals.clone(),
             output: Vec::new(),
             echo,
-            frames: Vec::new(),
+            frames: Vec::with_capacity(16),
             heap_environments: vec![Rc::downgrade(&globals)],
             gc_stats: GcStats {
                 allocated_environments: 1,
@@ -956,12 +1136,13 @@ impl Vm {
             std::mem::replace(&mut self.package_module_roots, package_module_roots);
         let previous_opened_module_roots_only =
             std::mem::replace(&mut self.opened_module_roots_only, opened_roots.is_some());
-        let result = self.run_chunk(
-            Rc::new(chunk.clone()),
+        let exec_chunk = ExecChunk::compile_top_level(chunk);
+        let result = self.run_exec_chunk(
+            exec_chunk,
             self.globals.clone(),
-            "<顶层>".into(),
+            Rc::from("<顶层>"),
             Span::synthetic(),
-            directory,
+            Rc::new(directory),
             None,
         );
         self.package_root = previous_package_root;
@@ -1003,12 +1184,13 @@ impl Vm {
         let previous_native_modules = self.application_native_modules.replace(native_modules);
         let previous_native_extensions = std::mem::take(&mut self.native_extensions_v2);
         self.resources.reset();
-        let result = self.run_chunk(
-            Rc::new(entry.chunk.clone()),
+        let exec_chunk = ExecChunk::compile_top_level(&entry.chunk);
+        let result = self.run_exec_chunk(
+            exec_chunk,
             self.globals.clone(),
-            format!("应用“{}”", archive.package.name),
+            Rc::from(format!("应用“{}”", archive.package.name)),
             Span::synthetic(),
-            directory,
+            Rc::new(directory),
             None,
         );
         self.permissions = previous_permissions;
@@ -1022,409 +1204,1476 @@ impl Vm {
         result
     }
 
-    fn run_chunk(
+    fn run_exec_chunk(
         &mut self,
-        chunk: Rc<Chunk>,
+        exec_chunk: Rc<ExecChunk>,
         environment: EnvRef,
-        name: String,
+        name: Rc<str>,
         frame_span: Span,
-        directory: PathBuf,
+        directory: Rc<PathBuf>,
         owner_class: Option<TypeId>,
     ) -> Result<VmValue, VmError> {
-        if chunk.format_version != crate::bytecode::BYTECODE_FORMAT_VERSION {
+        if exec_chunk.format_version != crate::bytecode::BYTECODE_FORMAT_VERSION {
             return Err(error(
                 &frame_span,
                 format!(
                     "不支持字节码格式版本 {}，本运行时仅支持版本 {}",
-                    chunk.format_version,
+                    exec_chunk.format_version,
                     crate::bytecode::BYTECODE_FORMAT_VERSION
                 ),
             ));
         }
-        let stack_base = self.stack.len();
-        self.frames.push(FrameInfo {
-            name: name.clone(),
-            span: frame_span.clone(),
+        let target_depth = self.frames.len();
+        self.frames.push(CallFrame {
+            exec_chunk,
+            ip: 0,
+            stack_base: self.stack.len(),
+            local_base: self.locals.len(),
+            handler_base: self.handlers.len(),
+            current_env: environment,
+            last: VmValue::Nil,
+            pending_error: None,
+            name,
+            span: frame_span,
+            call_span: None,
+            directory,
             owner_class,
-            environment: environment.clone(),
+            return_type: None,
+            return_subject: None,
+            return_env: None,
+            charged_call_depth: false,
+            initializer_instance: None,
         });
-        let mut current_env = environment;
-        let mut ip = 0;
-        let mut last = VmValue::Nil;
-        let mut handlers = Vec::new();
-        let mut pending_error = None;
+        self.run_frames_until(target_depth)
+    }
 
-        while let Some(instruction) = chunk.code.get(ip).cloned() {
-            let span = chunk.spans[ip].clone();
-            self.resources
-                .charge_step()
-                .map_err(|message| error(&span, message))?;
-            let offset = ip;
-            ip += 1;
-            let result = self.step(
-                &chunk,
-                instruction,
-                &span,
-                offset,
-                &mut ip,
-                &mut current_env,
-                &mut last,
-                &mut handlers,
-                &mut pending_error,
-                &directory,
-            );
-            match result {
-                Ok(Step::Continue) => {}
-                Ok(Step::Return(value)) => {
-                    self.stack.truncate(stack_base);
-                    self.frames.pop();
-                    return Ok(value);
-                }
-                Err(mut runtime_error) => {
-                    if let Some(handler) = handlers.pop() {
-                        self.stack.truncate(handler.stack_len);
-                        current_env = handler.environment;
-                        ip = handler.target;
-                        pending_error = Some(VmValue::Error(Rc::new(VmErrorValue {
-                            code: runtime_error.code,
-                            category: runtime_error.category().into(),
-                            message: runtime_error.message,
-                            frames: runtime_error.frames,
-                            span: runtime_error.span,
-                        })));
-                    } else {
-                        runtime_error.frames.push(format!("{name}（{frame_span}）"));
-                        self.stack.truncate(stack_base);
-                        self.frames.pop();
-                        return Err(runtime_error);
+    fn run_frames_until(&mut self, target_depth: usize) -> Result<VmValue, VmError> {
+        let mut exec = self.frames.last().expect("active frame").exec_chunk.clone();
+        let mut ip = self.frames.last().expect("active frame").ip;
+        let mut local_base = self.frames.last().expect("active frame").local_base;
+        let mut current_env = self
+            .frames
+            .last()
+            .expect("active frame")
+            .current_env
+            .clone();
+        let mut last = std::mem::replace(
+            &mut self.frames.last_mut().expect("active frame").last,
+            VmValue::Nil,
+        );
+        let mut pending_error = self
+            .frames
+            .last_mut()
+            .expect("active frame")
+            .pending_error
+            .take();
+        let mut directory = self.frames.last().expect("active frame").directory.clone();
+
+        loop {
+            let op = match exec.ops.get(ip) {
+                Some(&op) => op,
+                None => {
+                    let return_value = last;
+                    last = VmValue::Nil;
+                    match self.finish_active_frame(
+                        return_value,
+                        target_depth,
+                        &mut exec,
+                        &mut ip,
+                        &mut local_base,
+                        &mut current_env,
+                        &mut last,
+                        &mut pending_error,
+                        &mut directory,
+                    ) {
+                        Ok(Some(finished)) => return Ok(finished),
+                        Ok(None) => continue,
+                        Err(err) => {
+                            if self.frames.len() == target_depth {
+                                return Err(err);
+                            }
+                            self.handle_or_unwind(
+                                err,
+                                target_depth,
+                                &mut exec,
+                                &mut ip,
+                                &mut local_base,
+                                &mut current_env,
+                                &mut last,
+                                &mut pending_error,
+                                &mut directory,
+                            )?;
+                            continue;
+                        }
                     }
                 }
+            };
+
+            let offset = ip;
+            ip += 1;
+
+            if let Err(message) = self.resources.charge_step() {
+                let err = error(&exec.spans[offset], message);
+                self.handle_or_unwind(
+                    err,
+                    target_depth,
+                    &mut exec,
+                    &mut ip,
+                    &mut local_base,
+                    &mut current_env,
+                    &mut last,
+                    &mut pending_error,
+                    &mut directory,
+                )?;
+                continue;
+            }
+
+            let step_result: Result<(), VmError> = match op {
+                ExecOp::Nop => Ok(()),
+                ExecOp::Constant(index) => {
+                    if let Some(val) = exec.constants.get(index as usize) {
+                        self.stack.push(val.clone());
+                        Ok(())
+                    } else {
+                        Err(error(&exec.spans[offset], "常量池下标越界"))
+                    }
+                }
+                ExecOp::LoadLocal(slot) => {
+                    let value = self.locals[local_base + usize::from(slot)].clone();
+                    self.stack.push(value);
+                    Ok(())
+                }
+                ExecOp::StoreLocal(slot) => {
+                    let value = match self.stack.pop() {
+                        Some(value) => value,
+                        None => Err(error(&exec.spans[offset], "值栈为空"))?,
+                    };
+                    let meta = &exec.local_meta[usize::from(slot)];
+                    if !meta.mutable {
+                        Err(error(
+                            &exec.spans[offset],
+                            format!("“{}”乃定值，不可改写", meta.name),
+                        ))
+                    } else if meta.type_idx == NO_TYPE {
+                        self.locals[local_base + usize::from(slot)] = value.clone();
+                        last = value;
+                        Ok(())
+                    } else {
+                        let expected = &exec.types[meta.type_idx as usize];
+                        match expected.fast_matches(&value) {
+                            Some(true) => {
+                                self.locals[local_base + usize::from(slot)] = value.clone();
+                                last = value;
+                                Ok(())
+                            }
+                            Some(false) => Err(self.type_mismatch_error(
+                                &format!("变量“{}”", meta.name),
+                                expected,
+                                &value,
+                                &exec.spans[offset],
+                            )),
+                            None => self
+                                .ensure_fast_type_slow(
+                                    &format!("变量“{}”", meta.name),
+                                    expected,
+                                    &value,
+                                    &current_env,
+                                    &exec.spans[offset],
+                                )
+                                .map(|()| {
+                                    self.locals[local_base + usize::from(slot)] = value.clone();
+                                    last = value;
+                                }),
+                        }
+                    }
+                }
+                ExecOp::DefineLocal(slot) => {
+                    let value = match self.stack.pop() {
+                        Some(value) => value,
+                        None => Err(error(&exec.spans[offset], "值栈为空"))?,
+                    };
+                    let meta = &exec.local_meta[usize::from(slot)];
+                    let check = if meta.type_idx == NO_TYPE {
+                        Ok(())
+                    } else {
+                        let expected = &exec.types[meta.type_idx as usize];
+                        match expected.fast_matches(&value) {
+                            Some(true) => Ok(()),
+                            Some(false) => Err(self.type_mismatch_error(
+                                &format!("变量“{}”", meta.name),
+                                expected,
+                                &value,
+                                &exec.spans[offset],
+                            )),
+                            None => self.ensure_fast_type_slow(
+                                &format!("变量“{}”", meta.name),
+                                expected,
+                                &value,
+                                &current_env,
+                                &exec.spans[offset],
+                            ),
+                        }
+                    };
+                    if let Ok(()) = check {
+                        self.locals[local_base + usize::from(slot)] = value.clone();
+                        last = value;
+                    }
+                    check
+                }
+                ExecOp::LoadEnv { name, ic } => {
+                    match self.load_env_ic(&exec, name, ic, &current_env, &exec.spans[offset]) {
+                        Ok(value) => {
+                            self.stack.push(value);
+                            Ok(())
+                        }
+                        Err(err) => Err(err),
+                    }
+                }
+                ExecOp::StoreEnv { name, ic } => {
+                    let value = match self.stack.pop() {
+                        Some(value) => value,
+                        None => Err(error(&exec.spans[offset], "值栈为空"))?,
+                    };
+                    match self.store_env_ic(
+                        &exec,
+                        name,
+                        ic,
+                        &current_env,
+                        value.clone(),
+                        &exec.spans[offset],
+                    ) {
+                        Ok(()) => {
+                            last = value;
+                            Ok(())
+                        }
+                        Err(err) => Err(err),
+                    }
+                }
+                ExecOp::DefineEnv {
+                    name,
+                    mutable,
+                    type_idx,
+                } => {
+                    let value = match self.stack.pop() {
+                        Some(value) => value,
+                        None => Err(error(&exec.spans[offset], "值栈为空"))?,
+                    };
+                    let name_str = &exec.names[name as usize];
+                    let fast_type = if type_idx == NO_TYPE {
+                        None
+                    } else {
+                        let expected = &exec.types[type_idx as usize];
+                        if let Err(err) = self.ensure_fast_type_for_var(
+                            name_str,
+                            expected,
+                            &value,
+                            &current_env,
+                            &exec.spans[offset],
+                        ) {
+                            self.handle_or_unwind(
+                                err,
+                                target_depth,
+                                &mut exec,
+                                &mut ip,
+                                &mut local_base,
+                                &mut current_env,
+                                &mut last,
+                                &mut pending_error,
+                                &mut directory,
+                            )?;
+                            continue;
+                        }
+                        Some(expected.clone())
+                    };
+                    current_env.borrow_mut().insert(
+                        name_str.to_string(),
+                        Binding {
+                            value: value.clone(),
+                            mutable,
+                            fast_type,
+                            type_environment: Some(Rc::downgrade(&current_env)),
+                        },
+                    );
+                    last = value;
+                    Ok(())
+                }
+                ExecOp::EnterScope => {
+                    current_env = self.child_env(current_env);
+                    Ok(())
+                }
+                ExecOp::ExitScope => {
+                    let parent = current_env.borrow().parent.clone();
+                    match parent {
+                        Some(parent) => {
+                            current_env = parent;
+                            Ok(())
+                        }
+                        None => Err(error(&exec.spans[offset], "不可退出根作用域")),
+                    }
+                }
+                ExecOp::Pop => match self.stack.pop() {
+                    Some(value) => {
+                        last = value;
+                        Ok(())
+                    }
+                    None => Err(error(&exec.spans[offset], "值栈为空")),
+                },
+                ExecOp::Print => match self.stack.pop() {
+                    Some(value) => {
+                        let line = value.to_string();
+                        if self.echo {
+                            println!("{line}");
+                        }
+                        self.output.push(line);
+                        last = value;
+                        Ok(())
+                    }
+                    None => Err(error(&exec.spans[offset], "值栈为空")),
+                },
+                ExecOp::Negate => match self.stack.pop() {
+                    Some(VmValue::Number(number)) => {
+                        self.stack.push(VmValue::Number(-number));
+                        Ok(())
+                    }
+                    Some(value) => Err(error(
+                        &exec.spans[offset],
+                        format!("不可求负于{}", value.type_name()),
+                    )),
+                    None => Err(error(&exec.spans[offset], "值栈为空")),
+                },
+                ExecOp::Not => match self.stack.pop() {
+                    Some(value) => {
+                        self.stack.push(VmValue::Bool(!value.truthy()));
+                        Ok(())
+                    }
+                    None => Err(error(&exec.spans[offset], "值栈为空")),
+                },
+                ExecOp::Add => match (self.stack.pop(), self.stack.pop()) {
+                    (Some(VmValue::Number(right)), Some(VmValue::Number(left))) => {
+                        self.stack.push(VmValue::Number(left + right));
+                        Ok(())
+                    }
+                    (Some(VmValue::String(right)), Some(VmValue::String(mut left))) => {
+                        left.push_str(&right);
+                        self.stack.push(VmValue::String(left));
+                        Ok(())
+                    }
+                    (Some(right), Some(left)) => Err(error(
+                        &exec.spans[offset],
+                        format!("不可以{} 与 {} 相加", left.type_name(), right.type_name()),
+                    )),
+                    _ => Err(error(&exec.spans[offset], "值栈为空")),
+                },
+                ExecOp::Subtract => match (self.stack.pop(), self.stack.pop()) {
+                    (Some(VmValue::Number(right)), Some(VmValue::Number(left))) => {
+                        self.stack.push(VmValue::Number(left - right));
+                        Ok(())
+                    }
+                    (Some(right), Some(left)) => Err(error(
+                        &exec.spans[offset],
+                        format!("不可以{} 与 {} 相减", left.type_name(), right.type_name()),
+                    )),
+                    _ => Err(error(&exec.spans[offset], "值栈为空")),
+                },
+                ExecOp::Multiply => match (self.stack.pop(), self.stack.pop()) {
+                    (Some(VmValue::Number(right)), Some(VmValue::Number(left))) => {
+                        self.stack.push(VmValue::Number(left * right));
+                        Ok(())
+                    }
+                    (Some(right), Some(left)) => Err(error(
+                        &exec.spans[offset],
+                        format!("不可以{} 与 {} 相乘", left.type_name(), right.type_name()),
+                    )),
+                    _ => Err(error(&exec.spans[offset], "值栈为空")),
+                },
+                ExecOp::Divide => match (self.stack.pop(), self.stack.pop()) {
+                    (Some(VmValue::Number(0.0)), Some(VmValue::Number(_))) => {
+                        Err(error(&exec.spans[offset], "不可除以零"))
+                    }
+                    (Some(VmValue::Number(right)), Some(VmValue::Number(left))) => {
+                        self.stack.push(VmValue::Number(left / right));
+                        Ok(())
+                    }
+                    (Some(right), Some(left)) => Err(error(
+                        &exec.spans[offset],
+                        format!("不可以{} 与 {} 相除", left.type_name(), right.type_name()),
+                    )),
+                    _ => Err(error(&exec.spans[offset], "值栈为空")),
+                },
+                ExecOp::Equal => match (self.stack.pop(), self.stack.pop()) {
+                    (Some(right), Some(left)) => {
+                        self.stack.push(VmValue::Bool(values_equal(&left, &right)));
+                        Ok(())
+                    }
+                    _ => Err(error(&exec.spans[offset], "值栈为空")),
+                },
+                ExecOp::NotEqual => match (self.stack.pop(), self.stack.pop()) {
+                    (Some(right), Some(left)) => {
+                        self.stack.push(VmValue::Bool(!values_equal(&left, &right)));
+                        Ok(())
+                    }
+                    _ => Err(error(&exec.spans[offset], "值栈为空")),
+                },
+                ExecOp::Greater => match (self.stack.pop(), self.stack.pop()) {
+                    (Some(VmValue::Number(right)), Some(VmValue::Number(left))) => {
+                        self.stack.push(VmValue::Bool(left > right));
+                        Ok(())
+                    }
+                    (Some(right), Some(left)) => Err(error(
+                        &exec.spans[offset],
+                        format!("不可比较{} 与 {}", left.type_name(), right.type_name()),
+                    )),
+                    _ => Err(error(&exec.spans[offset], "值栈为空")),
+                },
+                ExecOp::GreaterEqual => match (self.stack.pop(), self.stack.pop()) {
+                    (Some(VmValue::Number(right)), Some(VmValue::Number(left))) => {
+                        self.stack.push(VmValue::Bool(left >= right));
+                        Ok(())
+                    }
+                    (Some(right), Some(left)) => Err(error(
+                        &exec.spans[offset],
+                        format!("不可比较{} 与 {}", left.type_name(), right.type_name()),
+                    )),
+                    _ => Err(error(&exec.spans[offset], "值栈为空")),
+                },
+                ExecOp::Less => match (self.stack.pop(), self.stack.pop()) {
+                    (Some(VmValue::Number(right)), Some(VmValue::Number(left))) => {
+                        self.stack.push(VmValue::Bool(left < right));
+                        Ok(())
+                    }
+                    (Some(right), Some(left)) => Err(error(
+                        &exec.spans[offset],
+                        format!("不可比较{} 与 {}", left.type_name(), right.type_name()),
+                    )),
+                    _ => Err(error(&exec.spans[offset], "值栈为空")),
+                },
+                ExecOp::LessEqual => match (self.stack.pop(), self.stack.pop()) {
+                    (Some(VmValue::Number(right)), Some(VmValue::Number(left))) => {
+                        self.stack.push(VmValue::Bool(left <= right));
+                        Ok(())
+                    }
+                    (Some(right), Some(left)) => Err(error(
+                        &exec.spans[offset],
+                        format!("不可比较{} 与 {}", left.type_name(), right.type_name()),
+                    )),
+                    _ => Err(error(&exec.spans[offset], "值栈为空")),
+                },
+                ExecOp::JumpIfFalse(target) => match self.stack.last() {
+                    Some(value) => {
+                        if !value.truthy() {
+                            ip = target as usize;
+                        }
+                        Ok(())
+                    }
+                    None => Err(error(&exec.spans[offset], "值栈为空")),
+                },
+                ExecOp::JumpIfTrue(target) => match self.stack.last() {
+                    Some(value) => {
+                        if value.truthy() {
+                            ip = target as usize;
+                        }
+                        Ok(())
+                    }
+                    None => Err(error(&exec.spans[offset], "值栈为空")),
+                },
+                ExecOp::Jump(target) => {
+                    ip = target as usize;
+                    Ok(())
+                }
+                ExecOp::Call(count) => {
+                    let arg_count = count as usize;
+                    if self.stack.len() < arg_count + 1 {
+                        Err(error(&exec.spans[offset], "值栈不足"))
+                    } else {
+                        let callee_idx = self.stack.len() - arg_count - 1;
+                        let fast_call_kind = match &self.stack[callee_idx] {
+                            VmValue::Closure(closure) if !closure.function.is_async => {
+                                Some((closure.clone(), None))
+                            }
+                            VmValue::BoundMethod(closure, instance)
+                                if !closure.function.is_async =>
+                            {
+                                Some((closure.clone(), Some(instance.clone())))
+                            }
+                            _ => None,
+                        };
+
+                        if let Some((closure, instance)) = fast_call_kind {
+                            let func = &closure.function;
+                            if arg_count != func.param_names.len() {
+                                Err(error(
+                                    &exec.spans[offset],
+                                    format!(
+                                        "“{}”应收 {} 个参数，实得 {} 个",
+                                        func.name,
+                                        func.param_names.len(),
+                                        arg_count
+                                    ),
+                                ))
+                            } else if let Err(message) = self.resources.enter_call() {
+                                Err(error(&exec.spans[offset], message))
+                            } else {
+                                let push_res = self.push_closure_frame_from_stack(
+                                    &closure,
+                                    instance,
+                                    callee_idx,
+                                    arg_count,
+                                    &exec.spans[offset],
+                                    None,
+                                );
+                                match push_res {
+                                    Ok(()) => {
+                                        // Save caller state into caller's frame (now second from top).
+                                        let caller_idx = self.frames.len() - 2;
+                                        let caller = &mut self.frames[caller_idx];
+                                        caller.ip = ip;
+                                        caller.current_env = current_env;
+                                        caller.last = last;
+                                        caller.pending_error = pending_error;
+
+                                        let top = self.frames.last_mut().expect("pushed frame");
+                                        exec = top.exec_chunk.clone();
+                                        ip = 0;
+                                        local_base = top.local_base;
+                                        current_env = top.current_env.clone();
+                                        last = VmValue::Nil;
+                                        pending_error = None;
+                                        directory = top.directory.clone();
+                                        Ok(())
+                                    }
+                                    Err(err) => {
+                                        self.resources.leave_call();
+                                        Err(err)
+                                    }
+                                }
+                            }
+                        } else if let VmValue::Native(native) = &self.stack[callee_idx] {
+                            let native = native.clone();
+                            if arg_count != native.arity {
+                                Err(error(
+                                    &exec.spans[offset],
+                                    format!(
+                                        "“{}”应收 {} 个参数，实得 {} 个",
+                                        native.name, native.arity, arg_count
+                                    ),
+                                ))
+                            } else {
+                                // Sync frame state before re-entrant native call.
+                                {
+                                    let active = self.frames.last_mut().expect("active frame");
+                                    active.ip = ip;
+                                    active.current_env = current_env.clone();
+                                }
+                                let span = exec.spans[offset].clone();
+                                let call_res = match arg_count {
+                                    0 => {
+                                        self.stack.pop();
+                                        self.call_native(native.kind, &[], &span, &directory)
+                                    }
+                                    1 => {
+                                        let a0 = self.stack.pop().expect("arg0");
+                                        self.stack.pop();
+                                        self.call_native(native.kind, &[a0], &span, &directory)
+                                    }
+                                    2 => {
+                                        let a1 = self.stack.pop().expect("arg1");
+                                        let a0 = self.stack.pop().expect("arg0");
+                                        self.stack.pop();
+                                        self.call_native(native.kind, &[a0, a1], &span, &directory)
+                                    }
+                                    3 => {
+                                        let a2 = self.stack.pop().expect("arg2");
+                                        let a1 = self.stack.pop().expect("arg1");
+                                        let a0 = self.stack.pop().expect("arg0");
+                                        self.stack.pop();
+                                        self.call_native(
+                                            native.kind,
+                                            &[a0, a1, a2],
+                                            &span,
+                                            &directory,
+                                        )
+                                    }
+                                    _ => {
+                                        let arguments = self.stack.split_off(callee_idx + 1);
+                                        self.stack.pop();
+                                        self.call_native(native.kind, &arguments, &span, &directory)
+                                    }
+                                };
+                                match call_res {
+                                    Ok(value) => {
+                                        self.ensure_value_budget_fast(&value, &span)?;
+                                        self.stack.push(value);
+                                        Ok(())
+                                    }
+                                    Err(err) => Err(err),
+                                }
+                            }
+                        } else {
+                            // Slow path: Class constructor, async Closure/BoundMethod, or non-callable error.
+                            let arguments = self.stack.split_off(callee_idx + 1);
+                            let callee = self.stack.pop().expect("callee");
+                            let span = exec.spans[offset].clone();
+                            {
+                                let active = self.frames.last_mut().expect("active frame");
+                                active.ip = ip;
+                                active.current_env = current_env.clone();
+                            }
+                            match self.call_value(callee, arguments, &span, &directory) {
+                                Ok(value) => {
+                                    self.stack.push(value);
+                                    Ok(())
+                                }
+                                Err(err) => Err(err),
+                            }
+                        }
+                    }
+                }
+                ExecOp::Return => match self.stack.pop() {
+                    Some(return_value) => {
+                        match self.finish_active_frame(
+                            return_value,
+                            target_depth,
+                            &mut exec,
+                            &mut ip,
+                            &mut local_base,
+                            &mut current_env,
+                            &mut last,
+                            &mut pending_error,
+                            &mut directory,
+                        ) {
+                            Ok(Some(finished)) => return Ok(finished),
+                            Ok(None) => continue,
+                            Err(err) => {
+                                if self.frames.len() == target_depth {
+                                    return Err(err);
+                                }
+                                self.handle_or_unwind(
+                                    err,
+                                    target_depth,
+                                    &mut exec,
+                                    &mut ip,
+                                    &mut local_base,
+                                    &mut current_env,
+                                    &mut last,
+                                    &mut pending_error,
+                                    &mut directory,
+                                )?;
+                                continue;
+                            }
+                        }
+                    }
+                    None => Err(error(&exec.spans[offset], "值栈为空")),
+                },
+                ExecOp::Halt => {
+                    let return_value = last;
+                    last = VmValue::Nil;
+                    match self.finish_active_frame(
+                        return_value,
+                        target_depth,
+                        &mut exec,
+                        &mut ip,
+                        &mut local_base,
+                        &mut current_env,
+                        &mut last,
+                        &mut pending_error,
+                        &mut directory,
+                    ) {
+                        Ok(Some(finished)) => return Ok(finished),
+                        Ok(None) => continue,
+                        Err(err) => {
+                            if self.frames.len() == target_depth {
+                                return Err(err);
+                            }
+                            self.handle_or_unwind(
+                                err,
+                                target_depth,
+                                &mut exec,
+                                &mut ip,
+                                &mut local_base,
+                                &mut current_env,
+                                &mut last,
+                                &mut pending_error,
+                                &mut directory,
+                            )?;
+                            continue;
+                        }
+                    }
+                }
+                ExecOp::GetProperty { name, ic } => match self.stack.pop() {
+                    Some(object) => {
+                        match self.get_property_ic(object, &exec, name, ic, &exec.spans[offset]) {
+                            Ok(value) => {
+                                self.stack.push(value);
+                                Ok(())
+                            }
+                            Err(err) => Err(err),
+                        }
+                    }
+                    None => Err(error(&exec.spans[offset], "值栈为空")),
+                },
+                ExecOp::SetProperty { name, ic } => match (self.stack.pop(), self.stack.pop()) {
+                    (Some(value), Some(object)) => {
+                        match self.set_property_ic(
+                            object,
+                            &exec,
+                            name,
+                            ic,
+                            value.clone(),
+                            &exec.spans[offset],
+                        ) {
+                            Ok(()) => {
+                                last = value;
+                                Ok(())
+                            }
+                            Err(err) => Err(err),
+                        }
+                    }
+                    _ => Err(error(&exec.spans[offset], "值栈为空")),
+                },
+                ExecOp::BuildList(count) => {
+                    let count = count as usize;
+                    let span = &exec.spans[offset];
+                    self.resources
+                        .check_collection(count)
+                        .map_err(|message| error(span, message))
+                        .and_then(|()| {
+                            let values = self.take(count, span)?;
+                            self.stack
+                                .push(VmValue::List(Rc::new(RefCell::new(values))));
+                            Ok(())
+                        })
+                }
+                ExecOp::BuildTuple(count) => {
+                    let count = count as usize;
+                    let span = &exec.spans[offset];
+                    self.resources
+                        .check_collection(count)
+                        .map_err(|message| error(span, message))
+                        .and_then(|()| {
+                            let values = self.take(count, span)?;
+                            self.stack.push(VmValue::Tuple(Rc::new(values)));
+                            Ok(())
+                        })
+                }
+                ExecOp::BuildMap(count) => {
+                    let count = count as usize;
+                    let span = &exec.spans[offset];
+                    self.resources
+                        .check_collection(count)
+                        .map_err(|message| error(span, message))
+                        .and_then(|()| {
+                            let values = self.take(count * 2, span)?;
+                            let mut map = VmMap::new();
+                            for pair in values.as_chunks::<2>().0 {
+                                map_insert(&mut map, pair[0].clone(), pair[1].clone(), span)?;
+                            }
+                            self.stack.push(VmValue::Map(Rc::new(RefCell::new(map))));
+                            Ok(())
+                        })
+                }
+                ExecOp::Index => match (self.stack.pop(), self.stack.pop()) {
+                    (Some(index), Some(object)) => {
+                        index_value(object, index, &exec.spans[offset]).map(|v| self.stack.push(v))
+                    }
+                    _ => Err(error(&exec.spans[offset], "值栈为空")),
+                },
+                ExecOp::Slice => match (self.stack.pop(), self.stack.pop(), self.stack.pop()) {
+                    (Some(end), Some(start), Some(object)) => {
+                        let span = &exec.spans[offset];
+                        slice_value(object, start, end, span).and_then(|value| {
+                            self.ensure_value_budget_fast(&value, span)?;
+                            self.stack.push(value);
+                            Ok(())
+                        })
+                    }
+                    _ => Err(error(&exec.spans[offset], "值栈为空")),
+                },
+                ExecOp::SetIndex => match (self.stack.pop(), self.stack.pop(), self.stack.pop()) {
+                    (Some(value), Some(index), Some(object)) => self
+                        .set_index(object, index, value.clone(), &exec.spans[offset])
+                        .map(|()| last = value),
+                    _ => Err(error(&exec.spans[offset], "值栈为空")),
+                },
+                ExecOp::GetSuper(name) => self
+                    .get_super(
+                        &current_env,
+                        &exec.names[name as usize],
+                        &exec.spans[offset],
+                    )
+                    .map(|value| self.stack.push(value)),
+                ExecOp::IsType(type_idx) => match self.stack.pop() {
+                    Some(value) => {
+                        let expected = &exec.types[type_idx as usize];
+                        let matches = match expected.fast_matches(&value) {
+                            Some(m) => Ok(m),
+                            None => match expected {
+                                FastType::Complex(rt) => self.value_matches_type(
+                                    &value,
+                                    rt,
+                                    current_env.clone(),
+                                    &exec.spans[offset],
+                                ),
+                                _ => unreachable!(),
+                            },
+                        };
+                        matches.map(|m| self.stack.push(VmValue::Bool(m)))
+                    }
+                    None => Err(error(&exec.spans[offset], "值栈为空")),
+                },
+                ExecOp::MakeClosure(index) => match exec.functions.get(index as usize) {
+                    Some(function) => {
+                        self.stack.push(VmValue::Closure(Rc::new(VmClosure {
+                            function: function.clone(),
+                            closure: current_env.clone(),
+                            directory: directory.clone(),
+                        })));
+                        Ok(())
+                    }
+                    None => Err(error(&exec.spans[offset], "法原型下标越界")),
+                },
+                ExecOp::Await => match self.stack.pop() {
+                    Some(VmValue::Task(task)) => {
+                        {
+                            let active = self.frames.last_mut().expect("active frame");
+                            active.ip = ip;
+                            active.current_env = current_env.clone();
+                        }
+                        let span = exec.spans[offset].clone();
+                        self.await_task(&task, &span)
+                            .map(|value| self.stack.push(value))
+                    }
+                    Some(value) => Err(error(
+                        &exec.spans[offset],
+                        format!("“候”须收任务，不可收{}", value.type_name()),
+                    )),
+                    None => Err(error(&exec.spans[offset], "值栈为空")),
+                },
+                ExecOp::GetIterator => match self.stack.pop() {
+                    Some(value) => {
+                        {
+                            let active = self.frames.last_mut().expect("active frame");
+                            active.ip = ip;
+                            active.current_env = current_env.clone();
+                        }
+                        let span = exec.spans[offset].clone();
+                        self.make_iterator(value, &span, &directory)
+                            .map(|iterator| self.stack.push(VmValue::Iterator(iterator)))
+                    }
+                    None => Err(error(&exec.spans[offset], "值栈为空")),
+                },
+                ExecOp::IteratorNext(target) => match self.stack.last() {
+                    Some(VmValue::Iterator(iterator)) => {
+                        let iterator = iterator.clone();
+                        {
+                            let active = self.frames.last_mut().expect("active frame");
+                            active.ip = ip;
+                            active.current_env = current_env.clone();
+                        }
+                        let span = exec.spans[offset].clone();
+                        match self.next_iterator(&iterator, &span, &directory) {
+                            Ok(Some(value)) => {
+                                self.stack.push(value);
+                                Ok(())
+                            }
+                            Ok(None) => {
+                                self.stack.pop();
+                                ip = target as usize;
+                                Ok(())
+                            }
+                            Err(err) => Err(err),
+                        }
+                    }
+                    Some(value) => Err(error(
+                        &exec.spans[offset],
+                        format!("{}不可作为遍器", value.type_name()),
+                    )),
+                    None => Err(error(&exec.spans[offset], "值栈为空")),
+                },
+                ExecOp::DefineClass(index) => {
+                    let span = exec.spans[offset].clone();
+                    self.define_class(&exec, index as usize, &current_env, &span, &directory)
+                }
+                ExecOp::DefineProtocol(index) => match exec.protocols.get(index as usize) {
+                    Some(protocol) => {
+                        current_env.borrow_mut().insert(
+                            protocol.type_id.name.clone(),
+                            Binding {
+                                value: VmValue::Protocol(Rc::new(VmProtocol {
+                                    type_id: protocol.type_id.clone(),
+                                })),
+                                mutable: false,
+                                fast_type: Some(FastType::Protocol),
+                                type_environment: Some(Rc::downgrade(&current_env)),
+                            },
+                        );
+                        Ok(())
+                    }
+                    None => Err(error(&exec.spans[offset], "协原型下标越界")),
+                },
+                ExecOp::Import { path, alias } => {
+                    {
+                        let active = self.frames.last_mut().expect("active frame");
+                        active.ip = ip;
+                        active.current_env = current_env.clone();
+                    }
+                    let path_str = exec.names[path as usize].clone();
+                    let alias_str = exec.names[alias as usize].clone();
+                    let span = exec.spans[offset].clone();
+                    self.load_module(&path_str, &directory, &span)
+                        .map(|module| {
+                            current_env.borrow_mut().insert(
+                                alias_str.to_string(),
+                                Binding {
+                                    value: VmValue::Module(module),
+                                    mutable: false,
+                                    fast_type: Some(FastType::Module),
+                                    type_environment: Some(Rc::downgrade(&current_env)),
+                                },
+                            );
+                        })
+                }
+                ExecOp::TryBegin(target) => {
+                    self.handlers.push(Handler {
+                        target: target as usize,
+                        stack_len: self.stack.len(),
+                        environment: current_env.clone(),
+                    });
+                    Ok(())
+                }
+                ExecOp::TryEnd => {
+                    let base = self.frames.last().expect("active frame").handler_base;
+                    if self.handlers.len() > base {
+                        self.handlers.pop();
+                    }
+                    Ok(())
+                }
+                ExecOp::BindError(name) => match pending_error.take() {
+                    Some(value) => {
+                        current_env.borrow_mut().insert(
+                            exec.names[name as usize].to_string(),
+                            Binding {
+                                value,
+                                mutable: false,
+                                fast_type: Some(FastType::Error),
+                                type_environment: Some(Rc::downgrade(&current_env)),
+                            },
+                        );
+                        Ok(())
+                    }
+                    None => Err(error(&exec.spans[offset], "没有待绑定之误")),
+                },
+                ExecOp::Throw => match self.stack.pop() {
+                    Some(value) => Err(thrown(value, &exec.spans[offset])),
+                    None => Err(error(&exec.spans[offset], "值栈为空")),
+                },
+            };
+
+            if let Err(runtime_error) = step_result {
+                self.handle_or_unwind(
+                    runtime_error,
+                    target_depth,
+                    &mut exec,
+                    &mut ip,
+                    &mut local_base,
+                    &mut current_env,
+                    &mut last,
+                    &mut pending_error,
+                    &mut directory,
+                )?;
             }
         }
-        self.stack.truncate(stack_base);
-        self.frames.pop();
-        Ok(last)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn step(
+    fn finish_active_frame(
         &mut self,
-        chunk: &Chunk,
-        instruction: Instruction,
-        span: &Span,
-        offset: usize,
+        mut return_value: VmValue,
+        target_depth: usize,
+        exec: &mut Rc<ExecChunk>,
         ip: &mut usize,
-        environment: &mut EnvRef,
+        local_base: &mut usize,
+        current_env: &mut EnvRef,
         last: &mut VmValue,
-        handlers: &mut Vec<Handler>,
         pending_error: &mut Option<VmValue>,
-        directory: &Path,
-    ) -> Result<Step, VmError> {
-        match instruction {
-            Instruction::Constant(index) => self.stack.push(constant(chunk, index, span)?),
-            Instruction::Load(name) => {
-                let value = environment
-                    .borrow()
-                    .get(&name)
-                    .ok_or_else(|| error(span, format!("未曾定义“{name}”")))?;
-                self.stack.push(value);
-            }
-            Instruction::Define {
-                name,
-                mutable,
-                type_ref,
-            } => {
-                let value = self.pop(span)?;
-                self.ensure_type(
-                    &format!("变量“{name}”"),
-                    type_ref.as_ref(),
-                    &value,
-                    environment.clone(),
-                    span,
-                )?;
-                environment.borrow_mut().values.insert(
-                    name,
-                    Binding {
-                        value: value.clone(),
-                        mutable,
-                        type_ref,
-                        type_environment: Some(Rc::downgrade(environment)),
-                    },
-                );
-                *last = value;
-            }
-            Instruction::Store(name) => {
-                let value = self.pop(span)?;
-                self.assign_variable(environment.clone(), &name, value.clone(), span)?;
-                *last = value;
-            }
-            Instruction::EnterScope => *environment = self.child_env(environment.clone()),
-            Instruction::ExitScope => {
-                let parent = environment
-                    .borrow()
-                    .parent
-                    .clone()
-                    .ok_or_else(|| error(span, "不可退出根作用域"))?;
-                *environment = parent;
-            }
-            Instruction::Pop => *last = self.pop(span)?,
-            Instruction::Print => {
-                let value = self.pop(span)?;
-                let line = value.to_string();
-                if self.echo {
-                    println!("{line}");
-                }
-                self.output.push(line);
-                *last = value;
-            }
-            Instruction::Negate => {
-                let value = self.pop(span)?;
-                let VmValue::Number(number) = value else {
-                    return Err(error(span, format!("不可求负于{}", value.type_name())));
-                };
-                self.stack.push(VmValue::Number(-number));
-            }
-            Instruction::Not => {
-                let value = self.pop(span)?;
-                self.stack.push(VmValue::Bool(!value.truthy()));
-            }
-            Instruction::Add => self.binary(span, add)?,
-            Instruction::Subtract => self.numeric(span, "相减", |a, b| a - b)?,
-            Instruction::Multiply => self.numeric(span, "相乘", |a, b| a * b)?,
-            Instruction::Divide => self.numeric(span, "相除", |a, b| a / b)?,
-            Instruction::Equal => self.compare_values(span, false)?,
-            Instruction::NotEqual => self.compare_values(span, true)?,
-            Instruction::Greater => self.compare_numbers(span, |a, b| a > b)?,
-            Instruction::GreaterEqual => self.compare_numbers(span, |a, b| a >= b)?,
-            Instruction::Less => self.compare_numbers(span, |a, b| a < b)?,
-            Instruction::LessEqual => self.compare_numbers(span, |a, b| a <= b)?,
-            Instruction::BuildList(count) => {
-                self.resources
-                    .check_collection(count)
-                    .map_err(|message| error(span, message))?;
-                let values = self.take(count, span)?;
-                self.stack
-                    .push(VmValue::List(Rc::new(RefCell::new(values))));
-            }
-            Instruction::BuildTuple(count) => {
-                self.resources
-                    .check_collection(count)
-                    .map_err(|message| error(span, message))?;
-                let values = self.take(count, span)?;
-                self.stack.push(VmValue::Tuple(Rc::new(values)));
-            }
-            Instruction::BuildMap(count) => {
-                self.resources
-                    .check_collection(count)
-                    .map_err(|message| error(span, message))?;
-                let values = self.take(count * 2, span)?;
-                let mut map = VmMap {
-                    entries: Vec::new(),
-                };
-                for pair in values.as_chunks::<2>().0 {
-                    map_insert(&mut map, pair[0].clone(), pair[1].clone(), span)?;
-                }
-                self.stack.push(VmValue::Map(Rc::new(RefCell::new(map))));
-            }
-            Instruction::Index => {
-                let index = self.pop(span)?;
-                let object = self.pop(span)?;
-                self.stack.push(index_value(object, index, span)?);
-            }
-            Instruction::Slice => {
-                let end = self.pop(span)?;
-                let start = self.pop(span)?;
-                let object = self.pop(span)?;
-                let value = slice_value(object, start, end, span)?;
-                self.ensure_value_budget(&value, span)?;
-                self.stack.push(value);
-            }
-            Instruction::SetIndex => {
-                let value = self.pop(span)?;
-                let index = self.pop(span)?;
-                let object = self.pop(span)?;
-                self.set_index(object, index, value.clone(), span)?;
-                *last = value;
-            }
-            Instruction::GetProperty(name) => {
-                let object = self.pop(span)?;
-                let value = self.get_property(object, &name, span, offset)?;
-                self.stack.push(value);
-            }
-            Instruction::GetSuper(name) => {
-                let value = self.get_super(environment, &name, span)?;
-                self.stack.push(value);
-            }
-            Instruction::SetProperty(name) => {
-                let value = self.pop(span)?;
-                let object = self.pop(span)?;
-                self.set_property(object, &name, value.clone(), span, offset)?;
-                *last = value;
-            }
-            Instruction::IsType(type_name) => {
-                let value = self.pop(span)?;
-                let matches =
-                    self.value_matches_type(&value, &type_name, environment.clone(), span)?;
-                self.stack.push(VmValue::Bool(matches));
-            }
-            Instruction::JumpIfFalse(target) => {
-                if !self.peek(span)?.truthy() {
-                    *ip = target;
-                }
-            }
-            Instruction::JumpIfTrue(target) => {
-                if self.peek(span)?.truthy() {
-                    *ip = target;
-                }
-            }
-            Instruction::Jump(target) => *ip = target,
-            Instruction::MakeClosure(index) => {
-                let prototype = chunk
-                    .functions
-                    .get(index)
-                    .cloned()
-                    .ok_or_else(|| error(span, "法原型下标越界"))?;
-                self.stack.push(VmValue::Closure(Rc::new(VmClosure {
-                    prototype: Rc::new(prototype),
-                    closure: environment.clone(),
-                    directory: directory.to_path_buf(),
-                })));
-            }
-            Instruction::Call(count) => {
-                let arguments = self.take(count, span)?;
-                let callee = self.pop(span)?;
-                let value = self.call_value(callee, arguments, span, directory)?;
-                self.stack.push(value);
-            }
-            Instruction::Await => {
-                let value = self.pop(span)?;
-                let VmValue::Task(task) = value else {
-                    return Err(error(
-                        span,
-                        format!("“候”须收任务，不可收{}", value.type_name()),
-                    ));
-                };
-                let value = self.await_task(&task, span)?;
-                self.stack.push(value);
-            }
-            Instruction::Return => return Ok(Step::Return(self.pop(span)?)),
-            Instruction::GetIterator => {
-                let value = self.pop(span)?;
-                let iterator = self.make_iterator(value, span, directory)?;
-                self.stack.push(VmValue::Iterator(iterator));
-            }
-            Instruction::IteratorNext(target) => {
-                let iterator = match self.peek(span)? {
-                    VmValue::Iterator(iterator) => iterator.clone(),
-                    value => {
-                        return Err(error(span, format!("{}不可作为遍器", value.type_name())));
-                    }
-                };
-                if let Some(value) = self.next_iterator(&iterator, span, directory)? {
-                    self.stack.push(value);
-                } else {
-                    self.pop(span)?;
-                    *ip = target;
-                }
-            }
-            Instruction::DefineClass(index) => {
-                self.define_class(chunk, index, environment, span, directory)?;
-            }
-            Instruction::DefineProtocol(index) => {
-                let protocol = chunk
-                    .protocols
-                    .get(index)
-                    .ok_or_else(|| error(span, "协原型下标越界"))?;
-                environment.borrow_mut().values.insert(
-                    protocol.type_id.name.clone(),
-                    Binding {
-                        value: VmValue::Protocol(Rc::new(VmProtocol {
-                            type_id: protocol.type_id.clone(),
-                        })),
-                        mutable: false,
-                        type_ref: Some(RuntimeType::named("协")),
-                        type_environment: Some(Rc::downgrade(environment)),
-                    },
-                );
-            }
-            Instruction::Import { path, alias } => {
-                let module = self.load_module(&path, directory, span)?;
-                environment.borrow_mut().values.insert(
-                    alias,
-                    Binding {
-                        value: VmValue::Module(module),
-                        mutable: false,
-                        type_ref: Some(RuntimeType::named("模块")),
-                        type_environment: Some(Rc::downgrade(environment)),
-                    },
-                );
-            }
-            Instruction::TryBegin(target) => handlers.push(Handler {
-                target,
-                stack_len: self.stack.len(),
-                environment: environment.clone(),
-            }),
-            Instruction::TryEnd => {
-                handlers.pop();
-            }
-            Instruction::BindError(name) => {
-                let value = pending_error
-                    .take()
-                    .ok_or_else(|| error(span, "没有待绑定之误"))?;
-                environment.borrow_mut().values.insert(
-                    name,
-                    Binding {
-                        value,
-                        mutable: false,
-                        type_ref: Some(RuntimeType::named("误")),
-                        type_environment: Some(Rc::downgrade(environment)),
-                    },
-                );
-            }
-            Instruction::Throw => return Err(thrown(self.pop(span)?, span)),
-            Instruction::Halt => return Ok(Step::Return(last.clone())),
+        directory: &mut Rc<PathBuf>,
+    ) -> Result<Option<VmValue>, VmError> {
+        let popped = self.frames.pop().expect("active frame");
+        self.stack.truncate(popped.stack_base);
+        self.locals.truncate(popped.local_base);
+        self.handlers.truncate(popped.handler_base);
+        if popped.charged_call_depth {
+            self.resources.leave_call();
         }
-        Ok(Step::Continue)
+        let returning_to_rust = self.frames.len() == target_depth;
+        if !returning_to_rust {
+            let caller = self.frames.last_mut().expect("caller frame");
+            *exec = caller.exec_chunk.clone();
+            *ip = caller.ip;
+            *local_base = caller.local_base;
+            *current_env = caller.current_env.clone();
+            *last = std::mem::replace(&mut caller.last, VmValue::Nil);
+            *pending_error = caller.pending_error.take();
+            *directory = caller.directory.clone();
+        }
+        if let Some(expected) = &popped.return_type {
+            let span = popped.call_span.as_ref().unwrap_or(&popped.span);
+            let subject = popped.return_subject.as_deref().unwrap_or("");
+            let env = popped.return_env.as_ref().unwrap_or(&popped.current_env);
+            self.ensure_fast_type_with_subject(subject, expected, &return_value, env, span)?;
+        }
+        if let Some(instance) = popped.initializer_instance {
+            return_value = VmValue::Instance(instance);
+        }
+        if popped.charged_call_depth {
+            let span = popped.call_span.as_ref().unwrap_or(&popped.span);
+            self.ensure_value_budget_fast(&return_value, span)?;
+        }
+        if returning_to_rust {
+            return Ok(Some(return_value));
+        }
+        self.stack.push(return_value);
+        Ok(None)
     }
 
-    fn assign_variable(
+    #[allow(clippy::too_many_arguments)]
+    #[cold]
+    fn handle_or_unwind(
+        &mut self,
+        mut runtime_error: VmError,
+        target_depth: usize,
+        exec: &mut Rc<ExecChunk>,
+        ip: &mut usize,
+        local_base: &mut usize,
+        current_env: &mut EnvRef,
+        last: &mut VmValue,
+        pending_error: &mut Option<VmValue>,
+        directory: &mut Rc<PathBuf>,
+    ) -> Result<(), VmError> {
+        loop {
+            let handler_base = self.frames.last().expect("active frame").handler_base;
+            if self.handlers.len() > handler_base {
+                let handler = self.handlers.pop().expect("handler");
+                self.stack.truncate(handler.stack_len);
+                *current_env = handler.environment;
+                *ip = handler.target;
+                *pending_error = Some(VmValue::Error(Rc::new(VmErrorValue {
+                    code: runtime_error.code,
+                    category: runtime_error.category().into(),
+                    message: runtime_error.message,
+                    frames: runtime_error.frames,
+                    span: runtime_error.span,
+                })));
+                return Ok(());
+            }
+            let popped = self.frames.pop().expect("active frame");
+            runtime_error
+                .frames
+                .push(format!("{}（{}）", popped.name, popped.span));
+            self.stack.truncate(popped.stack_base);
+            self.locals.truncate(popped.local_base);
+            self.handlers.truncate(popped.handler_base);
+            if popped.charged_call_depth {
+                self.resources.leave_call();
+            }
+            if self.frames.len() == target_depth {
+                return Err(runtime_error);
+            }
+            let caller = self.frames.last_mut().expect("caller frame");
+            *exec = caller.exec_chunk.clone();
+            *ip = caller.ip;
+            *local_base = caller.local_base;
+            *current_env = caller.current_env.clone();
+            *last = std::mem::replace(&mut caller.last, VmValue::Nil);
+            *pending_error = caller.pending_error.take();
+            *directory = caller.directory.clone();
+        }
+    }
+
+    fn push_closure_frame_from_stack(
+        &mut self,
+        closure: &Rc<VmClosure>,
+        instance: Option<Rc<RefCell<VmInstance>>>,
+        callee_idx: usize,
+        arg_count: usize,
+        call_span: &Span,
+        initializer_instance: Option<Rc<RefCell<VmInstance>>>,
+    ) -> Result<(), VmError> {
+        let func = &closure.function;
+        let exec_chunk = &func.exec_chunk;
+        if exec_chunk.format_version != crate::bytecode::BYTECODE_FORMAT_VERSION {
+            return Err(error(
+                &func.span,
+                format!(
+                    "不支持字节码格式版本 {}，本运行时仅支持版本 {}",
+                    exec_chunk.format_version,
+                    crate::bytecode::BYTECODE_FORMAT_VERSION
+                ),
+            ));
+        }
+
+        // Validate parameter types before mutating stack/locals so errors leave caller stack intact.
+        for (idx, param_type) in func.param_types.iter().enumerate() {
+            if let Some(expected) = param_type {
+                let value = &self.stack[callee_idx + 1 + idx];
+                match expected.fast_matches(value) {
+                    Some(true) => {}
+                    Some(false) => {
+                        return Err(self.type_mismatch_error(
+                            &format!("变量“{}”", func.param_names[idx]),
+                            expected,
+                            value,
+                            call_span,
+                        ));
+                    }
+                    None => {
+                        self.ensure_fast_type_slow(
+                            &format!("变量“{}”", func.param_names[idx]),
+                            expected,
+                            value,
+                            &closure.closure,
+                            call_span,
+                        )?;
+                    }
+                }
+            }
+        }
+
+        let new_local_base = self.locals.len();
+        let frame_env =
+            if exec_chunk.uses_fast_slots && exec_chunk.has_this_slot == instance.is_some() {
+                let total_slots = exec_chunk.local_meta.len();
+                self.locals.reserve(total_slots);
+                if let Some(inst) = instance {
+                    self.locals.push(VmValue::Instance(inst));
+                }
+                self.locals.extend(self.stack.drain(callee_idx + 1..));
+                self.stack.pop(); // pop callee
+                let filled = usize::from(exec_chunk.has_this_slot) + arg_count;
+                if total_slots > filled {
+                    self.locals
+                        .resize(new_local_base + total_slots, VmValue::Nil);
+                }
+                closure.closure.clone()
+            } else {
+                let environment = self.child_env(closure.closure.clone());
+                {
+                    let mut env_mut = environment.borrow_mut();
+                    if let Some(inst) = instance {
+                        env_mut.insert(
+                            "此".into(),
+                            Binding {
+                                value: VmValue::Instance(inst),
+                                mutable: false,
+                                fast_type: None,
+                                type_environment: None,
+                            },
+                        );
+                    }
+                    for ((name, fast_type), value) in func
+                        .param_names
+                        .iter()
+                        .zip(func.param_types.iter())
+                        .zip(self.stack.drain(callee_idx + 1..))
+                    {
+                        env_mut.insert(
+                            name.to_string(),
+                            Binding {
+                                value,
+                                mutable: true,
+                                fast_type: fast_type.clone(),
+                                type_environment: Some(Rc::downgrade(&closure.closure)),
+                            },
+                        );
+                    }
+                }
+                self.stack.pop(); // pop callee
+                environment
+            };
+
+        self.frames.push(CallFrame {
+            exec_chunk: exec_chunk.clone(),
+            ip: 0,
+            stack_base: self.stack.len(),
+            local_base: new_local_base,
+            handler_base: self.handlers.len(),
+            current_env: frame_env,
+            last: VmValue::Nil,
+            pending_error: None,
+            name: func.frame_name.clone(),
+            span: func.span.clone(),
+            call_span: Some(call_span.clone()),
+            directory: closure.directory.clone(),
+            owner_class: func.owner_class.clone(),
+            return_type: func.return_type.clone(),
+            return_subject: Some(func.return_subject.clone()),
+            return_env: Some(closure.closure.clone()),
+            charged_call_depth: true,
+            initializer_instance,
+        });
+        Ok(())
+    }
+
+    #[inline]
+    fn load_env_ic(
         &self,
-        environment: EnvRef,
-        name: &str,
+        exec: &ExecChunk,
+        name_idx: u32,
+        ic_idx: u32,
+        current_env: &EnvRef,
+        span: &Span,
+    ) -> Result<VmValue, VmError> {
+        let ic_cell = &exec.env_ics[ic_idx as usize];
+        let ic = ic_cell.get();
+        if ic.hops == 0 {
+            let env = current_env.borrow();
+            if env.id == ic.env_id && env.version == ic.env_version {
+                return Ok(env.slots[ic.slot_idx as usize].value.clone());
+            }
+        } else if ic.hops == 1 {
+            let env = current_env.borrow();
+            if env.id == ic.env_id
+                && env.version == ic.env_version
+                && let Some(parent) = &env.parent
+            {
+                let parent_ref = parent.borrow();
+                if parent_ref.id == ic.parent_id && parent_ref.version == ic.parent_version {
+                    return Ok(parent_ref.slots[ic.slot_idx as usize].value.clone());
+                }
+            }
+        }
+        self.load_env_slow(exec, name_idx, ic_cell, current_env, span)
+    }
+
+    #[cold]
+    fn load_env_slow(
+        &self,
+        exec: &ExecChunk,
+        name_idx: u32,
+        ic_cell: &Cell<EnvIc>,
+        current_env: &EnvRef,
+        span: &Span,
+    ) -> Result<VmValue, VmError> {
+        let name: &str = &exec.names[name_idx as usize];
+        {
+            let env = current_env.borrow();
+            if let Some(&slot_idx) = env.values.get(name) {
+                ic_cell.set(EnvIc {
+                    env_id: env.id,
+                    env_version: env.version,
+                    parent_id: 0,
+                    parent_version: 0,
+                    slot_idx: slot_idx as u32,
+                    hops: 0,
+                });
+                return Ok(env.slots[slot_idx].value.clone());
+            }
+            if let Some(parent) = &env.parent {
+                let parent_ref = parent.borrow();
+                if let Some(&slot_idx) = parent_ref.values.get(name) {
+                    ic_cell.set(EnvIc {
+                        env_id: env.id,
+                        env_version: env.version,
+                        parent_id: parent_ref.id,
+                        parent_version: parent_ref.version,
+                        slot_idx: slot_idx as u32,
+                        hops: 1,
+                    });
+                    return Ok(parent_ref.slots[slot_idx].value.clone());
+                }
+            }
+        }
+        current_env
+            .borrow()
+            .get(name)
+            .ok_or_else(|| error(span, format!("未曾定义“{name}”")))
+    }
+
+    #[inline]
+    fn store_env_ic(
+        &self,
+        exec: &ExecChunk,
+        name_idx: u32,
+        ic_idx: u32,
+        current_env: &EnvRef,
         value: VmValue,
         span: &Span,
     ) -> Result<(), VmError> {
-        let mut current = environment;
+        let ic_cell = &exec.env_ics[ic_idx as usize];
+        let ic = ic_cell.get();
+        if ic.hops == 0 {
+            let mut env = current_env.borrow_mut();
+            if env.id == ic.env_id && env.version == ic.env_version {
+                let slot = &mut env.slots[ic.slot_idx as usize];
+                if !slot.mutable {
+                    let name = &exec.names[name_idx as usize];
+                    return Err(error(span, format!("“{name}”乃定值，不可改写")));
+                }
+                match &slot.fast_type {
+                    None => {
+                        slot.value = value;
+                        return Ok(());
+                    }
+                    Some(expected) => match expected.fast_matches(&value) {
+                        Some(true) => {
+                            slot.value = value;
+                            return Ok(());
+                        }
+                        Some(false) => {
+                            let name = &exec.names[name_idx as usize];
+                            return Err(self.type_mismatch_error(
+                                &format!("变量“{name}”"),
+                                expected,
+                                &value,
+                                span,
+                            ));
+                        }
+                        None => {
+                            let expected_clone = expected.clone();
+                            let type_env = slot
+                                .type_environment
+                                .as_ref()
+                                .and_then(Weak::upgrade)
+                                .unwrap_or_else(|| current_env.clone());
+                            drop(env);
+                            let name = &exec.names[name_idx as usize];
+                            self.ensure_fast_type_slow(
+                                &format!("变量“{name}”"),
+                                &expected_clone,
+                                &value,
+                                &type_env,
+                                span,
+                            )?;
+                            current_env.borrow_mut().slots[ic.slot_idx as usize].value = value;
+                            return Ok(());
+                        }
+                    },
+                }
+            }
+        } else if ic.hops == 1 {
+            let parent_opt = {
+                let env = current_env.borrow();
+                if env.id == ic.env_id && env.version == ic.env_version {
+                    env.parent.clone()
+                } else {
+                    None
+                }
+            };
+            if let Some(parent) = parent_opt {
+                let mut parent_mut = parent.borrow_mut();
+                if parent_mut.id == ic.parent_id && parent_mut.version == ic.parent_version {
+                    let slot = &mut parent_mut.slots[ic.slot_idx as usize];
+                    if !slot.mutable {
+                        let name = &exec.names[name_idx as usize];
+                        return Err(error(span, format!("“{name}”乃定值，不可改写")));
+                    }
+                    match &slot.fast_type {
+                        None => {
+                            slot.value = value;
+                            return Ok(());
+                        }
+                        Some(expected) => match expected.fast_matches(&value) {
+                            Some(true) => {
+                                slot.value = value;
+                                return Ok(());
+                            }
+                            Some(false) => {
+                                let name = &exec.names[name_idx as usize];
+                                return Err(self.type_mismatch_error(
+                                    &format!("变量“{name}”"),
+                                    expected,
+                                    &value,
+                                    span,
+                                ));
+                            }
+                            None => {
+                                let expected_clone = expected.clone();
+                                let type_env = slot
+                                    .type_environment
+                                    .as_ref()
+                                    .and_then(Weak::upgrade)
+                                    .unwrap_or_else(|| parent.clone());
+                                drop(parent_mut);
+                                let name = &exec.names[name_idx as usize];
+                                self.ensure_fast_type_slow(
+                                    &format!("变量“{name}”"),
+                                    &expected_clone,
+                                    &value,
+                                    &type_env,
+                                    span,
+                                )?;
+                                parent.borrow_mut().slots[ic.slot_idx as usize].value = value;
+                                return Ok(());
+                            }
+                        },
+                    }
+                }
+            }
+        }
+        self.store_env_slow(exec, name_idx, ic_cell, current_env, value, span)
+    }
+
+    #[cold]
+    fn store_env_slow(
+        &self,
+        exec: &ExecChunk,
+        name_idx: u32,
+        ic_cell: &Cell<EnvIc>,
+        current_env: &EnvRef,
+        value: VmValue,
+        span: &Span,
+    ) -> Result<(), VmError> {
+        let name: &str = &exec.names[name_idx as usize];
+        let mut current = current_env.clone();
+        let mut hops = 0_usize;
+        let (root_id, root_version) = {
+            let env = current_env.borrow();
+            (env.id, env.version)
+        };
         loop {
-            if current.borrow().values.contains_key(name) {
-                let (mutable, type_ref, type_environment) = {
-                    let environment = current.borrow();
-                    let binding = environment
-                        .values
-                        .get(name)
-                        .expect("binding existence checked above");
+            let found = {
+                let env = current.borrow();
+                env.values
+                    .get(name)
+                    .copied()
+                    .map(|slot_idx| (slot_idx, env.id, env.version))
+            };
+            if let Some((slot_idx, target_id, target_version)) = found {
+                if hops == 0 {
+                    ic_cell.set(EnvIc {
+                        env_id: target_id,
+                        env_version: target_version,
+                        parent_id: 0,
+                        parent_version: 0,
+                        slot_idx: slot_idx as u32,
+                        hops: 0,
+                    });
+                } else if hops == 1 {
+                    ic_cell.set(EnvIc {
+                        env_id: root_id,
+                        env_version: root_version,
+                        parent_id: target_id,
+                        parent_version: target_version,
+                        slot_idx: slot_idx as u32,
+                        hops: 1,
+                    });
+                }
+                let (mutable, fast_type, type_environment) = {
+                    let env = current.borrow();
+                    let binding = &env.slots[slot_idx];
                     (
                         binding.mutable,
-                        binding.type_ref.clone(),
+                        binding.fast_type.clone(),
                         binding.type_environment.as_ref().and_then(Weak::upgrade),
                     )
                 };
                 if !mutable {
                     return Err(error(span, format!("“{name}”乃定值，不可改写")));
                 }
-                self.ensure_type(
-                    &format!("变量“{name}”"),
-                    type_ref.as_ref(),
-                    &value,
-                    type_environment.unwrap_or_else(|| current.clone()),
-                    span,
-                )?;
-                current
-                    .borrow_mut()
-                    .values
-                    .get_mut(name)
-                    .expect("binding existence checked above")
-                    .value = value;
+                if let Some(expected) = &fast_type {
+                    let type_env = type_environment.unwrap_or_else(|| current.clone());
+                    self.ensure_fast_type_for_var(name, expected, &value, &type_env, span)?;
+                }
+                current.borrow_mut().slots[slot_idx].value = value;
                 return Ok(());
             }
             let parent = current.borrow().parent.clone();
@@ -1432,6 +2681,7 @@ impl Vm {
                 return Err(error(span, format!("不可改写未定义之名“{name}”")));
             };
             current = parent;
+            hops += 1;
         }
     }
 
@@ -1467,9 +2717,7 @@ impl Vm {
             value = module
                 .environment
                 .borrow()
-                .values
-                .get(segment)
-                .map(|binding| binding.value.clone())
+                .get_local_value(segment)
                 .ok_or_else(|| {
                     error(
                         span,
@@ -1501,23 +2749,82 @@ impl Vm {
         Ok(value)
     }
 
-    fn ensure_type(
+    #[inline]
+    fn ensure_fast_type_for_var(
         &self,
-        subject: &str,
-        expected: Option<&RuntimeType>,
+        var_name: &str,
+        expected: &FastType,
         value: &VmValue,
-        environment: EnvRef,
+        environment: &EnvRef,
         span: &Span,
     ) -> Result<(), VmError> {
-        let Some(expected) = expected else {
-            return Ok(());
+        match expected.fast_matches(value) {
+            Some(true) => Ok(()),
+            Some(false) => {
+                Err(self.type_mismatch_error(&format!("变量“{var_name}”"), expected, value, span))
+            }
+            None => self.ensure_fast_type_slow(
+                &format!("变量“{var_name}”"),
+                expected,
+                value,
+                environment,
+                span,
+            ),
+        }
+    }
+
+    #[inline]
+    fn ensure_fast_type_with_subject(
+        &self,
+        subject: &str,
+        expected: &FastType,
+        value: &VmValue,
+        environment: &EnvRef,
+        span: &Span,
+    ) -> Result<(), VmError> {
+        match expected.fast_matches(value) {
+            Some(true) => Ok(()),
+            Some(false) => Err(self.type_mismatch_error(subject, expected, value, span)),
+            None => self.ensure_fast_type_slow(subject, expected, value, environment, span),
+        }
+    }
+
+    #[cold]
+    fn type_mismatch_error(
+        &self,
+        subject: &str,
+        expected: &FastType,
+        value: &VmValue,
+        span: &Span,
+    ) -> VmError {
+        error(
+            span,
+            format!(
+                "{subject}注为{}，不可纳入{}",
+                expected.display_expected(),
+                value.type_name()
+            ),
+        )
+    }
+
+    #[cold]
+    fn ensure_fast_type_slow(
+        &self,
+        subject: &str,
+        expected: &FastType,
+        value: &VmValue,
+        environment: &EnvRef,
+        span: &Span,
+    ) -> Result<(), VmError> {
+        let FastType::Complex(rt) = expected else {
+            return Err(self.type_mismatch_error(subject, expected, value, span));
         };
-        if self.value_matches_type(value, expected, environment, span)? {
+        if self.value_matches_type(value, rt, environment.clone(), span)? {
             return Ok(());
         }
         Err(error(
             span,
-            format!("{subject}注为{expected}，不可纳入{}", value.type_name()),
+            format!("{subject}注为{rt}，不可纳入{}", value.type_name()),
         ))
     }
 
@@ -1667,13 +2974,13 @@ impl Vm {
 
     fn define_class(
         &mut self,
-        chunk: &Chunk,
+        exec: &ExecChunk,
         index: usize,
         environment: &EnvRef,
         span: &Span,
-        directory: &Path,
+        directory: &Rc<PathBuf>,
     ) -> Result<(), VmError> {
-        let prototype: ClassPrototype = chunk
+        let prototype: Rc<CompiledClassPrototype> = exec
             .classes
             .get(index)
             .cloned()
@@ -1681,7 +2988,7 @@ impl Vm {
         let initial_count = prototype
             .fields
             .iter()
-            .filter(|field| field.initial_slot.is_some())
+            .filter(|field| field.prototype.initial_slot.is_some())
             .count();
         let initials = self.take(initial_count, span)?;
         let superclass = prototype
@@ -1714,67 +3021,104 @@ impl Vm {
 
         let methods = prototype
             .methods
-            .into_iter()
+            .iter()
             .map(|method| {
                 let closure = Rc::new(VmClosure {
-                    prototype: Rc::new(method.clone()),
+                    function: method.clone(),
                     closure: environment.clone(),
-                    directory: directory.to_path_buf(),
+                    directory: directory.clone(),
                 });
                 (
-                    method.name.clone(),
+                    method.name.to_string(),
                     RuntimeMethod {
                         closure,
                         owner: prototype.type_id.clone(),
                     },
                 )
             })
-            .collect();
-        let mut static_values = HashMap::new();
-        let fields = prototype
-            .fields
-            .into_iter()
-            .map(|field| {
-                let initial = field.initial_slot.map(|slot| initials[slot].clone());
+            .collect::<FastMap<_, _>>();
+
+        let mut static_values = FastMap::default();
+        let mut fields = FastMap::default();
+        let mut instance_field_slots = superclass
+            .as_ref()
+            .map_or_else(FastMap::default, |sc| sc.instance_field_slots.clone());
+        let mut instance_field_metas = superclass
+            .as_ref()
+            .map_or_else(Vec::new, |sc| sc.instance_field_metas.clone());
+
+        for field in &prototype.fields {
+            let initial = field
+                .prototype
+                .initial_slot
+                .map(|slot| initials[slot].clone());
+            if let Some(value) = &initial {
+                self.ensure_fast_type_with_subject(
+                    &format!("域“{}”", field.prototype.name),
+                    &field.fast_type,
+                    value,
+                    environment,
+                    span,
+                )?;
+            }
+            if field.prototype.is_static {
                 if let Some(value) = &initial {
-                    self.ensure_type(
-                        &format!("域“{}”", field.name),
-                        Some(&field.type_ref),
-                        value,
-                        environment.clone(),
-                        span,
-                    )?;
+                    static_values.insert(field.prototype.name.clone(), value.clone());
                 }
-                if field.is_static
-                    && let Some(value) = &initial
-                {
-                    static_values.insert(field.name.clone(), value.clone());
-                }
-                Ok((
-                    field.name.clone(),
-                    RuntimeField {
-                        prototype: field,
-                        initial,
-                        owner: prototype.type_id.clone(),
-                        type_environment: environment.clone(),
-                    },
-                ))
-            })
-            .collect::<Result<HashMap<_, _>, VmError>>()?;
+            } else if let Some(&existing_slot) = instance_field_slots.get(&field.prototype.name) {
+                let preserved_initial = initial
+                    .clone()
+                    .or_else(|| instance_field_metas[existing_slot].initial.clone());
+                instance_field_metas[existing_slot] = InstanceFieldMeta {
+                    visibility: field.prototype.visibility,
+                    owner: prototype.type_id.clone(),
+                    readonly: field.prototype.readonly,
+                    fast_type: field.fast_type.clone(),
+                    initial: preserved_initial,
+                    type_environment: environment.clone(),
+                };
+            } else {
+                let slot = instance_field_metas.len();
+                instance_field_slots.insert(field.prototype.name.clone(), slot);
+                instance_field_metas.push(InstanceFieldMeta {
+                    visibility: field.prototype.visibility,
+                    owner: prototype.type_id.clone(),
+                    readonly: field.prototype.readonly,
+                    fast_type: field.fast_type.clone(),
+                    initial: initial.clone(),
+                    type_environment: environment.clone(),
+                });
+            }
+            fields.insert(
+                field.prototype.name.clone(),
+                RuntimeField {
+                    prototype: field.prototype.clone(),
+                    fast_type: field.fast_type.clone(),
+                    owner: prototype.type_id.clone(),
+                    type_environment: environment.clone(),
+                },
+            );
+        }
+
+        let has_instance_fields_cached = !instance_field_metas.is_empty();
         let class = Rc::new(VmClass {
+            id: NEXT_CLASS_ID.fetch_add(1, AtomicOrdering::Relaxed),
             type_id: prototype.type_id.clone(),
             superclass,
             protocols,
             fields,
             methods,
             static_values: RefCell::new(static_values),
+            has_instance_fields_cached,
+            instance_field_slots,
+            instance_field_metas,
         });
-        environment.borrow_mut().values.insert(
-            prototype.type_id.name,
+        environment.borrow_mut().insert(
+            prototype.type_id.name.clone(),
             Binding {
                 value: VmValue::Class(class),
                 mutable: false,
-                type_ref: Some(RuntimeType::named("类")),
+                fast_type: Some(FastType::Class),
                 type_environment: Some(Rc::downgrade(environment)),
             },
         );
@@ -1789,7 +3133,7 @@ impl Vm {
         directory: &Path,
     ) -> Result<VmValue, VmError> {
         let value = self.call_value_inner(callee, arguments, span, directory)?;
-        self.ensure_value_budget(&value, span)?;
+        self.ensure_value_budget_fast(&value, span)?;
         Ok(value)
     }
 
@@ -1801,13 +3145,13 @@ impl Vm {
         directory: &Path,
     ) -> Result<VmValue, VmError> {
         match callee {
-            VmValue::Closure(closure) if closure.prototype.is_async => {
+            VmValue::Closure(closure) if closure.function.is_async => {
                 self.make_task(closure, None, arguments, span, directory)
             }
             VmValue::Closure(closure) => {
                 self.call_closure(closure, None, arguments, span, directory)
             }
-            VmValue::BoundMethod(closure, instance) if closure.prototype.is_async => {
+            VmValue::BoundMethod(closure, instance) if closure.function.is_async => {
                 self.make_task(closure, Some(instance), arguments, span, directory)
             }
             VmValue::BoundMethod(closure, instance) => {
@@ -1829,14 +3173,15 @@ impl Vm {
             }
             VmValue::Class(class) => {
                 let instance = Rc::new(RefCell::new(VmInstance {
-                    fields: class.initial_fields(),
+                    field_slots: class.initial_field_slots(),
+                    extra_fields: FastMap::default(),
                     class: class.clone(),
                 }));
                 if let Some(initializer) = class.method("初始化") {
-                    if initializer.closure.prototype.is_static {
+                    if initializer.closure.function.is_static {
                         return Err(error(span, "初始化不可为静法"));
                     }
-                    if initializer.closure.prototype.is_async {
+                    if initializer.closure.function.is_async {
                         return Err(error(span, "初始化不可为异法"));
                     }
                     self.call_closure(
@@ -1866,13 +3211,13 @@ impl Vm {
         span: &Span,
         _directory: &Path,
     ) -> Result<VmValue, VmError> {
-        if arguments.len() != closure.prototype.parameters.len() {
+        if arguments.len() != closure.function.param_names.len() {
             return Err(error(
                 span,
                 format!(
                     "“{}”应收 {} 个参数，实得 {} 个",
-                    closure.prototype.name,
-                    closure.prototype.parameters.len(),
+                    closure.function.name,
+                    closure.function.param_names.len(),
                     arguments.len()
                 ),
             ));
@@ -1896,110 +3241,245 @@ impl Vm {
         span: &Span,
         _directory: &Path,
     ) -> Result<VmValue, VmError> {
-        self.resources
-            .enter_call()
-            .map_err(|message| error(span, message))?;
-        let result = self.call_closure_inner(closure, instance, arguments, span, _directory);
-        self.resources.leave_call();
-        result
-    }
-
-    fn call_closure_inner(
-        &mut self,
-        closure: Rc<VmClosure>,
-        instance: Option<Rc<RefCell<VmInstance>>>,
-        arguments: Vec<VmValue>,
-        span: &Span,
-        _directory: &Path,
-    ) -> Result<VmValue, VmError> {
-        if arguments.len() != closure.prototype.parameters.len() {
+        let func = &closure.function;
+        if arguments.len() != func.param_names.len() {
             return Err(error(
                 span,
                 format!(
                     "“{}”应收 {} 个参数，实得 {} 个",
-                    closure.prototype.name,
-                    closure.prototype.parameters.len(),
+                    func.name,
+                    func.param_names.len(),
                     arguments.len()
                 ),
             ));
         }
-        let environment = self.child_env(closure.closure.clone());
-        if let Some(instance) = instance {
-            environment.borrow_mut().values.insert(
-                "此".into(),
-                Binding {
-                    value: VmValue::Instance(instance),
-                    mutable: false,
-                    type_ref: None,
-                    type_environment: None,
-                },
-            );
+        if func.exec_chunk.format_version != crate::bytecode::BYTECODE_FORMAT_VERSION {
+            return Err(error(
+                &func.span,
+                format!(
+                    "不支持字节码格式版本 {}，本运行时仅支持版本 {}",
+                    func.exec_chunk.format_version,
+                    crate::bytecode::BYTECODE_FORMAT_VERSION
+                ),
+            ));
         }
-        for (parameter, value) in closure.prototype.parameters.iter().zip(arguments) {
-            self.ensure_type(
-                &format!("变量“{}”", parameter.name),
-                parameter.type_ref.as_ref(),
-                &value,
-                closure.closure.clone(),
-                span,
-            )?;
-            environment.borrow_mut().values.insert(
-                parameter.name.clone(),
-                Binding {
+        self.resources
+            .enter_call()
+            .map_err(|message| error(span, message))?;
+        let target_depth = self.frames.len();
+        let stack_base = self.stack.len();
+        let new_local_base = self.locals.len();
+
+        for (idx, (param_type, value)) in func.param_types.iter().zip(arguments.iter()).enumerate()
+        {
+            if let Some(expected) = param_type
+                && let Err(err) = self.ensure_fast_type_for_var(
+                    &func.param_names[idx],
+                    expected,
                     value,
-                    mutable: true,
-                    type_ref: parameter.type_ref.clone(),
-                    type_environment: Some(Rc::downgrade(&closure.closure)),
-                },
-            );
+                    &closure.closure,
+                    span,
+                )
+            {
+                self.resources.leave_call();
+                return Err(err);
+            }
         }
-        let result = self.run_chunk(
-            Rc::new(closure.prototype.chunk.clone()),
-            environment,
-            format!("法“{}”", closure.prototype.name),
-            closure.prototype.span.clone(),
-            closure.directory.clone(),
-            closure.prototype.owner_class.clone(),
-        )?;
-        self.ensure_type(
-            &format!("法“{}”之归值", closure.prototype.name),
-            closure.prototype.return_type.as_ref(),
-            &result,
-            closure.closure.clone(),
-            span,
-        )?;
-        Ok(result)
+
+        let exec_chunk = &func.exec_chunk;
+        let frame_env =
+            if exec_chunk.uses_fast_slots && exec_chunk.has_this_slot == instance.is_some() {
+                let total_slots = exec_chunk.local_meta.len();
+                self.locals.reserve(total_slots);
+                if let Some(inst) = instance {
+                    self.locals.push(VmValue::Instance(inst));
+                }
+                let arg_count = arguments.len();
+                self.locals.extend(arguments);
+                let filled = usize::from(exec_chunk.has_this_slot) + arg_count;
+                if total_slots > filled {
+                    self.locals
+                        .resize(new_local_base + total_slots, VmValue::Nil);
+                }
+                closure.closure.clone()
+            } else {
+                let environment = self.child_env(closure.closure.clone());
+                {
+                    let mut env_mut = environment.borrow_mut();
+                    if let Some(inst) = instance {
+                        env_mut.insert(
+                            "此".into(),
+                            Binding {
+                                value: VmValue::Instance(inst),
+                                mutable: false,
+                                fast_type: None,
+                                type_environment: None,
+                            },
+                        );
+                    }
+                    for ((name, fast_type), value) in func
+                        .param_names
+                        .iter()
+                        .zip(func.param_types.iter())
+                        .zip(arguments)
+                    {
+                        env_mut.insert(
+                            name.to_string(),
+                            Binding {
+                                value,
+                                mutable: true,
+                                fast_type: fast_type.clone(),
+                                type_environment: Some(Rc::downgrade(&closure.closure)),
+                            },
+                        );
+                    }
+                }
+                environment
+            };
+
+        self.frames.push(CallFrame {
+            exec_chunk: exec_chunk.clone(),
+            ip: 0,
+            stack_base,
+            local_base: new_local_base,
+            handler_base: self.handlers.len(),
+            current_env: frame_env,
+            last: VmValue::Nil,
+            pending_error: None,
+            name: func.frame_name.clone(),
+            span: func.span.clone(),
+            call_span: Some(span.clone()),
+            directory: closure.directory.clone(),
+            owner_class: func.owner_class.clone(),
+            return_type: func.return_type.clone(),
+            return_subject: Some(func.return_subject.clone()),
+            return_env: Some(closure.closure.clone()),
+            charged_call_depth: true,
+            initializer_instance: None,
+        });
+        self.run_frames_until(target_depth)
     }
 
-    fn get_property(
+    #[inline]
+    fn get_property_ic(
+        &mut self,
+        object: VmValue,
+        exec: &ExecChunk,
+        name_idx: u32,
+        ic_idx: u32,
+        span: &Span,
+    ) -> Result<VmValue, VmError> {
+        if let VmValue::Instance(instance) = &object {
+            let class_id = instance.borrow().class.id;
+            let hit = {
+                let ics = exec.prop_ics.borrow();
+                let ic = &ics[ic_idx as usize];
+                if ic.class_id == class_id && !ic.is_static {
+                    match &ic.target {
+                        PropIcTarget::InstanceField {
+                            slot,
+                            visibility,
+                            owner,
+                            ..
+                        } => Some((true, *slot, *visibility, owner.clone(), None)),
+                        PropIcTarget::InstanceMethod {
+                            closure,
+                            visibility,
+                            owner,
+                        } => Some((false, 0, *visibility, owner.clone(), Some(closure.clone()))),
+                        PropIcTarget::Empty => None,
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some((is_field, slot, visibility, owner, method_closure)) = hit {
+                let name = &exec.names[name_idx as usize];
+                self.cache_stats.property_hits += 1;
+                if visibility != Visibility::Public {
+                    self.check_access(visibility, &owner, name, span)?;
+                }
+                if is_field {
+                    if let Some(val) = instance.borrow().field_slots[slot].clone() {
+                        return Ok(val);
+                    }
+                    // Field slot is None (uninitialized); fall back to slow path.
+                } else if let Some(closure) = method_closure {
+                    return Ok(VmValue::BoundMethod(closure, instance.clone()));
+                }
+            }
+        }
+        let name = exec.names[name_idx as usize].clone();
+        self.get_property_slow(object, &name, exec, ic_idx, span)
+    }
+
+    fn get_property_slow(
         &mut self,
         object: VmValue,
         name: &str,
+        exec: &ExecChunk,
+        ic_idx: u32,
         span: &Span,
-        _offset: usize,
     ) -> Result<VmValue, VmError> {
         match object {
             VmValue::Instance(instance) => {
                 let class = instance.borrow().class.clone();
                 self.touch_property_cache(&class, name, false);
-                if let Some(field) = class.field(name) {
-                    self.check_access(field.prototype.visibility, &field.owner, name, span)?;
-                }
-                if let Some(value) = instance.borrow().fields.get(name).cloned() {
-                    return Ok(value);
+                if let Some(&slot) = class.instance_field_slots.get(name) {
+                    let meta = &class.instance_field_metas[slot];
+                    self.check_access(meta.visibility, &meta.owner, name, span)?;
+                    {
+                        let mut ics = exec.prop_ics.borrow_mut();
+                        ics[ic_idx as usize] = PropIc {
+                            class_id: class.id,
+                            is_static: false,
+                            target: PropIcTarget::InstanceField {
+                                slot,
+                                visibility: meta.visibility,
+                                owner: meta.owner.clone(),
+                                readonly: meta.readonly,
+                                fast_type: meta.fast_type.clone(),
+                                type_environment: meta.type_environment.clone(),
+                            },
+                        };
+                    }
+                    if let Some(value) = instance.borrow().field_slots[slot].clone() {
+                        return Ok(value);
+                    }
+                } else {
+                    if let Some(field) = class.field(name) {
+                        self.check_access(field.prototype.visibility, &field.owner, name, span)?;
+                    }
+                    if let Some(value) = instance.borrow().extra_fields.get(name).cloned() {
+                        return Ok(value);
+                    }
                 }
                 let method = class
                     .method(name)
                     .ok_or_else(|| error(span, format!("实例无成员“{name}”")))?;
-                if method.closure.prototype.is_static {
+                if method.closure.function.is_static {
                     return Err(error(span, format!("“{name}”乃静法")));
                 }
                 self.check_access(
-                    method.closure.prototype.visibility,
+                    method.closure.function.visibility,
                     &method.owner,
                     name,
                     span,
                 )?;
+                if class.has_instance_fields_cached
+                    && !class.instance_field_slots.contains_key(name)
+                {
+                    let mut ics = exec.prop_ics.borrow_mut();
+                    ics[ic_idx as usize] = PropIc {
+                        class_id: class.id,
+                        is_static: false,
+                        target: PropIcTarget::InstanceMethod {
+                            closure: method.closure.clone(),
+                            visibility: method.closure.function.visibility,
+                            owner: method.owner.clone(),
+                        },
+                    };
+                }
                 Ok(VmValue::BoundMethod(method.closure.clone(), instance))
             }
             VmValue::Class(class) => {
@@ -2013,12 +3493,12 @@ impl Vm {
                 }
                 let method = class
                     .method(name)
-                    .filter(|method| method.closure.prototype.is_static)
+                    .filter(|method| method.closure.function.is_static)
                     .ok_or_else(|| {
                         error(span, format!("类“{}”无静成员“{name}”", class.type_id.name))
                     })?;
                 self.check_access(
-                    method.closure.prototype.visibility,
+                    method.closure.function.visibility,
                     &method.owner,
                     name,
                     span,
@@ -2029,12 +3509,7 @@ impl Vm {
                 if !module.exports.contains(name) {
                     return Err(error(span, format!("模块“{}”未导出“{name}”", module.name)));
                 }
-                let value = module
-                    .environment
-                    .borrow()
-                    .values
-                    .get(name)
-                    .map(|binding| binding.value.clone());
+                let value = module.environment.borrow().get_local_value(name);
                 value.ok_or_else(|| error(span, format!("模块“{}”未导出“{name}”", module.name)))
             }
             VmValue::Error(value) => match name {
@@ -2075,13 +3550,13 @@ impl Vm {
         let method = parent
             .method(name)
             .ok_or_else(|| error(span, format!("父类“{}”无方法“{name}”", parent.type_id.name)))?;
-        if method.closure.prototype.is_static {
+        if method.closure.function.is_static {
             return Err(error(
                 span,
                 format!("父类方法“{name}”乃静法，不可绑定此实例"),
             ));
         }
-        if method.closure.prototype.visibility == Visibility::Private && &method.owner != owner {
+        if method.closure.function.visibility == Visibility::Private && &method.owner != owner {
             return Err(error(span, format!("父类私法“{name}”不可由子类调用")));
         }
         Ok(VmValue::BoundMethod(method.closure.clone(), instance))
@@ -2105,11 +3580,7 @@ impl Vm {
                 Ok(())
             }
             VmValue::Map(map) => {
-                let adds_key = !map
-                    .borrow()
-                    .entries
-                    .iter()
-                    .any(|(key, _)| values_equal(key, &index));
+                let adds_key = !map.borrow().contains_key(&index);
                 if adds_key {
                     self.resources
                         .check_collection(map.borrow().entries.len().saturating_add(1))
@@ -2118,6 +3589,18 @@ impl Vm {
                 map_insert(&mut map.borrow_mut(), index, value, span)
             }
             value => Err(error(span, format!("{}不可用下标改写", value.type_name()))),
+        }
+    }
+
+    #[inline]
+    fn ensure_value_budget_fast(&self, value: &VmValue, span: &Span) -> Result<(), VmError> {
+        if matches!(
+            value,
+            VmValue::List(_) | VmValue::Tuple(_) | VmValue::Map(_) | VmValue::Bytes(_)
+        ) {
+            self.ensure_value_budget(value, span)
+        } else {
+            Ok(())
         }
     }
 
@@ -2185,40 +3668,144 @@ impl Vm {
         Ok(())
     }
 
-    fn set_property(
+    #[inline]
+    fn set_property_ic(
+        &mut self,
+        object: VmValue,
+        exec: &ExecChunk,
+        name_idx: u32,
+        ic_idx: u32,
+        value: VmValue,
+        span: &Span,
+    ) -> Result<(), VmError> {
+        if let VmValue::Instance(instance) = &object {
+            let class_id = instance.borrow().class.id;
+            let hit = {
+                let ics = exec.prop_ics.borrow();
+                let ic = &ics[ic_idx as usize];
+                if ic.class_id == class_id && !ic.is_static {
+                    if let PropIcTarget::InstanceField {
+                        slot,
+                        visibility,
+                        owner,
+                        readonly,
+                        fast_type,
+                        type_environment,
+                    } = &ic.target
+                    {
+                        Some((
+                            *slot,
+                            *visibility,
+                            owner.clone(),
+                            *readonly,
+                            fast_type.clone(),
+                            type_environment.clone(),
+                        ))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some((slot, visibility, owner, readonly, fast_type, type_env)) = hit {
+                let name = &exec.names[name_idx as usize];
+                self.cache_stats.property_hits += 1;
+                if visibility != Visibility::Public {
+                    self.check_access(visibility, &owner, name, span)?;
+                }
+                if readonly && instance.borrow().field_slots[slot].is_some() {
+                    return Err(error(span, format!("只读域“{name}”不可再次改写")));
+                }
+                match fast_type.fast_matches(&value) {
+                    Some(true) => {
+                        instance.borrow_mut().field_slots[slot] = Some(value);
+                        return Ok(());
+                    }
+                    Some(false) => {
+                        return Err(self.type_mismatch_error(
+                            &format!("域“{name}”"),
+                            &fast_type,
+                            &value,
+                            span,
+                        ));
+                    }
+                    None => {
+                        self.ensure_fast_type_slow(
+                            &format!("域“{name}”"),
+                            &fast_type,
+                            &value,
+                            &type_env,
+                            span,
+                        )?;
+                        instance.borrow_mut().field_slots[slot] = Some(value);
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        let name = exec.names[name_idx as usize].clone();
+        self.set_property_slow(object, &name, exec, ic_idx, value, span)
+    }
+
+    fn set_property_slow(
         &mut self,
         object: VmValue,
         name: &str,
+        exec: &ExecChunk,
+        ic_idx: u32,
         value: VmValue,
         span: &Span,
-        _offset: usize,
     ) -> Result<(), VmError> {
         match object {
             VmValue::Instance(instance) => {
                 let class = instance.borrow().class.clone();
                 self.touch_property_cache(&class, name, false);
+                if let Some(&slot) = class.instance_field_slots.get(name) {
+                    let meta = &class.instance_field_metas[slot];
+                    self.check_access(meta.visibility, &meta.owner, name, span)?;
+                    if meta.readonly && instance.borrow().field_slots[slot].is_some() {
+                        return Err(error(span, format!("只读域“{name}”不可再次改写")));
+                    }
+                    self.ensure_fast_type_with_subject(
+                        &format!("域“{name}”"),
+                        &meta.fast_type,
+                        &value,
+                        &meta.type_environment,
+                        span,
+                    )?;
+                    {
+                        let mut ics = exec.prop_ics.borrow_mut();
+                        ics[ic_idx as usize] = PropIc {
+                            class_id: class.id,
+                            is_static: false,
+                            target: PropIcTarget::InstanceField {
+                                slot,
+                                visibility: meta.visibility,
+                                owner: meta.owner.clone(),
+                                readonly: meta.readonly,
+                                fast_type: meta.fast_type.clone(),
+                                type_environment: meta.type_environment.clone(),
+                            },
+                        };
+                    }
+                    instance.borrow_mut().field_slots[slot] = Some(value);
+                    return Ok(());
+                }
                 if let Some(field) = class.field(name) {
                     if field.prototype.is_static {
                         return Err(error(span, format!("“{name}”乃静域")));
                     }
-                    self.check_access(field.prototype.visibility, &field.owner, name, span)?;
-                    if field.prototype.readonly && instance.borrow().fields.contains_key(name) {
-                        return Err(error(span, format!("只读域“{name}”不可再次改写")));
-                    }
-                    self.ensure_type(
-                        &format!("域“{name}”"),
-                        Some(&field.prototype.type_ref),
-                        &value,
-                        field.type_environment.clone(),
-                        span,
-                    )?;
                 } else if class.has_instance_fields() {
                     return Err(error(
                         span,
                         format!("类“{}”未声明域“{name}”", class.type_id.name),
                     ));
                 }
-                instance.borrow_mut().fields.insert(name.into(), value);
+                instance
+                    .borrow_mut()
+                    .extra_fields
+                    .insert(name.into(), value);
                 Ok(())
             }
             VmValue::Class(class) => {
@@ -2236,11 +3823,11 @@ impl Vm {
                 if field.prototype.readonly && storage.borrow().contains_key(name) {
                     return Err(error(span, format!("只读静域“{name}”不可再次改写")));
                 }
-                self.ensure_type(
+                self.ensure_fast_type_with_subject(
                     &format!("静域“{name}”"),
-                    Some(&field.prototype.type_ref),
+                    &field.fast_type,
                     &value,
-                    field.type_environment.clone(),
+                    &field.type_environment,
                     span,
                 )?;
                 storage.borrow_mut().insert(name.into(), value);
@@ -2253,6 +3840,7 @@ impl Vm {
         }
     }
 
+    #[inline]
     fn check_access(
         &self,
         visibility: Visibility,
@@ -2274,7 +3862,7 @@ impl Vm {
     }
 
     fn touch_property_cache(&mut self, class: &Rc<VmClass>, name: &str, is_static: bool) {
-        let key = (Rc::as_ptr(class) as usize, name.into(), is_static);
+        let key = (class.id, name.into(), is_static);
         if self.property_cache.insert(key) {
             self.cache_stats.property_misses += 1;
         } else {
@@ -2438,13 +4026,9 @@ impl Vm {
                 value => Err(error(span, format!("“弹出”不适用于{}", value.type_name()))),
             },
             NativeKind::HasKey => match &arguments[0] {
-                VmValue::Map(value) => Ok(VmValue::Bool(
-                    value
-                        .borrow()
-                        .entries
-                        .iter()
-                        .any(|(key, _)| values_equal(key, &arguments[1])),
-                )),
+                VmValue::Map(value) => {
+                    Ok(VmValue::Bool(value.borrow().contains_key(&arguments[1])))
+                }
                 value => Err(error(span, format!("“有键”不适用于{}", value.type_name()))),
             },
             NativeKind::Insert => match &arguments[0] {
@@ -3065,15 +4649,15 @@ impl Vm {
                     ),
                 )
                 .map_err(|source| network_error(span, source))?;
-                let headers = VmValue::Map(Rc::new(RefCell::new(VmMap {
-                    entries: response
+                let headers = VmValue::Map(Rc::new(RefCell::new(VmMap::from_entries(
+                    response
                         .headers
                         .into_iter()
                         .map(|(name, value)| (VmValue::String(name), VmValue::String(value)))
                         .collect(),
-                })));
-                Ok(VmValue::Map(Rc::new(RefCell::new(VmMap {
-                    entries: vec![
+                ))));
+                Ok(VmValue::Map(Rc::new(RefCell::new(VmMap::from_entries(
+                    vec![
                         (
                             VmValue::String("状态".into()),
                             VmValue::Number(f64::from(response.status)),
@@ -3088,7 +4672,7 @@ impl Vm {
                             VmValue::String(response.body),
                         ),
                     ],
-                }))))
+                )))))
             }
             Std::HttpBytesRequest => {
                 let method = vm_string(&arguments[0], "网络.请求字节", span)?;
@@ -3123,13 +4707,13 @@ impl Vm {
                     ),
                 )
                 .map_err(|source| network_error(span, source))?;
-                let headers = VmValue::Map(Rc::new(RefCell::new(VmMap {
-                    entries: response
+                let headers = VmValue::Map(Rc::new(RefCell::new(VmMap::from_entries(
+                    response
                         .headers
                         .into_iter()
                         .map(|(name, value)| (VmValue::String(name), VmValue::String(value)))
                         .collect(),
-                })));
+                ))));
                 Ok(vm_string_key_map(vec![
                     ("状态", VmValue::Number(f64::from(response.status))),
                     ("地址", VmValue::String(response.url)),
@@ -3567,12 +5151,12 @@ impl Vm {
             }
             Std::NativeLeakStatistics => {
                 let statistics = self.host_state.resources.borrow().leak_statistics();
-                Ok(VmValue::Map(Rc::new(RefCell::new(VmMap {
-                    entries: statistics
+                Ok(VmValue::Map(Rc::new(RefCell::new(VmMap::from_entries(
+                    statistics
                         .into_iter()
                         .map(|(name, count)| (VmValue::String(name), VmValue::Number(count as f64)))
                         .collect(),
-                }))))
+                )))))
             }
             Std::Sha256 => Ok(VmValue::String(crate::stdlib::sha256(vm_string(
                 &arguments[0],
@@ -4092,17 +5676,19 @@ impl Vm {
                     .map(|value| Self::host_to_vm_value(value, span))
                     .collect::<Result<Vec<_>, _>>()?,
             ))),
-            host_events::HostValue::Map(entries) => VmValue::Map(Rc::new(RefCell::new(VmMap {
-                entries: entries
-                    .into_iter()
-                    .map(|(key, value)| {
-                        Ok((
-                            Self::host_to_vm_value(key, span)?,
-                            Self::host_to_vm_value(value, span)?,
-                        ))
-                    })
-                    .collect::<Result<Vec<_>, VmError>>()?,
-            }))),
+            host_events::HostValue::Map(entries) => {
+                VmValue::Map(Rc::new(RefCell::new(VmMap::from_entries(
+                    entries
+                        .into_iter()
+                        .map(|(key, value)| {
+                            Ok((
+                                Self::host_to_vm_value(key, span)?,
+                                Self::host_to_vm_value(value, span)?,
+                            ))
+                        })
+                        .collect::<Result<Vec<_>, VmError>>()?,
+                ))))
+            }
             host_events::HostValue::Resource(handle) => VmValue::NativeResource(handle),
             host_events::HostValue::Callback(_) => {
                 return Err(error(span, "原生扩展不可向言序返回外部回调句柄"));
@@ -4280,40 +5866,39 @@ impl Vm {
                 .bytecode_cache
                 .get(&canonical)
                 .filter(|cache| cache.length == length && cache.modified == modified)
-                .map(|cache| cache.chunk.clone());
-            let chunk = if let Some(chunk) = cached {
+                .map(|cache| cache.exec_chunk.clone());
+            let exec_chunk = if let Some(exec_chunk) = cached {
                 self.cache_stats.module_hits += 1;
-                chunk
+                exec_chunk
             } else {
                 let source = crate::package::read_resolved_module_source_snapshot(resolved)
                     .map_err(|runtime_error| package_error(span, runtime_error))?;
                 let statements = crate::parse_named(&source, canonical.display().to_string())
                     .map_err(|runtime_error| error(span, runtime_error.to_string()))?;
-                let chunk = Rc::new(
-                    crate::bytecode::compile(&statements)
-                        .map_err(|runtime_error| error(span, runtime_error.to_string()))?,
-                );
+                let chunk = crate::bytecode::compile(&statements)
+                    .map_err(|runtime_error| error(span, runtime_error.to_string()))?;
+                let exec_chunk = ExecChunk::compile_top_level(&chunk);
                 self.bytecode_cache.insert(
                     canonical.clone(),
                     CachedChunk {
                         length,
                         modified,
-                        chunk: chunk.clone(),
+                        exec_chunk: exec_chunk.clone(),
                     },
                 );
-                chunk
+                exec_chunk
             };
             let environment = self.child_env(self.globals.clone());
             let module_directory = canonical.parent().unwrap_or_else(|| Path::new("."));
-            self.run_chunk(
-                chunk.clone(),
+            self.run_exec_chunk(
+                exec_chunk.clone(),
                 environment.clone(),
-                format!("模块“{}”", canonical.display()),
+                Rc::from(format!("模块“{}”", canonical.display())),
                 span.clone(),
-                module_directory.into(),
+                Rc::new(module_directory.to_path_buf()),
                 None,
             )?;
-            Ok((chunk, environment))
+            Ok((exec_chunk, environment))
         })();
         self.loading_modules.pop();
         let (chunk, environment) = result?;
@@ -4361,12 +5946,13 @@ impl Vm {
         self.loading_application_modules.push(id.to_owned());
         self.cache_stats.module_misses += 1;
         let environment = self.child_env(self.globals.clone());
-        let execution = self.run_chunk(
-            Rc::new(application_module.chunk.clone()),
+        let exec_chunk = ExecChunk::compile_top_level(&application_module.chunk);
+        let execution = self.run_exec_chunk(
+            exec_chunk,
             environment.clone(),
-            format!("归档模块“{}”", application_module.display_path),
+            Rc::from(format!("归档模块“{}”", application_module.display_path)),
             span.clone(),
-            directory.to_path_buf(),
+            Rc::new(directory.to_path_buf()),
             None,
         );
         self.loading_application_modules.pop();
@@ -4872,12 +6458,12 @@ impl Vm {
         };
         let mut exports = HashSet::new();
         if name == "数学" {
-            environment.borrow_mut().values.insert(
+            environment.borrow_mut().insert(
                 "圆周率".into(),
                 Binding {
                     value: VmValue::Number(std::f64::consts::PI),
                     mutable: false,
-                    type_ref: Some(RuntimeType::named("数")),
+                    fast_type: Some(FastType::Number),
                     type_environment: Some(Rc::downgrade(&environment)),
                 },
             );
@@ -4902,34 +6488,23 @@ impl Vm {
         arity: usize,
         kind: NativeKind,
     ) {
-        environment.borrow_mut().values.insert(
+        environment.borrow_mut().insert(
             name.into(),
             Binding {
                 value: VmValue::Native(Rc::new(VmNative { name, arity, kind })),
                 mutable: false,
-                type_ref: Some(RuntimeType::named("法")),
+                fast_type: Some(FastType::NamedFunction),
                 type_environment: Some(Rc::downgrade(environment)),
             },
         );
     }
 
     fn child_env(&mut self, parent: EnvRef) -> EnvRef {
-        let environment = Rc::new(RefCell::new(Environment {
-            values: HashMap::new(),
-            parent: Some(parent),
-        }));
+        let environment = Rc::new(RefCell::new(Environment::new(Some(parent))));
         self.heap_environments.push(Rc::downgrade(&environment));
         self.gc_stats.allocated_environments += 1;
         self.gc_stats.live_environments += 1;
         environment
-    }
-
-    fn pop(&mut self, span: &Span) -> Result<VmValue, VmError> {
-        self.stack.pop().ok_or_else(|| error(span, "值栈为空"))
-    }
-
-    fn peek(&self, span: &Span) -> Result<&VmValue, VmError> {
-        self.stack.last().ok_or_else(|| error(span, "值栈为空"))
     }
 
     fn take(&mut self, count: usize, span: &Span) -> Result<Vec<VmValue>, VmError> {
@@ -4939,79 +6514,27 @@ impl Vm {
         Ok(self.stack.split_off(self.stack.len() - count))
     }
 
-    fn binary(
-        &mut self,
-        span: &Span,
-        operation: fn(VmValue, VmValue, &Span) -> Result<VmValue, VmError>,
-    ) -> Result<(), VmError> {
-        let right = self.pop(span)?;
-        let left = self.pop(span)?;
-        self.stack.push(operation(left, right, span)?);
-        Ok(())
-    }
-
-    fn numeric(
-        &mut self,
-        span: &Span,
-        action: &str,
-        operation: impl FnOnce(f64, f64) -> f64,
-    ) -> Result<(), VmError> {
-        let right = self.pop(span)?;
-        let left = self.pop(span)?;
-        match (left, right) {
-            (VmValue::Number(_), VmValue::Number(0.0)) if action == "相除" => {
-                Err(error(span, "不可除以零"))
-            }
-            (VmValue::Number(left), VmValue::Number(right)) => {
-                self.stack.push(VmValue::Number(operation(left, right)));
-                Ok(())
-            }
-            (left, right) => Err(error(
-                span,
-                format!(
-                    "不可以{} 与 {} {action}",
-                    left.type_name(),
-                    right.type_name()
-                ),
-            )),
-        }
-    }
-
-    fn compare_values(&mut self, span: &Span, invert: bool) -> Result<(), VmError> {
-        let right = self.pop(span)?;
-        let left = self.pop(span)?;
-        self.stack
-            .push(VmValue::Bool(values_equal(&left, &right) ^ invert));
-        Ok(())
-    }
-
-    fn compare_numbers(
-        &mut self,
-        span: &Span,
-        compare: impl FnOnce(f64, f64) -> bool,
-    ) -> Result<(), VmError> {
-        let right = self.pop(span)?;
-        let left = self.pop(span)?;
-        match (left, right) {
-            (VmValue::Number(left), VmValue::Number(right)) => {
-                self.stack.push(VmValue::Bool(compare(left, right)));
-                Ok(())
-            }
-            (left, right) => Err(error(
-                span,
-                format!("不可比较{} 与 {}", left.type_name(), right.type_name()),
-            )),
-        }
-    }
-
     pub fn collect_garbage(&mut self) -> GcStats {
         let mut marked = HashSet::new();
         mark_environment(&self.globals, &mut marked);
         for frame in &self.frames {
-            mark_environment(&frame.environment, &mut marked);
+            mark_environment(&frame.current_env, &mut marked);
+            if let Some(env) = &frame.return_env {
+                mark_environment(env, &mut marked);
+            }
+            mark_value(&frame.last, &mut marked);
+            if let Some(pending) = &frame.pending_error {
+                mark_value(pending, &mut marked);
+            }
         }
         for value in &self.stack {
             mark_value(value, &mut marked);
+        }
+        for value in &self.locals {
+            mark_value(value, &mut marked);
+        }
+        for handler in &self.handlers {
+            mark_environment(&handler.environment, &mut marked);
         }
         for module in self.module_cache.values() {
             mark_environment(&module.environment, &mut marked);
@@ -5021,9 +6544,7 @@ impl Vm {
             if let Some(environment) = weak.upgrade() {
                 let id = Rc::as_ptr(&environment) as usize;
                 if !marked.contains(&id) {
-                    let mut environment = environment.borrow_mut();
-                    environment.values.clear();
-                    environment.parent = None;
+                    environment.borrow_mut().clear();
                     collected += 1;
                 }
                 true
@@ -5044,6 +6565,8 @@ impl Vm {
 impl Drop for Vm {
     fn drop(&mut self) {
         self.stack.clear();
+        self.locals.clear();
+        self.handlers.clear();
         self.frames.clear();
         self.module_cache.clear();
         self.application_module_cache.clear();
@@ -5053,9 +6576,7 @@ impl Drop for Vm {
             .filter_map(Weak::upgrade)
             .collect::<Vec<_>>();
         for environment in environments {
-            let mut environment = environment.borrow_mut();
-            environment.values.clear();
-            environment.parent = None;
+            environment.borrow_mut().clear();
         }
     }
 }
@@ -5063,30 +6584,6 @@ impl Drop for Vm {
 impl Default for Vm {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-fn constant(chunk: &Chunk, index: usize, span: &Span) -> Result<VmValue, VmError> {
-    chunk
-        .constants
-        .get(index)
-        .map(|constant| match constant {
-            Constant::Number(value) => VmValue::Number(*value),
-            Constant::String(value) => VmValue::String(value.clone()),
-            Constant::Bool(value) => VmValue::Bool(*value),
-            Constant::Nil => VmValue::Nil,
-        })
-        .ok_or_else(|| error(span, "常量池下标越界"))
-}
-
-fn add(left: VmValue, right: VmValue, span: &Span) -> Result<VmValue, VmError> {
-    match (left, right) {
-        (VmValue::Number(left), VmValue::Number(right)) => Ok(VmValue::Number(left + right)),
-        (VmValue::String(left), VmValue::String(right)) => Ok(VmValue::String(left + &right)),
-        (left, right) => Err(error(
-            span,
-            format!("不可以{} 与 {} 相加", left.type_name(), right.type_name()),
-        )),
     }
 }
 
@@ -5167,10 +6664,8 @@ fn index_value(object: VmValue, index: VmValue, span: &Span) -> Result<VmValue, 
         }
         VmValue::Map(map) => map
             .borrow()
-            .entries
-            .iter()
-            .find(|(key, _)| values_equal(key, &index))
-            .map(|(_, value)| value.clone())
+            .get(&index)
+            .cloned()
             .ok_or_else(|| error(span, format!("典中未有键“{index}”"))),
         value => Err(error(span, format!("{}不可用下标读取", value.type_name()))),
     }
@@ -5232,15 +6727,7 @@ fn map_insert(map: &mut VmMap, key: VmValue, value: VmValue, span: &Span) -> Res
     ) {
         return Err(error(span, "典键须为数、文、理或空"));
     }
-    if let Some((_, old_value)) = map
-        .entries
-        .iter_mut()
-        .find(|(old_key, _)| values_equal(old_key, &key))
-    {
-        *old_value = value;
-    } else {
-        map.entries.push((key, value));
-    }
+    map.insert_checked(key, value);
     Ok(())
 }
 
@@ -5250,14 +6737,13 @@ fn deep_clone(value: &VmValue) -> VmValue {
             items.borrow().iter().map(deep_clone).collect(),
         ))),
         VmValue::Tuple(items) => VmValue::Tuple(Rc::new(items.iter().map(deep_clone).collect())),
-        VmValue::Map(map) => VmValue::Map(Rc::new(RefCell::new(VmMap {
-            entries: map
-                .borrow()
+        VmValue::Map(map) => VmValue::Map(Rc::new(RefCell::new(VmMap::from_entries(
+            map.borrow()
                 .entries
                 .iter()
                 .map(|(key, value)| (deep_clone(key), deep_clone(value)))
                 .collect(),
-        }))),
+        )))),
         value => value.clone(),
     }
 }
@@ -5439,12 +6925,12 @@ fn vm_socket(
 }
 
 fn vm_string_key_map(entries: Vec<(&'static str, VmValue)>) -> VmValue {
-    VmValue::Map(Rc::new(RefCell::new(VmMap {
-        entries: entries
+    VmValue::Map(Rc::new(RefCell::new(VmMap::from_entries(
+        entries
             .into_iter()
             .map(|(key, value)| (VmValue::String(key.into()), value))
             .collect(),
-    })))
+    ))))
 }
 
 fn vm_optional_string(value: Option<String>) -> VmValue {
@@ -5499,12 +6985,14 @@ fn vm_json_to_value(json: serde_json::Value, span: &Span) -> Result<VmValue, VmE
                 .map(|item| vm_json_to_value(item, span))
                 .collect::<Result<Vec<_>, _>>()?,
         ))),
-        serde_json::Value::Object(entries) => VmValue::Map(Rc::new(RefCell::new(VmMap {
-            entries: entries
-                .into_iter()
-                .map(|(key, value)| Ok((VmValue::String(key), vm_json_to_value(value, span)?)))
-                .collect::<Result<Vec<_>, VmError>>()?,
-        }))),
+        serde_json::Value::Object(entries) => {
+            VmValue::Map(Rc::new(RefCell::new(VmMap::from_entries(
+                entries
+                    .into_iter()
+                    .map(|(key, value)| Ok((VmValue::String(key), vm_json_to_value(value, span)?)))
+                    .collect::<Result<Vec<_>, VmError>>()?,
+            ))))
+        }
     })
 }
 
@@ -5771,7 +7259,7 @@ fn mark_environment(environment: &EnvRef, marked: &mut HashSet<usize>) {
     if let Some(parent) = &environment.parent {
         mark_environment(parent, marked);
     }
-    for binding in environment.values.values() {
+    for binding in &environment.slots {
         mark_value(&binding.value, marked);
     }
 }
@@ -5803,7 +7291,11 @@ fn mark_value(value: &VmValue, marked: &mut HashSet<usize>) {
             }
         }
         VmValue::Instance(instance) => {
-            for value in instance.borrow().fields.values() {
+            let instance = instance.borrow();
+            for value in instance.field_slots.iter().flatten() {
+                mark_value(value, marked);
+            }
+            for value in instance.extra_fields.values() {
                 mark_value(value, marked);
             }
         }
@@ -6018,6 +7510,147 @@ mod tests {
         assert_eq!(
             vm.output(),
             &["套接字", "真", "6", "安好", "真", "SOCKET_STATE", "套接字"]
+        );
+    }
+
+    #[test]
+    fn fast_slots_preserve_lexical_shadowing_and_loop_redefinition() {
+        let source = r#"
+            法 试遮蔽（值：数）：数 则
+                令 总：数 为 值；
+                若 真 则
+                    定 值：数 为 值 加 10；
+                    置 总 为 总 加 值；
+                终
+                置 总 为 总 加 值；
+                令 次：数 为 0；
+                当 次 小于 3 则
+                    定 暂：数 为 次 加 1；
+                    置 总 为 总 加 暂；
+                    置 次 为 次 加 1；
+                终
+                归 总；
+            终
+            言 试遮蔽（5）；
+        "#;
+        let statements = crate::parse(source).unwrap();
+        let mut tree = crate::interpreter::Interpreter::silent();
+        tree.execute(&statements).unwrap();
+        let vm = run(source);
+        assert_eq!(vm.output(), tree.output());
+        assert_eq!(vm.output(), &["31"]);
+    }
+
+    #[test]
+    fn polymorphic_property_ic_handles_multiple_classes_and_dynamic_fields() {
+        let source = r#"
+            类 甲 则
+                公 域 先：文 为「甲」；
+                公 域 值：数 为 10；
+                法 读（）：数 则 归 此.值；终
+            终
+            类 乙 则
+                公 域 值：数 为 20；
+                公 域 后：文 为「乙」；
+                法 读（）：数 则 归 此.值 乘 2；终
+            终
+            法 取值（物：对象）：数 则 归 物.值；终
+            法 调读（物：对象）：数 则 归 物.读（）；终
+            定 一：甲 为 甲（）；
+            定 二：乙 为 乙（）；
+            言 取值（一）；
+            言 取值（二）；
+            言 取值（一）；
+            言 调读（一）；
+            言 调读（二）；
+            置 一.值 为 11；
+            置 二.值 为 22；
+            言 调读（一）；
+            言 调读（二）；
+        "#;
+        let statements = crate::parse(source).unwrap();
+        let mut tree = crate::interpreter::Interpreter::silent();
+        tree.execute(&statements).unwrap();
+        let vm = run(source);
+        assert_eq!(vm.output(), tree.output());
+        assert_eq!(vm.output(), &["10", "20", "10", "10", "40", "11", "44"]);
+    }
+
+    #[test]
+    fn large_indexed_map_matches_tree_interpreter_semantics() {
+        let source = r#"
+            定 表：典<数,数> 为 {}；
+            令 次：数 为 0；
+            当 次 小于 40 则
+                置 表【次】为 次 乘 3；
+                置 次 为 次 加 1；
+            终
+            置 表【0】为 999；
+            置 表【-0】为 777；
+            置 表【39】为 888；
+            言 表【0】；
+            言 表【20】；
+            言 表【39】；
+            言 有键（表，25）；
+            言 有键（表，99）；
+            言 长度（表）；
+        "#;
+        let statements = crate::parse(source).unwrap();
+        let mut tree = crate::interpreter::Interpreter::silent();
+        tree.execute(&statements).unwrap();
+        let vm = run(source);
+        assert_eq!(vm.output(), tree.output());
+        assert_eq!(vm.output(), &["777", "60", "888", "真", "假", "40"]);
+    }
+
+    #[test]
+    fn flat_frame_unwind_and_return_type_error_match_tree_semantics() {
+        let source = r#"
+            法 里（）：数 则
+                抛「深处之误」；
+            终
+            法 中（）：数 则
+                归 里（）；
+            终
+            法 错归（）：数 则
+                归「非数」；
+            终
+            法 坏折（合：数，项：数）：数 则
+                归「非数」；
+            终
+            法 外（）：空 则
+                试 则
+                    中（）；
+                救 错 则
+                    言 错.消息；
+                    言 长度（错.踪迹）；
+                终
+                试 则
+                    错归（）；
+                救 错 则
+                    言 错.消息；
+                终
+                试 则
+                    折叠（【1】，0，坏折）；
+                救 错 则
+                    言 错.消息；
+                终
+            终
+            外（）；
+        "#;
+        let statements = crate::parse(source).unwrap();
+        let mut tree = crate::interpreter::Interpreter::silent();
+        tree.execute(&statements).unwrap();
+        let vm = run(source);
+        assert_eq!(vm.output(), tree.output());
+        assert_eq!(
+            vm.output(),
+            &[
+                "深处之误",
+                "2",
+                "法“错归”之归值注为数，不可纳入文",
+                "法“坏折”之归值注为数，不可纳入文",
+            ]
         );
     }
 }

@@ -165,19 +165,28 @@ impl ResourceMeter {
         self.steps = saved_steps;
     }
 
+    #[inline]
     pub(crate) fn charge_step(&mut self) -> Result<(), String> {
-        self.check_time_limit()?;
+        if self.time_limit.is_some() && (self.steps & 255) == 0 {
+            self.check_time_limit()?;
+        }
         self.steps = self.steps.saturating_add(1);
         if self.steps > self.budget.max_steps {
-            Err(format!(
-                "执行步数超过预算 {}；可提高 max_steps（命令行 --max-steps 或环境变量 YANXU_MAX_STEPS），或检查无穷循环",
-                self.budget.max_steps
-            ))
+            self.step_budget_exceeded()
         } else {
             Ok(())
         }
     }
 
+    #[cold]
+    fn step_budget_exceeded(&self) -> Result<(), String> {
+        Err(format!(
+            "执行步数超过预算 {}；可提高 max_steps（命令行 --max-steps 或环境变量 YANXU_MAX_STEPS），或检查无穷循环",
+            self.budget.max_steps
+        ))
+    }
+
+    #[cold]
     fn check_time_limit(&self) -> Result<(), String> {
         if let (Some(limit), Some(started)) = (self.time_limit, self.time_started)
             && started.elapsed() >= limit
@@ -191,32 +200,45 @@ impl ResourceMeter {
         }
     }
 
+    #[inline]
     pub(crate) fn enter_call(&mut self) -> Result<(), String> {
         self.call_depth = self.call_depth.saturating_add(1);
         if self.call_depth > self.budget.max_call_depth {
             self.call_depth = self.call_depth.saturating_sub(1);
-            Err(format!(
-                "法调用深度超过预算 {}；可提高 max_call_depth 或检查递归终止条件",
-                self.budget.max_call_depth
-            ))
+            self.call_depth_exceeded()
         } else {
             Ok(())
         }
     }
 
+    #[cold]
+    fn call_depth_exceeded(&self) -> Result<(), String> {
+        Err(format!(
+            "法调用深度超过预算 {}；可提高 max_call_depth 或检查递归终止条件",
+            self.budget.max_call_depth
+        ))
+    }
+
+    #[inline]
     pub(crate) fn leave_call(&mut self) {
         self.call_depth = self.call_depth.saturating_sub(1);
     }
 
+    #[inline]
     pub(crate) fn check_collection(&self, length: usize) -> Result<(), String> {
         if length > self.budget.max_collection_elements {
-            Err(format!(
-                "集合元素数 {length} 超过预算 {}；可提高 max_collection_elements 或分批处理数据",
-                self.budget.max_collection_elements
-            ))
+            self.collection_limit_exceeded(length)
         } else {
             Ok(())
         }
+    }
+
+    #[cold]
+    fn collection_limit_exceeded(&self, length: usize) -> Result<(), String> {
+        Err(format!(
+            "集合元素数 {length} 超过预算 {}；可提高 max_collection_elements 或分批处理数据",
+            self.budget.max_collection_elements
+        ))
     }
 }
 
