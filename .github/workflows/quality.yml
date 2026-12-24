@@ -115,7 +115,7 @@ jobs:
           - os: ubuntu-latest
             runner: ubuntu-latest
           - os: macos-latest
-            runner: macos-15
+            runner: macos-15-intel
           - os: windows-latest
             runner: windows-latest
     runs-on: ${{ matrix.runner }}
@@ -359,7 +359,7 @@ jobs:
           - os: ubuntu-latest
             runner: ubuntu-latest
           - os: macos-latest
-            runner: macos-15
+            runner: macos-15-intel
           - os: windows-latest
             runner: windows-latest
     runs-on: ${{ matrix.runner }}
