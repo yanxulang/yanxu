@@ -7,7 +7,7 @@ use crate::type_model::{
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const BUILTIN_TYPES: &[(&str, &str)] = &[
     ("数", "有限浮点数"),
@@ -67,12 +67,19 @@ fn markdown_with_context(
         for statement in &public {
             if let Some((path, members)) = statement.import_members() {
                 for member in members {
-                    let anchor = context.declaration_anchor("重导", &member.alias);
-                    let target = context.render_reexport_summary(&member.alias, &member.name, path);
-                    output.push_str(&format!(
-                        "| [`{}`](#{anchor}) | 重导 | {target} |\n",
-                        member.alias
-                    ));
+                    if let Some((_, renamed, inline_ctx)) = context.reexported_inline(&member.alias)
+                    {
+                        let (name, kind, anchor, ty) = declaration_summary(&renamed, &inline_ctx);
+                        output.push_str(&format!("| [`{name}`](#{anchor}) | {kind} | {ty} |\n"));
+                    } else {
+                        let anchor = context.declaration_anchor("重导", &member.alias);
+                        let target =
+                            context.render_reexport_summary(&member.alias, &member.name, path);
+                        output.push_str(&format!(
+                            "| [`{}`](#{anchor}) | 重导 | {target} |\n",
+                            member.alias
+                        ));
+                    }
                 }
             } else {
                 let (name, kind, anchor, ty) = declaration_summary(statement, context);
@@ -156,6 +163,49 @@ fn api_declarations(
                         "documentation": documentation,
                     });
                 }
+                if let Some((orig_mod, orig_stmt)) =
+                    module.and_then(|m| m.public_decls.get(&member.alias))
+                {
+                    let renamed = rename_declaration_stmt(orig_stmt, &member.alias);
+                    if let Some(mut entry) = api_declaration(&renamed, module_name, orig_mod, index)
+                    {
+                        entry["owner_module"] = json!(module_id);
+                        entry["original_module"] = json!(orig_mod);
+                        entry["exposed_path"] = json!([module_name, &member.alias]);
+                        entry["source"] = json!(path);
+                        entry["source_name"] = json!(&member.name);
+                        entry["reexported"] = json!(true);
+                        if let Some(type_id) = module.and_then(|m| m.local_types.get(&member.alias))
+                        {
+                            entry["type_id"] = json!(type_id);
+                            entry["qualified_name"] = json!(type_id.qualified_name());
+                        } else {
+                            entry["qualified_name"] =
+                                json!(qualified_value_name(orig_mod, &member.name));
+                        }
+                        if entry["documentation"].as_str().is_none_or(str::is_empty)
+                            && !documentation.is_empty()
+                        {
+                            entry["documentation"] = json!(documentation);
+                        }
+                        if let Some(methods) =
+                            entry.get_mut("methods").and_then(Value::as_array_mut)
+                        {
+                            for method in methods {
+                                if let Some(method_name) = method
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned)
+                                {
+                                    method["owner_module"] = json!(module_id);
+                                    method["exposed_path"] =
+                                        json!([module_name, &member.alias, method_name]);
+                                }
+                            }
+                        }
+                        return entry;
+                    }
+                }
                 let type_id = module.and_then(|m| m.local_types.get(&member.alias));
                 let decl_kind = module
                     .and_then(|m| m.public_symbols.get(&member.alias).cloned())
@@ -165,13 +215,14 @@ fn api_declarations(
                             TypeDeclarationKind::Protocol => "protocol".to_owned(),
                         })
                     })
-                    .unwrap_or_else(|| "reexport".to_owned());
+                    .unwrap_or_else(|| "constant".to_owned());
                 let mut entry = json!({
-                    "kind": "reexport",
+                    "kind": decl_kind,
                     "declaration_kind": decl_kind,
                     "name": member.alias,
                     "source": path,
                     "source_name": member.name,
+                    "reexported": true,
                     "owner_module": module_id,
                     "original_module": type_id.map_or(module_id, |id| &id.module),
                     "qualified_name": type_id.map_or_else(
@@ -191,6 +242,20 @@ fn api_declarations(
     api_declaration(statement, module_name, module_id, index)
         .into_iter()
         .collect()
+}
+
+fn rename_declaration_stmt(statement: &Stmt, alias: &str) -> Stmt {
+    let mut cloned = statement.clone();
+    match &mut cloned.kind {
+        StmtKind::Let { name, .. }
+        | StmtKind::Function { name, .. }
+        | StmtKind::Class { name, .. }
+        | StmtKind::Protocol { name, .. } => {
+            *name = alias.to_owned();
+        }
+        _ => {}
+    }
+    cloned
 }
 
 fn api_declaration(
@@ -477,12 +542,14 @@ struct DocModule {
     local_types: BTreeMap<String, TypeId>,
     public_types: BTreeSet<String>,
     public_symbols: BTreeMap<String, String>,
+    public_decls: BTreeMap<String, (ModuleId, Stmt)>,
 }
 
 struct DocIndex {
     root_module: ModuleId,
     modules: BTreeMap<ModuleId, DocModule>,
     documented_modules: BTreeSet<ModuleId>,
+    package_root: Option<PathBuf>,
     trusted_package_roots: crate::package::TrustedPackageRoots,
     opened_module_roots_only: bool,
 }
@@ -495,6 +562,7 @@ impl DocIndex {
             root_module: module_id.clone(),
             modules: BTreeMap::from([(module_id, module)]),
             documented_modules: BTreeSet::new(),
+            package_root: None,
             trusted_package_roots: crate::package::TrustedPackageRoots::default(),
             opened_module_roots_only: false,
         }
@@ -554,6 +622,9 @@ impl DocIndex {
                 .authorize_module(&requested_directory, &directory)
                 .map_err(|error| error.to_string())?;
         }
+        let package_root = crate::package::discover(&directory)
+            .map_err(|error| error.to_string())?
+            .map(|manifest| fs::canonicalize(&manifest.root).unwrap_or(manifest.root));
         let root_module = module_id_for_statements(statements, module_name);
         if let Some(source) = statements.first().and_then(|statement| {
             let path = Path::new(&statement.span.source.name);
@@ -567,6 +638,7 @@ impl DocIndex {
             root_module: root_module.clone(),
             modules: BTreeMap::new(),
             documented_modules: BTreeSet::from([root_module.clone()]),
+            package_root,
             trusted_package_roots,
             opened_module_roots_only: false,
         };
@@ -588,10 +660,14 @@ impl DocIndex {
             || ModuleId::for_source("<空文档目录>"),
             |(name, statements)| module_id_for_statements(statements, name),
         );
+        let package_root = crate::package::discover(root)
+            .map_err(|error| error.to_string())?
+            .map(|manifest| fs::canonicalize(&manifest.root).unwrap_or(manifest.root));
         let mut index = Self {
             root_module,
             modules: BTreeMap::new(),
             documented_modules: BTreeSet::new(),
+            package_root,
             trusted_package_roots,
             opened_module_roots_only: true,
         };
@@ -688,6 +764,11 @@ impl DocIndex {
                             .public_symbols
                             .insert(member.alias.clone(), kind.clone());
                     }
+                    if public && let Some(decl) = target_mod.public_decls.get(&member.name) {
+                        module
+                            .public_decls
+                            .insert(member.alias.clone(), decl.clone());
+                    }
                 }
             }
         }
@@ -704,12 +785,16 @@ impl DocIndex {
             let (dependency, capabilities) = if self.opened_module_roots_only {
                 crate::package::resolve_dependency_scoped_with_opened_capabilities(
                     &self.trusted_package_roots,
-                    None,
+                    self.package_root.as_deref(),
                     directory,
                     name,
                 )
             } else {
-                crate::package::resolve_dependency_scoped_with_capabilities(None, directory, name)
+                crate::package::resolve_dependency_scoped_with_capabilities(
+                    self.package_root.as_deref(),
+                    directory,
+                    name,
+                )
             }
             .map_err(|error| error.to_string())?;
             capabilities
@@ -839,21 +924,33 @@ impl DocIndex {
     }
 
     fn type_anchor(&self, type_id: &TypeId) -> Option<String> {
-        if !self.documented_modules.contains(&type_id.module) {
-            return None;
+        let kind_label = match type_id.kind {
+            TypeDeclarationKind::Class => "类",
+            TypeDeclarationKind::Protocol => "协",
+        };
+        if self.documented_modules.contains(&type_id.module) {
+            let module = self.modules.get(&type_id.module)?;
+            return Some(stable_anchor(
+                &format!("模块-{}-{kind_label}", module.display_name),
+                &type_id.name,
+            ));
         }
-        let module = self.modules.get(&type_id.module)?;
-        Some(stable_anchor(
-            &format!(
-                "模块-{}-{}",
-                module.display_name,
-                match type_id.kind {
-                    TypeDeclarationKind::Class => "类",
-                    TypeDeclarationKind::Protocol => "协",
-                }
-            ),
-            &type_id.name,
-        ))
+        for documented_id in &self.documented_modules {
+            let Some(module) = self.modules.get(documented_id) else {
+                continue;
+            };
+            if let Some((alias, _)) = module
+                .local_types
+                .iter()
+                .find(|(alias, id)| *id == type_id && module.public_types.contains(*alias))
+            {
+                return Some(stable_anchor(
+                    &format!("模块-{}-{kind_label}", module.display_name),
+                    alias,
+                ));
+            }
+        }
+        None
     }
 }
 
@@ -863,6 +960,7 @@ impl DocModule {
         let mut local_types = BTreeMap::new();
         let mut public_types = BTreeSet::new();
         let mut public_symbols = BTreeMap::new();
+        let mut public_decls = BTreeMap::new();
         for statement in statements {
             let declaration = match &statement.kind {
                 StmtKind::Class { name, .. } => Some((name, TypeDeclarationKind::Class)),
@@ -890,6 +988,7 @@ impl DocModule {
                 };
                 if let Some((name, kind)) = symbol {
                     public_symbols.insert(name.clone(), kind.to_owned());
+                    public_decls.insert(name.clone(), (module_id.clone(), statement.clone()));
                 }
             }
         }
@@ -900,6 +999,7 @@ impl DocModule {
             local_types,
             public_types,
             public_symbols,
+            public_decls,
         }
     }
 }
@@ -1221,17 +1321,24 @@ fn render_declaration(output: &mut String, statement: &Stmt, context: &TypeLinks
         StmtKind::Import { path, alias } => {
             if let Some((_, members)) = statement.import_members() {
                 for member in members {
-                    heading(output, "重导", &member.alias, statement, context);
                     let clause = if member.name == member.alias {
                         member.name.clone()
                     } else {
                         format!("{} 为 {}", member.name, member.alias)
                     };
-                    output.push_str(&format!("```yanxu\n公 引「{path}」取 {clause}；\n```\n\n"));
-                    output.push_str(&format!(
-                        "目标：{}\n\n",
-                        context.render_reexport_summary(&member.alias, &member.name, path)
-                    ));
+                    if let Some((_, renamed, inline_ctx)) = context.reexported_inline(&member.alias)
+                    {
+                        render_declaration(output, &renamed, &inline_ctx);
+                        output.push_str(&format!("来源：`公 引「{path}」取 {clause}；`\n\n"));
+                    } else {
+                        heading(output, "重导", &member.alias, statement, context);
+                        output
+                            .push_str(&format!("```yanxu\n公 引「{path}」取 {clause}；\n```\n\n"));
+                        output.push_str(&format!(
+                            "目标：{}\n\n",
+                            context.render_reexport_summary(&member.alias, &member.name, path)
+                        ));
+                    }
                 }
             } else {
                 heading(output, "模块", alias, statement, context);
@@ -1353,6 +1460,7 @@ struct TypeLinks<'a> {
     declarations: HashMap<String, String>,
     index: Option<&'a DocIndex>,
     module_id: Option<ModuleId>,
+    anchor_module_id: Option<ModuleId>,
     qualified_anchors: bool,
 }
 
@@ -1374,6 +1482,7 @@ impl<'a> TypeLinks<'a> {
             declarations,
             index: None,
             module_id: None,
+            anchor_module_id: None,
             qualified_anchors: false,
         }
     }
@@ -1382,9 +1491,36 @@ impl<'a> TypeLinks<'a> {
         Self {
             declarations: HashMap::new(),
             index: Some(index),
-            module_id: Some(module_id),
+            module_id: Some(module_id.clone()),
+            anchor_module_id: Some(module_id),
             qualified_anchors: true,
         }
+    }
+
+    fn reexport_inline(
+        index: &'a DocIndex,
+        original_module: ModuleId,
+        anchor_module: ModuleId,
+    ) -> Self {
+        Self {
+            declarations: HashMap::new(),
+            index: Some(index),
+            module_id: Some(original_module),
+            anchor_module_id: Some(anchor_module),
+            qualified_anchors: true,
+        }
+    }
+
+    fn reexported_inline(&self, alias: &str) -> Option<(ModuleId, Stmt, TypeLinks<'a>)> {
+        let index = self.index?;
+        let facade_id = self.module_id.as_ref()?;
+        let (orig_mod, orig_stmt) = index.modules.get(facade_id)?.public_decls.get(alias)?;
+        if index.documented_modules.contains(orig_mod) {
+            return None;
+        }
+        let renamed = rename_declaration_stmt(orig_stmt, alias);
+        let inline_ctx = TypeLinks::reexport_inline(index, orig_mod.clone(), facade_id.clone());
+        Some((orig_mod.clone(), renamed, inline_ctx))
     }
 
     fn render_optional(&self, type_ref: Option<&TypeRef>) -> String {
@@ -1459,7 +1595,10 @@ impl<'a> TypeLinks<'a> {
 
     fn declaration_anchor(&self, kind: &str, name: &str) -> String {
         if self.qualified_anchors
-            && let (Some(index), Some(module_id)) = (self.index, self.module_id.as_ref())
+            && let (Some(index), Some(module_id)) = (
+                self.index,
+                self.anchor_module_id.as_ref().or(self.module_id.as_ref()),
+            )
             && let Some(module) = index.modules.get(module_id)
         {
             return stable_anchor(&format!("模块-{}-{kind}", module.display_name), name);
@@ -1555,7 +1694,7 @@ fn comment_before(span: &crate::source::Span) -> Option<String> {
             .map(str::trim);
         match comment {
             Some(comment) => comments.push(comment.to_owned()),
-            None if text.is_empty() && comments.is_empty() => current -= 1,
+            None if text.is_empty() && comments.is_empty() => {}
             None => break,
         }
         current -= 1;

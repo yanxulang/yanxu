@@ -431,6 +431,7 @@ struct LspSession {
     fresh_roots: HashMap<String, FreshRoot>,
     loading: BTreeSet<ModuleId>,
     external_indexes: HashMap<String, (String, SemanticIndex)>,
+    package_root: Option<PathBuf>,
     trusted_package_roots: crate::package::TrustedPackageRoots,
     parsed_modules: usize,
 }
@@ -727,6 +728,9 @@ impl LspSession {
             self.modules.remove(&root);
             self.complete_modules.remove(&root);
         }
+        self.package_root = crate::package::discover(&canonical)
+            .map_err(|error| error.to_string())?
+            .map(|manifest| fs::canonicalize(&manifest.root).unwrap_or(manifest.root));
         self.trusted_package_roots = crate::package::TrustedPackageRoots::default();
         self.trusted_package_roots
             .insert_discovered(&canonical)
@@ -1174,8 +1178,12 @@ impl LspSession {
         }
         let (path, package_import) = if let Some(name) = requested.strip_prefix("包:") {
             let (dependency, capabilities) =
-                crate::package::resolve_dependency_scoped_with_capabilities(None, directory, name)
-                    .map_err(|error| error.to_string())?;
+                crate::package::resolve_dependency_scoped_with_capabilities(
+                    self.package_root.as_deref(),
+                    directory,
+                    name,
+                )
+                .map_err(|error| error.to_string())?;
             capabilities
                 .extend(&mut self.trusted_package_roots)
                 .map_err(|error| error.to_string())?;
