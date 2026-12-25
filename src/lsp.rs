@@ -33,7 +33,10 @@ fn serve_io<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> io::Result<()
         let method = message.get("method").and_then(Value::as_str).unwrap_or("");
         let id = message.get("id").cloned();
         match method {
-            "initialize" => respond(&mut writer, id, initialize_result())?,
+            "initialize" => {
+                session.configure_workspace_roots(&message);
+                respond(&mut writer, id, initialize_result())?;
+            }
             "initialized" => {}
             "shutdown" => respond(&mut writer, id, Value::Null)?,
             "exit" => break,
@@ -98,6 +101,14 @@ fn serve_io<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> io::Result<()
                 });
                 respond(&mut writer, id, result)?;
             }
+            "workspace/symbol" => {
+                let query = message
+                    .pointer("/params/query")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let result = session.workspace_symbols(query);
+                respond(&mut writer, id, result)?;
+            }
             _ if id.is_some() => respond_error(&mut writer, id, -32601, "方法尚未支持")?,
             _ => {}
         }
@@ -111,12 +122,13 @@ fn initialize_result() -> Value {
             "positionEncoding": "utf-16",
             "textDocumentSync": {"openClose": true, "change": 1},
             "documentFormattingProvider": true,
-            "completionProvider": {"triggerCharacters": [".", "："]},
+            "completionProvider": {"triggerCharacters": [".", "：", "，", ","]},
             "definitionProvider": true,
             "referencesProvider": true,
             "renameProvider": {"prepareProvider": true},
             "hoverProvider": true,
-            "documentSymbolProvider": true
+            "documentSymbolProvider": true,
+            "workspaceSymbolProvider": true
         },
         "serverInfo": {"name": "yanxu-lsp", "version": env!("CARGO_PKG_VERSION")}
     })
@@ -140,13 +152,33 @@ fn package_member_completion_items(
         return Vec::new();
     };
     let import_pattern =
-        regex::Regex::new(r#"引\s*「包:([^」]+)」\s*为\s*([\p{L}_][\p{L}\p{N}_]*)"#)
+        regex::Regex::new(r#"引\s*「包:([^」]+)」\s*[为作]\s*([\p{L}_][\p{L}\p{N}_]*)"#)
             .expect("static package import regex");
     let Some(package_path) = import_pattern.captures_iter(source).find_map(|captures| {
         (captures.get(2)?.as_str() == alias).then(|| captures.get(1).unwrap().as_str().to_owned())
     }) else {
         return Vec::new();
     };
+    if let Ok(target_id) = session.load_import_for_uri(uri, &format!("包:{package_path}"))
+        && let Some(target_module) = session.modules.get(&target_id)
+        && !target_module.exports.is_empty()
+    {
+        return target_module
+            .exports
+            .iter()
+            .map(|(export_name, export)| {
+                json!({
+                    "label": export_name,
+                    "kind": export.symbol.kind.completion_kind(),
+                    "detail": export.symbol.detail,
+                    "documentation": export.symbol.documentation.clone().unwrap_or_else(|| {
+                        format!("包:{package_path}.{export_name}")
+                    }),
+                    "sortText": format!("0-package-member-{export_name}")
+                })
+            })
+            .collect();
+    }
     let Some(path) = uri_file_path(uri) else {
         return Vec::new();
     };
@@ -433,6 +465,7 @@ struct LspSession {
     external_indexes: HashMap<String, (String, SemanticIndex)>,
     package_root: Option<PathBuf>,
     trusted_package_roots: crate::package::TrustedPackageRoots,
+    workspace_roots: Vec<PathBuf>,
     parsed_modules: usize,
 }
 
@@ -450,8 +483,24 @@ struct LspModule {
     uri: String,
     source: String,
     imports: BTreeMap<String, ModuleId>,
+    member_imports: Vec<LspMemberImport>,
+    imported_members: BTreeMap<String, LspExport>,
     exports: BTreeMap<String, LspExport>,
     local_types: BTreeMap<String, TypeId>,
+}
+
+#[derive(Clone)]
+struct LspMemberBinding {
+    name: String,
+    alias: String,
+    name_span: Span,
+    alias_span: Option<Span>,
+}
+
+#[derive(Clone)]
+struct LspMemberImport {
+    target: ModuleId,
+    bindings: Vec<LspMemberBinding>,
 }
 
 #[derive(Clone)]
@@ -461,6 +510,13 @@ struct LspExport {
     module_id: ModuleId,
     type_id: Option<TypeId>,
     target_module: Option<ModuleId>,
+}
+
+struct CrossFileTarget {
+    defining_module: ModuleId,
+    canonical_name: String,
+    cursor_span: Span,
+    local_alias_only: bool,
 }
 
 struct QualifiedSelection {
@@ -753,6 +809,49 @@ impl LspSession {
         Ok(root)
     }
 
+    fn configure_workspace_roots(&mut self, initialize_request: &Value) {
+        let mut roots = Vec::new();
+        if let Some(folders) = initialize_request
+            .pointer("/params/workspaceFolders")
+            .and_then(Value::as_array)
+        {
+            for folder in folders {
+                if let Some(uri) = folder.get("uri").and_then(Value::as_str)
+                    && let Some(path) = uri_file_path(uri)
+                {
+                    let canonical = fs::canonicalize(&path).unwrap_or(path);
+                    if !roots.contains(&canonical) {
+                        roots.push(canonical);
+                    }
+                }
+            }
+        }
+        if roots.is_empty() {
+            let root = initialize_request
+                .pointer("/params/rootUri")
+                .and_then(Value::as_str)
+                .and_then(uri_file_path)
+                .or_else(|| {
+                    initialize_request
+                        .pointer("/params/rootPath")
+                        .and_then(Value::as_str)
+                        .map(PathBuf::from)
+                });
+            if let Some(path) = root {
+                roots.push(fs::canonicalize(&path).unwrap_or(path));
+            }
+        }
+        self.workspace_roots = roots;
+    }
+
+    #[cfg(test)]
+    fn set_workspace_roots(&mut self, roots: Vec<PathBuf>) {
+        self.workspace_roots = roots
+            .into_iter()
+            .map(|root| fs::canonicalize(&root).unwrap_or(root))
+            .collect();
+    }
+
     fn semantic_response(
         &mut self,
         method: &str,
@@ -777,7 +876,7 @@ impl LspSession {
         let (line, utf16_column) = request_position(request);
         let column = character_column(source, line, utf16_column);
         let index_ready = self.ensure_index(uri, source).is_ok();
-        if request_needs_module_graph(method, uri, source, line, column) {
+        if self.request_needs_module_graph(method, uri, source, line, column) {
             let _ = self.ensure_graph(uri, source);
         }
         if !index_ready {
@@ -818,37 +917,61 @@ impl LspSession {
             }
             "textDocument/definition" => self
                 .cached_qualified_definition(uri, source, line, column)
+                .or_else(|| self.cached_member_import_definition(uri, source, line, column))
                 .unwrap_or_else(|| definition(self.document_index(uri), uri, source, line, column)),
-            "textDocument/references" => references(
-                self.document_index(uri),
-                uri,
-                source,
-                line,
-                column,
-                request
+            "textDocument/references" => {
+                let include_declaration = request
                     .pointer("/params/context/includeDeclaration")
                     .and_then(Value::as_bool)
-                    .unwrap_or(true),
-            ),
-            "textDocument/prepareRename" => {
-                if self.cached_external_symbol(uri, source, line, column) {
-                    Value::Null
-                } else {
-                    prepare_rename(self.document_index(uri), source, line, column)
-                }
+                    .unwrap_or(true);
+                self.cross_file_references(uri, source, line, column, include_declaration)
+                    .unwrap_or_else(|| {
+                        references(
+                            self.document_index(uri),
+                            uri,
+                            source,
+                            line,
+                            column,
+                            include_declaration,
+                        )
+                    })
             }
-            "textDocument/rename" => {
-                if self.cached_external_symbol(uri, source, line, column) {
-                    Value::Null
-                } else {
-                    rename(self.document_index(uri), uri, source, line, column, request)
-                }
-            }
+            "textDocument/prepareRename" => self.prepare_rename_response(uri, source, line, column),
+            "textDocument/rename" => self.rename_response(uri, source, line, column, request),
             "textDocument/hover" => self
                 .cached_qualified_hover(uri, source, line, column)
+                .or_else(|| self.cached_member_import_hover(uri, source, line, column))
                 .unwrap_or_else(|| hover(self.document_index(uri), source, line, column)),
             "textDocument/documentSymbol" => document_symbols(self.document_index(uri), source),
             _ => Value::Null,
+        }
+    }
+
+    fn request_needs_module_graph(
+        &self,
+        method: &str,
+        uri: &str,
+        source: &str,
+        line: usize,
+        column: usize,
+    ) -> bool {
+        match method {
+            "textDocument/completion" => {
+                module_path_at_completion(source, line, column).is_some()
+                    || member_import_at_completion(source, line, column).is_some()
+            }
+            "textDocument/definition" | "textDocument/hover" => {
+                qualified_path_at(uri, source, line, column)
+                    .is_some_and(|selection| selection.selected > 0)
+                    || source_has_member_import(source)
+            }
+            "textDocument/references" | "textDocument/prepareRename" | "textDocument/rename" => {
+                qualified_path_at(uri, source, line, column)
+                    .is_some_and(|selection| selection.selected > 0)
+                    || source_has_member_import(source)
+                    || !self.workspace_roots.is_empty()
+            }
+            _ => false,
         }
     }
 
@@ -862,17 +985,32 @@ impl LspSession {
     ) -> Value {
         if let Some(items) = completion["items"].as_array_mut() {
             items.extend(package_completion_items(uri, source, line, column));
+            items.extend(contextual_import_keyword_items(source, line, column));
         }
+        let member_import_items = member_import_completion_items(self, uri, source, line, column);
+        if let Some(items) = completion["items"].as_array_mut() {
+            items.extend(member_import_items);
+        }
+        let mut qualified_labels = BTreeSet::new();
         if let Some(root) = self.fresh_root(uri, source) {
             let qualified =
                 qualified_module_completion_items(&self.modules, &root, source, line, column);
+            for item in &qualified {
+                if let Some(label) = item.get("label").and_then(Value::as_str) {
+                    qualified_labels.insert(label.to_owned());
+                }
+            }
             if let Some(items) = completion["items"].as_array_mut() {
                 items.extend(qualified);
             }
         }
         let members = package_member_completion_items(self, uri, source, line, column);
         if let Some(items) = completion["items"].as_array_mut() {
-            items.extend(members);
+            items.extend(members.into_iter().filter(|item| {
+                item.get("label")
+                    .and_then(Value::as_str)
+                    .is_none_or(|label| !qualified_labels.contains(label))
+            }));
         }
         completion
     }
@@ -899,11 +1037,525 @@ impl LspSession {
         qualified_hover(&self.modules, &root, uri, source, line, column)
     }
 
+    fn cached_member_import_export(
+        &self,
+        uri: &str,
+        source: &str,
+        line: usize,
+        column: usize,
+    ) -> Option<(&LspExport, Span)> {
+        let root = self.fresh_root(uri, source)?;
+        let module = self.modules.get(&root)?;
+        for import in &module.member_imports {
+            let target_module = self.modules.get(&import.target)?;
+            for binding in &import.bindings {
+                if span_contains_cursor(&binding.name_span, line, column) {
+                    let export = target_module.exports.get(&binding.name)?;
+                    return Some((export, binding.name_span.clone()));
+                }
+                if let Some(alias_span) = &binding.alias_span
+                    && span_contains_cursor(alias_span, line, column)
+                {
+                    let export = target_module.exports.get(&binding.name)?;
+                    return Some((export, alias_span.clone()));
+                }
+            }
+        }
+        let token_span = identifier_token_at(uri, source, line, column)?;
+        if is_after_dot_in_source(uri, source, line, column) {
+            return None;
+        }
+        let symbol = self.document_index(uri).symbol_at(line, column)?;
+        if symbol.container.is_some() || symbol.type_name != "导入成员" {
+            return None;
+        }
+        let export = module.imported_members.get(&symbol.name)?;
+        Some((export, token_span))
+    }
+
+    fn cached_member_import_definition(
+        &self,
+        uri: &str,
+        source: &str,
+        line: usize,
+        column: usize,
+    ) -> Option<Value> {
+        let (export, _) = self.cached_member_import_export(uri, source, line, column)?;
+        let target_module = self.modules.get(&export.module_id)?;
+        Some(json!({
+            "uri": target_module.uri,
+            "range": range(&export.symbol.selection, &target_module.source)
+        }))
+    }
+
+    fn cached_member_import_hover(
+        &self,
+        uri: &str,
+        source: &str,
+        line: usize,
+        column: usize,
+    ) -> Option<Value> {
+        let (export, span) = self.cached_member_import_export(uri, source, line, column)?;
+        let markdown = qualified_hover_markdown(&self.modules, export);
+        Some(json!({
+            "contents": {"kind": "markdown", "value": markdown},
+            "range": range(&span, source)
+        }))
+    }
+
     fn cached_external_symbol(&self, uri: &str, source: &str, line: usize, column: usize) -> bool {
         let Some(root) = self.fresh_root(uri, source) else {
             return false;
         };
         qualified_external_symbol(&self.modules, &root, uri, source, line, column)
+    }
+
+    fn is_editable_workspace_module(&self, module_id: &ModuleId) -> bool {
+        if self.workspace_roots.is_empty() {
+            return false;
+        }
+        let Some(module) = self.modules.get(module_id) else {
+            return false;
+        };
+        let Some(path) = uri_file_path(&module.uri) else {
+            return false;
+        };
+        let canonical = fs::canonicalize(&path).unwrap_or(path);
+        if canonical.components().any(|component| {
+            matches!(
+                component.as_os_str().to_str(),
+                Some(".yanxu" | "target" | "node_modules" | ".git")
+            )
+        }) {
+            return false;
+        }
+        self.workspace_roots
+            .iter()
+            .any(|root| canonical.starts_with(root))
+    }
+
+    fn load_workspace_modules(&mut self) {
+        let files = collect_workspace_yanxu_files(&self.workspace_roots, &self.documents);
+        for (uri, source) in files {
+            if validate_lsp_document_path(&uri).is_ok()
+                && validate_lsp_source_size(&uri, &source).is_ok()
+            {
+                let _ = self.ensure_graph(&uri, &source);
+            }
+        }
+    }
+
+    fn resolve_cross_file_target(
+        &self,
+        uri: &str,
+        source: &str,
+        line: usize,
+        column: usize,
+    ) -> Option<CrossFileTarget> {
+        let root = self.fresh_root(uri, source)?;
+        let module = self.modules.get(&root)?;
+        if let Some(selection) = qualified_path_at(uri, source, line, column)
+            && selection.selected > 0
+            && let Some(export) = resolve_export(
+                &self.modules,
+                &root,
+                &selection.segments[..=selection.selected],
+            )
+        {
+            return Some(CrossFileTarget {
+                defining_module: export.module_id.clone(),
+                canonical_name: export.symbol.name.clone(),
+                cursor_span: selection.span,
+                local_alias_only: false,
+            });
+        }
+        for import in &module.member_imports {
+            let target_module = self.modules.get(&import.target)?;
+            for binding in &import.bindings {
+                if span_contains_cursor(&binding.name_span, line, column)
+                    && let Some(export) = target_module.exports.get(&binding.name)
+                {
+                    return Some(CrossFileTarget {
+                        defining_module: export.module_id.clone(),
+                        canonical_name: export.symbol.name.clone(),
+                        cursor_span: binding.name_span.clone(),
+                        local_alias_only: false,
+                    });
+                }
+                if let Some(alias_span) = &binding.alias_span
+                    && span_contains_cursor(alias_span, line, column)
+                    && let Some(export) = target_module.exports.get(&binding.name)
+                {
+                    return Some(CrossFileTarget {
+                        defining_module: export.module_id.clone(),
+                        canonical_name: export.symbol.name.clone(),
+                        cursor_span: alias_span.clone(),
+                        local_alias_only: true,
+                    });
+                }
+            }
+        }
+        let symbol = self.document_index(uri).symbol_at(line, column)?;
+        if symbol.container.is_some() {
+            return None;
+        }
+        if symbol.type_name == "导入成员" {
+            let export = module.imported_members.get(&symbol.name)?;
+            let is_aliased = module.member_imports.iter().any(|import| {
+                import
+                    .bindings
+                    .iter()
+                    .any(|binding| binding.alias == symbol.name && binding.alias_span.is_some())
+            });
+            let cursor_span = identifier_token_at(uri, source, line, column)
+                .unwrap_or_else(|| symbol.selection.clone());
+            return Some(CrossFileTarget {
+                defining_module: export.module_id.clone(),
+                canonical_name: export.symbol.name.clone(),
+                cursor_span,
+                local_alias_only: is_aliased,
+            });
+        }
+        if let Some(export) = module.exports.get(&symbol.name)
+            && export.module_id == root
+            && export.target_module.is_none()
+        {
+            let cursor_span = identifier_token_at(uri, source, line, column)
+                .unwrap_or_else(|| symbol.selection.clone());
+            return Some(CrossFileTarget {
+                defining_module: root,
+                canonical_name: symbol.name.clone(),
+                cursor_span,
+                local_alias_only: false,
+            });
+        }
+        None
+    }
+
+    fn cross_file_references(
+        &mut self,
+        uri: &str,
+        source: &str,
+        line: usize,
+        column: usize,
+        include_declaration: bool,
+    ) -> Option<Value> {
+        let target = self.resolve_cross_file_target(uri, source, line, column)?;
+        if !self.workspace_roots.is_empty() {
+            self.load_workspace_modules();
+        }
+        let module_ids: Vec<ModuleId> = self.modules.keys().cloned().collect();
+        let mut locations = Vec::new();
+        let mut seen = BTreeSet::<(String, usize, usize, usize, usize)>::new();
+        let mut push_location = |mod_uri: &str, mod_source: &str, span: &Span| {
+            let key = (
+                mod_uri.to_owned(),
+                span.line,
+                span.column,
+                span.end_line,
+                span.end_column,
+            );
+            if seen.insert(key) {
+                locations.push(json!({
+                    "uri": mod_uri,
+                    "range": range(span, mod_source)
+                }));
+            }
+        };
+
+        for mod_id in module_ids {
+            let Some((mod_uri, mod_source, member_imports)) = self
+                .modules
+                .get(&mod_id)
+                .map(|m| (m.uri.clone(), m.source.clone(), m.member_imports.clone()))
+            else {
+                continue;
+            };
+            let Ok(index) = SemanticIndex::build(&mod_source, &mod_uri) else {
+                continue;
+            };
+            if mod_id == target.defining_module {
+                if let Some(symbol) = index
+                    .symbols()
+                    .iter()
+                    .find(|s| s.container.is_none() && s.name == target.canonical_name)
+                {
+                    for occ in index.references(symbol.id, include_declaration) {
+                        push_location(&mod_uri, &mod_source, &occ.span);
+                    }
+                }
+                continue;
+            }
+            // 1. Flat member imports (and local usages of unaliased/aliased imported bindings)
+            for import in &member_imports {
+                let Some(target_exports) = self.modules.get(&import.target).map(|m| &m.exports)
+                else {
+                    continue;
+                };
+                for binding in &import.bindings {
+                    let Some(export) = target_exports.get(&binding.name) else {
+                        continue;
+                    };
+                    if export.module_id != target.defining_module
+                        || export.symbol.name != target.canonical_name
+                    {
+                        continue;
+                    }
+                    push_location(&mod_uri, &mod_source, &binding.name_span);
+                    if let Some(local_sym) = index.symbols().iter().find(|s| {
+                        s.container.is_none()
+                            && s.type_name == "导入成员"
+                            && s.name == binding.alias
+                    }) {
+                        for occ in index.references(local_sym.id, false) {
+                            push_location(&mod_uri, &mod_source, &occ.span);
+                        }
+                    }
+                }
+            }
+            // 2. Qualified dotted references resolving to canonical target
+            for span in qualified_reference_spans(
+                &self.modules,
+                &mod_id,
+                &mod_uri,
+                &mod_source,
+                &target.defining_module,
+                &target.canonical_name,
+                false,
+            ) {
+                push_location(&mod_uri, &mod_source, &span);
+            }
+        }
+        Some(Value::Array(locations))
+    }
+
+    fn prepare_rename_response(
+        &mut self,
+        uri: &str,
+        source: &str,
+        line: usize,
+        column: usize,
+    ) -> Value {
+        if let Some(target) = self.resolve_cross_file_target(uri, source, line, column) {
+            if target.local_alias_only {
+                return prepare_rename(self.document_index(uri), source, line, column);
+            }
+            if !self.is_editable_workspace_module(&target.defining_module) {
+                return if Some(&target.defining_module) == self.fresh_root(uri, source).as_ref() {
+                    prepare_rename(self.document_index(uri), source, line, column)
+                } else {
+                    Value::Null
+                };
+            }
+            return json!({
+                "range": range(&target.cursor_span, source),
+                "placeholder": target.canonical_name
+            });
+        }
+        if self.cached_external_symbol(uri, source, line, column) {
+            Value::Null
+        } else {
+            prepare_rename(self.document_index(uri), source, line, column)
+        }
+    }
+
+    fn rename_response(
+        &mut self,
+        uri: &str,
+        source: &str,
+        line: usize,
+        column: usize,
+        request: &Value,
+    ) -> Value {
+        let Some(new_name) = request
+            .pointer("/params/newName")
+            .and_then(Value::as_str)
+            .filter(|name| valid_identifier(name))
+        else {
+            return Value::Null;
+        };
+        if let Some(target) = self.resolve_cross_file_target(uri, source, line, column) {
+            if target.local_alias_only {
+                return rename(self.document_index(uri), uri, source, line, column, request);
+            }
+            if !self.is_editable_workspace_module(&target.defining_module) {
+                return if Some(&target.defining_module) == self.fresh_root(uri, source).as_ref() {
+                    rename(self.document_index(uri), uri, source, line, column, request)
+                } else {
+                    Value::Null
+                };
+            }
+            self.load_workspace_modules();
+            let module_ids: Vec<ModuleId> = self.modules.keys().cloned().collect();
+            let mut changes = serde_json::Map::new();
+            for mod_id in module_ids {
+                if !self.is_editable_workspace_module(&mod_id) {
+                    continue;
+                }
+                let Some((mod_uri, mod_source, member_imports)) = self
+                    .modules
+                    .get(&mod_id)
+                    .map(|m| (m.uri.clone(), m.source.clone(), m.member_imports.clone()))
+                else {
+                    continue;
+                };
+                let Ok(index) = SemanticIndex::build(&mod_source, &mod_uri) else {
+                    continue;
+                };
+                let mut spans = Vec::new();
+                let mut seen = BTreeSet::<(usize, usize, usize, usize)>::new();
+                let mut push_span = |span: Span| {
+                    let key = (span.line, span.column, span.end_line, span.end_column);
+                    if seen.insert(key) {
+                        spans.push(span);
+                    }
+                };
+                if mod_id == target.defining_module {
+                    if let Some(symbol) = index
+                        .symbols()
+                        .iter()
+                        .find(|s| s.container.is_none() && s.name == target.canonical_name)
+                    {
+                        for occ in index.references(symbol.id, true) {
+                            push_span(occ.span.clone());
+                        }
+                    }
+                } else {
+                    for import in &member_imports {
+                        let Some(target_exports) =
+                            self.modules.get(&import.target).map(|m| &m.exports)
+                        else {
+                            continue;
+                        };
+                        for binding in &import.bindings {
+                            let Some(export) = target_exports.get(&binding.name) else {
+                                continue;
+                            };
+                            if export.module_id != target.defining_module
+                                || export.symbol.name != target.canonical_name
+                            {
+                                continue;
+                            }
+                            // Only rename binding.name_span if it directly matches the canonical name
+                            // (i.e. not re-exported under a different intermediate alias).
+                            if binding.name == target.canonical_name {
+                                push_span(binding.name_span.clone());
+                            }
+                            // Only rename local usages if NOT explicitly aliased (`为 别名`).
+                            if binding.alias_span.is_none()
+                                && binding.alias == target.canonical_name
+                                && let Some(local_sym) = index.symbols().iter().find(|s| {
+                                    s.container.is_none()
+                                        && s.type_name == "导入成员"
+                                        && s.name == binding.alias
+                                })
+                            {
+                                for occ in index.references(local_sym.id, false) {
+                                    push_span(occ.span.clone());
+                                }
+                            }
+                        }
+                    }
+                    for span in qualified_reference_spans(
+                        &self.modules,
+                        &mod_id,
+                        &mod_uri,
+                        &mod_source,
+                        &target.defining_module,
+                        &target.canonical_name,
+                        true,
+                    ) {
+                        push_span(span);
+                    }
+                }
+                if !spans.is_empty() {
+                    let edits = spans
+                        .into_iter()
+                        .map(
+                            |span| json!({"range": range(&span, &mod_source), "newText": new_name}),
+                        )
+                        .collect::<Vec<_>>();
+                    changes.insert(mod_uri, Value::Array(edits));
+                }
+            }
+            return json!({"changes": changes});
+        }
+        if self.cached_external_symbol(uri, source, line, column) {
+            Value::Null
+        } else {
+            rename(self.document_index(uri), uri, source, line, column, request)
+        }
+    }
+
+    fn workspace_symbols(&mut self, query: &str) -> Value {
+        let needle = query.trim().to_lowercase();
+        let files = collect_workspace_yanxu_files(&self.workspace_roots, &self.documents);
+        let mut results = Vec::new();
+        for (uri, source) in files {
+            if validate_lsp_document_path(&uri).is_err()
+                || validate_lsp_source_size(&uri, &source).is_err()
+            {
+                continue;
+            }
+            if self.ensure_external_index(&uri, &source).is_err() {
+                continue;
+            }
+            let Some((indexed_source, index)) = self.external_indexes.get(&uri) else {
+                continue;
+            };
+            for symbol in index.symbols() {
+                if symbol.kind == SymbolKind::Parameter || symbol.type_name == "导入成员" {
+                    continue;
+                }
+                if !needle.is_empty() && !symbol.name.to_lowercase().contains(&needle) {
+                    continue;
+                }
+                let mut item = json!({
+                    "name": symbol.name,
+                    "kind": symbol.kind.lsp_kind(),
+                    "location": {
+                        "uri": uri,
+                        "range": range(&symbol.selection, indexed_source)
+                    }
+                });
+                if let Some(container) = &symbol.container {
+                    item["containerName"] = Value::String(container.clone());
+                }
+                results.push((
+                    symbol.name.clone(),
+                    uri.clone(),
+                    symbol.selection.line,
+                    item,
+                ));
+            }
+        }
+        results.sort_by(|left, right| {
+            left.0
+                .cmp(&right.0)
+                .then_with(|| left.1.cmp(&right.1))
+                .then_with(|| left.2.cmp(&right.2))
+        });
+        results.truncate(200);
+        Value::Array(results.into_iter().map(|(_, _, _, item)| item).collect())
+    }
+
+    fn load_import_for_uri(&mut self, uri: &str, requested: &str) -> Result<ModuleId, String> {
+        let path = uri_file_path(uri).ok_or_else(|| "文档 URI 不是文件".to_owned())?;
+        let canonical = validate_lsp_file_path(&path)
+            .map_err(|error| format!("[{}] {}", error.code, error.message))?
+            .unwrap_or(path);
+        self.package_root = crate::package::discover(&canonical)
+            .map_err(|error| error.to_string())?
+            .map(|manifest| fs::canonicalize(&manifest.root).unwrap_or(manifest.root));
+        self.trusted_package_roots = crate::package::TrustedPackageRoots::default();
+        self.trusted_package_roots
+            .insert_discovered(&canonical)
+            .map_err(|error| error.to_string())?;
+        let directory = canonical
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        self.load_import(requested, &directory)
     }
 
     fn fresh_root(&self, uri: &str, source: &str) -> Option<ModuleId> {
@@ -1083,6 +1735,8 @@ impl LspSession {
                 uri,
                 source,
                 imports: BTreeMap::new(),
+                member_imports: Vec::new(),
+                imported_members: BTreeMap::new(),
                 exports: surface.exports,
                 local_types: surface.local_types,
             },
@@ -1146,7 +1800,15 @@ impl LspSession {
                 .modules
                 .get_mut(&module_id)
                 .expect("模块在链接导入前已放入缓存");
+            let mut bindings = Vec::with_capacity(members.len());
             for member in members {
+                let (name_span, alias_span) = member_binding_spans(&member);
+                bindings.push(LspMemberBinding {
+                    name: member.name.clone(),
+                    alias: member.alias.clone(),
+                    name_span,
+                    alias_span,
+                });
                 if let Some(exported) = target_exports.get(&member.name).cloned() {
                     if let Some(type_id) = &exported.type_id {
                         module
@@ -1158,11 +1820,17 @@ impl LspSession {
                             .imports
                             .insert(member.alias.clone(), target_mod.clone());
                     }
+                    module
+                        .imported_members
+                        .insert(member.alias.clone(), exported.clone());
                     if public {
                         module.exports.insert(member.alias, exported);
                     }
                 }
             }
+            module
+                .member_imports
+                .push(LspMemberImport { target, bindings });
         }
         self.dependencies.insert(module_id.clone(), imported);
         self.complete_modules.insert(module_id);
@@ -1243,22 +1911,358 @@ fn module_id_for_uri(uri: &str) -> Option<ModuleId> {
     Some(ModuleId::for_path(&canonical))
 }
 
-fn request_needs_module_graph(
-    method: &str,
+fn member_binding_spans(member: &crate::ast::ImportMember) -> (Span, Option<Span>) {
+    let name_len = member.name.chars().count();
+    let name_span = Span::new(
+        member.span.source.clone(),
+        member.span.line,
+        member.span.column,
+        member.span.line,
+        member.span.column + name_len,
+    );
+    let has_explicit_alias = member.span.line != member.span.end_line
+        || member.span.end_column.saturating_sub(member.span.column) > name_len;
+    let alias_span = if has_explicit_alias {
+        let alias_len = member.alias.chars().count();
+        Some(Span::new(
+            member.span.source.clone(),
+            member.span.end_line,
+            member.span.end_column.saturating_sub(alias_len),
+            member.span.end_line,
+            member.span.end_column,
+        ))
+    } else {
+        None
+    };
+    (name_span, alias_span)
+}
+
+fn span_contains_cursor(span: &Span, line: usize, column: usize) -> bool {
+    span.line == line && column >= span.column && column <= span.end_column
+}
+
+fn source_has_member_import(source: &str) -> bool {
+    source.contains('引') && source.contains('取')
+}
+
+fn identifier_token_at(uri: &str, source: &str, line: usize, column: usize) -> Option<Span> {
+    let tokens = crate::lexer::scan_named(source, uri).ok()?;
+    tokens.into_iter().find_map(|token| {
+        (matches!(token.kind, TokenKind::Identifier(_))
+            && span_contains_cursor(&token.span, line, column))
+        .then_some(token.span)
+    })
+}
+
+fn is_after_dot_in_source(uri: &str, source: &str, line: usize, column: usize) -> bool {
+    let Ok(tokens) = crate::lexer::scan_named(source, uri) else {
+        return false;
+    };
+    let Some(idx) = tokens.iter().position(|token| {
+        matches!(token.kind, TokenKind::Identifier(_))
+            && span_contains_cursor(&token.span, line, column)
+    }) else {
+        return false;
+    };
+    idx > 0 && matches!(tokens[idx - 1].kind, TokenKind::Dot)
+}
+
+fn contextual_import_keyword_items(source: &str, line: usize, column: usize) -> Vec<Value> {
+    let Some(line_text) = source.lines().nth(line.saturating_sub(1)) else {
+        return Vec::new();
+    };
+    let prefix: String = line_text.chars().take(column.saturating_sub(1)).collect();
+    let Ok(tokens) = crate::lexer::scan(&prefix) else {
+        return Vec::new();
+    };
+    let tokens: Vec<&crate::token::Token> = tokens
+        .iter()
+        .filter(|token| !matches!(token.kind, TokenKind::Eof))
+        .collect();
+    if tokens.len() >= 2
+        && matches!(tokens[tokens.len() - 2].kind, TokenKind::Import)
+        && matches!(tokens[tokens.len() - 1].kind, TokenKind::String(_))
+    {
+        return vec![
+            json!({
+                "label": "取",
+                "kind": 14,
+                "detail": "具名成员导入关键字",
+                "documentation": "从目标模块扁平导入指定公开成员（支持“公 引「路径」取 成员；”重导出）。",
+                "sortText": "0-import-take"
+            }),
+            json!({
+                "label": "为",
+                "kind": 14,
+                "detail": "命名空间导入关键字",
+                "documentation": "将目标模块绑定为命名空间别名。",
+                "sortText": "0-import-as"
+            }),
+        ];
+    }
+    Vec::new()
+}
+
+fn member_import_at_completion(
+    source: &str,
+    line: usize,
+    column: usize,
+) -> Option<(String, BTreeSet<String>)> {
+    let line_text = source.lines().nth(line.saturating_sub(1))?;
+    let prefix: String = line_text.chars().take(column.saturating_sub(1)).collect();
+    let tokens = crate::lexer::scan(&prefix).ok()?;
+    let tokens: Vec<&crate::token::Token> = tokens
+        .iter()
+        .filter(|token| !matches!(token.kind, TokenKind::Eof))
+        .collect();
+    // Walk backwards to the most recent `引` after any `;`
+    let stmt_start = tokens
+        .iter()
+        .rposition(|token| matches!(token.kind, TokenKind::Semicolon))
+        .map_or(0, |pos| pos + 1);
+    let slice = &tokens[stmt_start..];
+    let import_pos = slice
+        .iter()
+        .position(|token| matches!(token.kind, TokenKind::Import))?;
+    let path = match &slice.get(import_pos + 1)?.kind {
+        TokenKind::String(path) => path.clone(),
+        _ => return None,
+    };
+    match &slice.get(import_pos + 2)?.kind {
+        TokenKind::Identifier(word) if word == "取" => {}
+        _ => return None,
+    }
+    let tail = &slice[import_pos + 3..];
+    // Do not suggest source member names right after `为`/`作` (alias position).
+    if matches!(
+        tail.last().map(|t| &t.kind),
+        Some(TokenKind::Be | TokenKind::As)
+    ) {
+        return None;
+    }
+    let mut already = BTreeSet::new();
+    let mut expect_member = true;
+    for token in tail {
+        match &token.kind {
+            TokenKind::Comma => expect_member = true,
+            TokenKind::Be | TokenKind::As => expect_member = false,
+            TokenKind::Identifier(name) if expect_member => {
+                already.insert(name.clone());
+                expect_member = false;
+            }
+            _ => {}
+        }
+    }
+    // If the cursor is mid-identifier (no trailing comma/space), don't exclude what's being typed.
+    if let Some(TokenKind::Identifier(typing)) = tail.last().map(|t| &t.kind)
+        && !prefix.ends_with(char::is_whitespace)
+    {
+        already.remove(typing);
+    }
+    Some((path, already))
+}
+
+fn member_import_completion_items(
+    session: &mut LspSession,
     uri: &str,
     source: &str,
     line: usize,
     column: usize,
-) -> bool {
-    match method {
-        "textDocument/completion" => module_path_at_completion(source, line, column).is_some(),
-        "textDocument/definition"
-        | "textDocument/hover"
-        | "textDocument/prepareRename"
-        | "textDocument/rename" => qualified_path_at(uri, source, line, column)
-            .is_some_and(|selection| selection.selected > 0),
-        _ => false,
+) -> Vec<Value> {
+    let Some((requested, already)) = member_import_at_completion(source, line, column) else {
+        return Vec::new();
+    };
+    if let Some(module_name) = requested.strip_prefix("标准:") {
+        let Ok(manifest) = crate::stdlib::api_manifest() else {
+            return Vec::new();
+        };
+        let Some(members) = manifest["modules"]
+            .as_array()
+            .and_then(|modules| modules.iter().find(|m| m["name"] == module_name))
+            .and_then(|m| m["members"].as_array())
+        else {
+            return Vec::new();
+        };
+        return members
+            .iter()
+            .filter_map(|member| {
+                let name = member["name"].as_str()?;
+                if already.contains(name) {
+                    return None;
+                }
+                Some(json!({
+                    "label": name,
+                    "kind": if member["kind"] == "constant" { 21 } else { 3 },
+                    "detail": member["signature"].as_str().unwrap_or("标准库成员"),
+                    "documentation": format!("标准:{module_name}.{name}"),
+                    "sortText": format!("0-member-import-{name}")
+                }))
+            })
+            .collect();
     }
+    let Ok(target_id) = session.load_import_for_uri(uri, &requested) else {
+        return Vec::new();
+    };
+    let Some(target_module) = session.modules.get(&target_id) else {
+        return Vec::new();
+    };
+    target_module
+        .exports
+        .iter()
+        .filter(|(export_name, _)| !already.contains(*export_name))
+        .map(|(export_name, export)| {
+            let canonical = export.type_id.as_ref().map(TypeId::qualified_name);
+            json!({
+                "label": export_name,
+                "kind": export.symbol.kind.completion_kind(),
+                "detail": export.symbol.detail,
+                "documentation": canonical.unwrap_or_else(|| {
+                    export
+                        .symbol
+                        .documentation
+                        .clone()
+                        .unwrap_or_else(|| target_module.uri.clone())
+                }),
+                "sortText": format!("0-member-import-{export_name}")
+            })
+        })
+        .collect()
+}
+
+fn collect_workspace_yanxu_files(
+    roots: &[PathBuf],
+    open_documents: &HashMap<String, OpenDocument>,
+) -> Vec<(String, String)> {
+    const MAX_WORKSPACE_FILES: usize = 500;
+    let mut by_uri = BTreeMap::<String, String>::new();
+    let mut open_by_path = HashMap::<PathBuf, String>::new();
+    for (uri, doc) in open_documents {
+        by_uri.insert(uri.clone(), doc.source.clone());
+        if let Some(path) = uri_file_path(uri) {
+            let canonical = fs::canonicalize(&path).unwrap_or(path);
+            open_by_path.insert(canonical, uri.clone());
+        }
+    }
+    for root in roots {
+        walk_workspace_yanxu_files(root, &open_by_path, &mut by_uri, MAX_WORKSPACE_FILES);
+        if by_uri.len() >= MAX_WORKSPACE_FILES {
+            break;
+        }
+    }
+    by_uri.into_iter().collect()
+}
+
+fn walk_workspace_yanxu_files(
+    dir: &Path,
+    open_by_path: &HashMap<PathBuf, String>,
+    by_uri: &mut BTreeMap<String, String>,
+    limit: usize,
+) {
+    if by_uri.len() >= limit {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths = entries
+        .filter_map(|entry| entry.ok().map(|item| item.path()))
+        .collect::<Vec<_>>();
+    paths.sort();
+    for path in paths {
+        if by_uri.len() >= limit {
+            break;
+        }
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        if metadata.is_dir() {
+            let skip = path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                matches!(
+                    n,
+                    ".git" | ".yanxu" | "target" | "node_modules" | "dist" | "build" | "out"
+                )
+            });
+            if !skip {
+                walk_workspace_yanxu_files(&path, open_by_path, by_uri, limit);
+            }
+            continue;
+        }
+        if !metadata.is_file() || path.extension().and_then(|ext| ext.to_str()) != Some("yx") {
+            continue;
+        }
+        let canonical = fs::canonicalize(&path).unwrap_or(path);
+        if open_by_path.contains_key(&canonical) {
+            continue;
+        }
+        let Ok(url) = url::Url::from_file_path(&canonical) else {
+            continue;
+        };
+        let uri = url.to_string();
+        if by_uri.contains_key(&uri) {
+            continue;
+        }
+        if let Ok(source) = fs::read_to_string(&canonical) {
+            by_uri.insert(uri, source);
+        }
+    }
+}
+
+fn qualified_reference_spans(
+    modules: &BTreeMap<ModuleId, LspModule>,
+    root: &ModuleId,
+    uri: &str,
+    source: &str,
+    defining_module: &ModuleId,
+    canonical_name: &str,
+    exact_segment_name_only: bool,
+) -> Vec<Span> {
+    let Ok(tokens) = crate::lexer::scan_named(source, uri) else {
+        return Vec::new();
+    };
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        if !matches!(tokens[i].kind, TokenKind::Identifier(_)) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut end = i;
+        while end + 2 < tokens.len()
+            && matches!(tokens[end + 1].kind, TokenKind::Dot)
+            && matches!(tokens[end + 2].kind, TokenKind::Identifier(_))
+        {
+            end += 2;
+        }
+        if end > start {
+            let mut segments = Vec::new();
+            for pos in (start..=end).step_by(2) {
+                if let TokenKind::Identifier(name) = &tokens[pos].kind {
+                    segments.push((name.clone(), tokens[pos].span.clone()));
+                }
+            }
+            for seg_idx in 1..segments.len() {
+                let path_slice: Vec<String> = segments[..=seg_idx]
+                    .iter()
+                    .map(|(name, _)| name.clone())
+                    .collect();
+                if let Some(export) = resolve_export(modules, root, &path_slice)
+                    && &export.module_id == defining_module
+                    && export.symbol.name == canonical_name
+                    && (!exact_segment_name_only || segments[seg_idx].0 == canonical_name)
+                {
+                    spans.push(segments[seg_idx].1.clone());
+                }
+            }
+            i = end + 1;
+        } else {
+            i += 1;
+        }
+    }
+    spans
 }
 
 fn lsp_parseable_source(source: &str) -> String {
@@ -3055,6 +4059,491 @@ mod tests {
         let hover_text = hover["contents"]["value"].as_str().unwrap();
         assert!(hover_text.contains("完整限定名称"), "{hover_text}");
         assert!(hover_text.contains("标题"), "{hover_text}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn member_import_supports_direct_definition_hover_and_contextual_completion() {
+        let root = std::env::temp_dir().join(format!(
+            "yanxu-lsp-member-import-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join("controls")).unwrap();
+        let button_path = root.join("controls/button.yx");
+        std::fs::write(
+            &button_path,
+            "公 类 按钮 则\n    公 域 标题：文 为 「」；\n    法 初始化（标题：文）则 置 此.标题 为 标题；终\n终\n公 类 标签 则\n    公 域 文字：文 为 「」；\n终\n",
+        )
+        .unwrap();
+        let facade_path = root.join("index.yx");
+        std::fs::write(
+            &facade_path,
+            "公 引「controls/button.yx」取 按钮 为 主按钮，标签；\n",
+        )
+        .unwrap();
+        let app_path = root.join("app.yx");
+        let app_source = "引「index.yx」取 主按钮 为 提交按钮，标签；\n定 实：提交按钮 为 提交按钮（「确认」）；\n定 注：标签 为 标签（）；\n";
+        std::fs::write(&app_path, app_source).unwrap();
+        let canonical_uri = |path: &Path| {
+            url::Url::from_file_path(std::fs::canonicalize(path).unwrap())
+                .unwrap()
+                .to_string()
+        };
+        let app_uri = canonical_uri(&app_path);
+
+        // 1. Direct usage of aliased flat member import jumps to canonical class in controls/button.yx
+        let (line, character) = last_position(app_source, "提交按钮（「确认」）", 1);
+        let def = semantic_response(
+            "textDocument/definition",
+            &app_uri,
+            app_source,
+            &request_for(&app_uri, "textDocument/definition", line, character, "未用"),
+        );
+        assert_eq!(def["uri"], canonical_uri(&button_path), "{def}");
+        assert_eq!(def["range"]["start"]["line"], 0, "{def}");
+
+        let hover = semantic_response(
+            "textDocument/hover",
+            &app_uri,
+            app_source,
+            &request_for(&app_uri, "textDocument/hover", line, character, "未用"),
+        );
+        let hover_text = hover["contents"]["value"].as_str().unwrap();
+        assert!(hover_text.contains("完整限定名称"), "{hover_text}");
+        assert!(hover_text.contains("标题"), "{hover_text}");
+
+        // 2. Import site (`主按钮`) also jumps to canonical class in controls/button.yx
+        let (imp_line, imp_col) = last_position(app_source, "取 主按钮", 2);
+        let imp_def = semantic_response(
+            "textDocument/definition",
+            &app_uri,
+            app_source,
+            &request_for(
+                &app_uri,
+                "textDocument/definition",
+                imp_line,
+                imp_col,
+                "未用",
+            ),
+        );
+        assert_eq!(imp_def["uri"], canonical_uri(&button_path), "{imp_def}");
+
+        // 3. Contextual completion after `引「index.yx」` suggests `取` and `为`
+        let kw_source = "引「index.yx」";
+        let kw_comp = semantic_response(
+            "textDocument/completion",
+            &app_uri,
+            kw_source,
+            &request_for(
+                &app_uri,
+                "textDocument/completion",
+                0,
+                kw_source.encode_utf16().count(),
+                "未用",
+            ),
+        );
+        let kw_items = kw_comp["items"].as_array().unwrap();
+        assert!(
+            kw_items.iter().any(|item| item["label"] == "取"),
+            "{kw_comp}"
+        );
+
+        // 4. Member completion after `引「index.yx」取 ` suggests re-exported `主按钮` and `标签`
+        let take_source = "引「index.yx」取 ";
+        let take_comp = semantic_response(
+            "textDocument/completion",
+            &app_uri,
+            take_source,
+            &request_for(
+                &app_uri,
+                "textDocument/completion",
+                0,
+                take_source.encode_utf16().count(),
+                "未用",
+            ),
+        );
+        let take_items = take_comp["items"].as_array().unwrap();
+        assert!(
+            take_items.iter().any(|item| item["label"] == "主按钮"),
+            "{take_comp}"
+        );
+        assert!(
+            take_items.iter().any(|item| item["label"] == "标签"),
+            "{take_comp}"
+        );
+
+        // 5. After importing `主按钮，`, exclude `主按钮` and still suggest `标签`
+        let take_next = "引「index.yx」取 主按钮，";
+        let next_comp = semantic_response(
+            "textDocument/completion",
+            &app_uri,
+            take_next,
+            &request_for(
+                &app_uri,
+                "textDocument/completion",
+                0,
+                take_next.encode_utf16().count(),
+                "未用",
+            ),
+        );
+        let next_items = next_comp["items"].as_array().unwrap();
+        assert!(
+            next_items.iter().any(|item| item["label"] == "标签"),
+            "{next_comp}"
+        );
+        assert!(
+            !next_items
+                .iter()
+                .any(|item| item["label"] == "主按钮"
+                    && item["sortText"] == "0-member-import-主按钮"),
+            "{next_comp}"
+        );
+
+        // 6. Standard library member import completion (`引「标准:数学」取 `)
+        let std_take = "引「标准:数学」取 ";
+        let std_comp = semantic_response(
+            "textDocument/completion",
+            &app_uri,
+            std_take,
+            &request_for(
+                &app_uri,
+                "textDocument/completion",
+                0,
+                std_take.encode_utf16().count(),
+                "未用",
+            ),
+        );
+        assert!(
+            std_comp["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["sortText"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("0-member-import-"))),
+            "{std_comp}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn workspace_symbols_cross_file_references_and_safe_cross_file_rename() {
+        let root = std::env::temp_dir().join(format!(
+            "yanxu-lsp-workspace-rename-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let ws = root.join("workspace");
+        let ext = root.join("external");
+        std::fs::create_dir_all(ws.join("controls")).unwrap();
+        std::fs::create_dir_all(&ext).unwrap();
+
+        let button_path = ws.join("controls/button.yx");
+        let button_source = "公 类 按钮 则\n    公 域 标题：文 为 「」；\n终\n公 法 默认按钮（）：按钮 则\n    归 按钮（）；\n终\n";
+        std::fs::write(&button_path, button_source).unwrap();
+
+        let facade_path = ws.join("index.yx");
+        let facade_source = "公 引「controls/button.yx」取 按钮 为 主按钮；\n";
+        std::fs::write(&facade_path, facade_source).unwrap();
+
+        let app_path = ws.join("app.yx");
+        let app_source = "引「controls/button.yx」取 按钮；\n定 甲：按钮 为 按钮（）；\n";
+        std::fs::write(&app_path, app_source).unwrap();
+
+        let qualified_path = ws.join("qualified.yx");
+        let qualified_source = "引「controls/button.yx」为 控；\n定 乙：控.按钮 为 控.按钮（）；\n";
+        std::fs::write(&qualified_path, qualified_source).unwrap();
+
+        let external_path = ext.join("lib.yx");
+        std::fs::write(&external_path, "公 类 外类 则 终\n").unwrap();
+
+        let canonical_uri = |path: &Path| {
+            url::Url::from_file_path(std::fs::canonicalize(path).unwrap())
+                .unwrap()
+                .to_string()
+        };
+        let button_uri = canonical_uri(&button_path);
+        let facade_uri = canonical_uri(&facade_path);
+        let app_uri = canonical_uri(&app_path);
+        let qualified_uri = canonical_uri(&qualified_path);
+
+        let mut session = LspSession::default();
+        session.set_workspace_roots(vec![ws.clone()]);
+        session.set_document(&app_uri, app_source);
+
+        // 1. workspace/symbol discovers symbols across unopened files inside workspace root
+        let ws_syms = session.workspace_symbols("按钮");
+        let ws_list = ws_syms.as_array().unwrap();
+        assert!(
+            ws_list
+                .iter()
+                .any(|s| s["name"] == "按钮" && s["location"]["uri"] == button_uri),
+            "{ws_syms}"
+        );
+        assert!(
+            ws_list
+                .iter()
+                .any(|s| s["name"] == "默认按钮" && s["location"]["uri"] == button_uri),
+            "{ws_syms}"
+        );
+        assert!(
+            !ws_list.iter().any(|s| s["name"] == "外类"),
+            "外部目录不应出现在工作区符号中：{ws_syms}"
+        );
+
+        // 2. Cross-file references from usage site in app.yx finds button.yx, facade.yx, app.yx, qualified.yx
+        let (use_line, use_col) = last_position(app_source, "按钮（）", 0);
+        let refs = session.semantic_response(
+            "textDocument/references",
+            &app_uri,
+            app_source,
+            &request_for(
+                &app_uri,
+                "textDocument/references",
+                use_line,
+                use_col,
+                "未用",
+            ),
+        );
+        let ref_uris: BTreeSet<String> = refs
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|loc| loc["uri"].as_str().map(str::to_owned))
+            .collect();
+        for expected in [&button_uri, &facade_uri, &app_uri, &qualified_uri] {
+            assert!(
+                ref_uris.contains(expected),
+                "缺少跨文件引用 {expected}：{refs}"
+            );
+        }
+
+        // 3. Cross-file prepareRename & rename updates all 4 workspace files safely
+        let prep = session.semantic_response(
+            "textDocument/prepareRename",
+            &app_uri,
+            app_source,
+            &request_for(
+                &app_uri,
+                "textDocument/prepareRename",
+                use_line,
+                use_col,
+                "新按钮",
+            ),
+        );
+        assert_eq!(prep["placeholder"], "按钮", "{prep}");
+
+        let renamed = session.semantic_response(
+            "textDocument/rename",
+            &app_uri,
+            app_source,
+            &request_for(&app_uri, "textDocument/rename", use_line, use_col, "新按钮"),
+        );
+        let changes = renamed["changes"].as_object().unwrap();
+        assert_eq!(
+            changes[&button_uri].as_array().unwrap().len(),
+            3,
+            "{renamed}"
+        );
+        assert_eq!(changes[&app_uri].as_array().unwrap().len(), 3, "{renamed}");
+        assert_eq!(
+            changes[&facade_uri].as_array().unwrap().len(),
+            1,
+            "带别名的重导出应仅重命名原名，保留别名“主按钮”：{renamed}"
+        );
+        assert_eq!(
+            changes[&qualified_uri].as_array().unwrap().len(),
+            2,
+            "{renamed}"
+        );
+
+        // 4. Renaming explicit local alias `主按钮` in facade.yx only edits facade.yx
+        session.set_document(&facade_uri, facade_source);
+        let (alias_line, alias_col) = last_position(facade_source, "为 主按钮", 2);
+        let alias_rename = session.semantic_response(
+            "textDocument/rename",
+            &facade_uri,
+            facade_source,
+            &request_for(
+                &facade_uri,
+                "textDocument/rename",
+                alias_line,
+                alias_col,
+                "主操作按钮",
+            ),
+        );
+        let alias_changes = alias_rename["changes"].as_object().unwrap();
+        assert_eq!(alias_changes.len(), 1, "{alias_rename}");
+        assert!(alias_changes.contains_key(&facade_uri), "{alias_rename}");
+
+        // 5. Stdio JSON-RPC workspace/symbol smoke check
+        let init_msg = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"rootUri": canonical_uri(&ws), "capabilities": {}}
+        });
+        let ws_req = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "workspace/symbol",
+            "params": {"query": "默认按钮"}
+        });
+        let shutdown = json!({"jsonrpc": "2.0", "id": 3, "method": "shutdown", "params": null});
+        let exit = json!({"jsonrpc": "2.0", "method": "exit"});
+        let mut input = Vec::new();
+        for msg in [&init_msg, &ws_req, &shutdown, &exit] {
+            let body = serde_json::to_vec(msg).unwrap();
+            write!(input, "Content-Length: {}\r\n\r\n", body.len()).unwrap();
+            input.extend(body);
+        }
+        let mut output = Vec::new();
+        serve_io(std::io::Cursor::new(input), &mut output).unwrap();
+        let text = String::from_utf8(output).unwrap();
+        assert!(text.contains("\"workspaceSymbolProvider\":true"), "{text}");
+        assert!(text.contains("默认按钮"), "{text}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn package_facade_completion_and_external_package_rename_guard() {
+        let root = std::env::temp_dir().join(format!(
+            "yanxu-lsp-pkg-facade-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let app = root.join("app");
+        let dependency = root.join("dependency");
+        std::fs::create_dir_all(app.join("src")).unwrap();
+        std::fs::create_dir_all(dependency.join("src")).unwrap();
+        std::fs::write(
+            dependency.join(crate::package::MANIFEST_NAME),
+            "[包]\n格式=2\n名称='门面包'\n版本='1.1.0'\n入口='src/主.yx'\n[导出]\n默认='src/主.yx'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dependency.join("src/核心.yx"),
+            "公 类 客户 则\n    公 域 名：文 为 「」；\n终\n公 法 创建（）：客户 则\n    归 客户（）；\n终\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dependency.join("src/主.yx"),
+            "公 引「核心.yx」取 客户，创建；\n",
+        )
+        .unwrap();
+        std::fs::write(
+            app.join(crate::package::MANIFEST_NAME),
+            "[包]\n格式=2\n名称='应用'\n版本='1.0.0'\n入口='src/主.yx'\n[依赖]\n门面={包='门面包',路径='../dependency'}\n",
+        )
+        .unwrap();
+        let entry = app.join("src/主.yx");
+        let use_source = "引「包:门面」取 客户，创建；\n定 实：客户 为 创建（）；\n";
+        std::fs::write(&entry, use_source).unwrap();
+        let manifest = crate::package::load(app.join(crate::package::MANIFEST_NAME)).unwrap();
+        crate::package::ensure_lock(&manifest, false).unwrap();
+
+        let uri = url::Url::from_file_path(std::fs::canonicalize(&entry).unwrap())
+            .unwrap()
+            .to_string();
+        let dep_core_uri = url::Url::from_file_path(
+            std::fs::canonicalize(dependency.join("src/核心.yx")).unwrap(),
+        )
+        .unwrap()
+        .to_string();
+
+        let mut session = LspSession::default();
+        session.set_workspace_roots(vec![app.clone()]);
+
+        // 1. Package member completion through facade re-exports (`引「包:门面」为 工具；\n工具.`)
+        let ns_source = "引「包:门面」为 工具；\n工具.";
+        session.set_document(&uri, ns_source);
+        let ns_comp = session.semantic_response(
+            "textDocument/completion",
+            &uri,
+            ns_source,
+            &request_for(
+                &uri,
+                "textDocument/completion",
+                1,
+                "工具.".encode_utf16().count(),
+                "未用",
+            ),
+        );
+        let ns_items = ns_comp["items"].as_array().unwrap();
+        assert!(
+            ns_items.iter().any(|item| item["label"] == "客户"),
+            "{ns_comp}"
+        );
+        assert!(
+            ns_items.iter().any(|item| item["label"] == "创建"),
+            "{ns_comp}"
+        );
+
+        // 2. Member-import completion on package facade (`引「包:门面」取 `)
+        let take_source = "引「包:门面」取 ";
+        session.set_document(&uri, take_source);
+        let take_comp = session.semantic_response(
+            "textDocument/completion",
+            &uri,
+            take_source,
+            &request_for(
+                &uri,
+                "textDocument/completion",
+                0,
+                take_source.encode_utf16().count(),
+                "未用",
+            ),
+        );
+        let take_items = take_comp["items"].as_array().unwrap();
+        assert!(
+            take_items.iter().any(|item| item["label"] == "客户"),
+            "{take_comp}"
+        );
+
+        // 3. Cross-package go-to-definition penetrates facade into dependency's verified src/核心.yx
+        session.set_document(&uri, use_source);
+        let (line, col) = last_position(use_source, "创建（）", 0);
+        let def = session.semantic_response(
+            "textDocument/definition",
+            &uri,
+            use_source,
+            &request_for(&uri, "textDocument/definition", line, col, "未用"),
+        );
+        let def_uri = def["uri"].as_str().unwrap_or("");
+        assert!(
+            def_uri == dep_core_uri || def_uri.ends_with("/src/%E6%A0%B8%E5%BF%83.yx"),
+            "unexpected definition uri: {def}"
+        );
+        assert_eq!(def["range"]["start"]["line"], 3, "{def}");
+
+        // 4. Cross-package rename is safely rejected because dependency lives outside workspace_roots
+        let prep = session.semantic_response(
+            "textDocument/prepareRename",
+            &uri,
+            use_source,
+            &request_for(&uri, "textDocument/prepareRename", line, col, "新建"),
+        );
+        assert!(prep.is_null(), "外部依赖包符号不可重命名：{prep}");
+        let ren = session.semantic_response(
+            "textDocument/rename",
+            &uri,
+            use_source,
+            &request_for(&uri, "textDocument/rename", line, col, "新建"),
+        );
+        assert!(ren.is_null(), "外部依赖包符号不可重命名：{ren}");
 
         let _ = std::fs::remove_dir_all(&root);
     }

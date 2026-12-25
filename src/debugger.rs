@@ -1,10 +1,12 @@
 //! 可自动化的言序调试适配器。
 //!
 //! 传输和消息结构遵循 Debug Adapter Protocol 的核心约定，支持初始化、启动、
-//! 源码断点、继续、单步、调用栈、作用域变量及断开。调试快照来自参考解释器
-//! 的语句执行前钩子，因此不会改变程序求值顺序。
+//! 源码断点、继续、单步（`next`/`stepIn`/`stepOut`）、调用栈、作用域变量及断开。
+//! 默认通过树解释器运行，亦可通过 `launch.arguments.runtime = "vm"`（或 `"虚拟机"`）
+//! 在字节码虚拟机上调试，两者共享一致的语句前快照协议。
 
 use crate::interpreter::{DebugHook, DebugSnapshot, Interpreter};
+use crate::vm::Vm;
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -17,11 +19,18 @@ pub fn serve() -> io::Result<()> {
     Protocol::new(BufReader::new(io::stdin()), io::stdout()).serve()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DebugRuntime {
+    Interpreter,
+    Vm,
+}
+
 struct Protocol<R, W> {
     reader: R,
     writer: W,
     sequence: u64,
     program: Option<PathBuf>,
+    runtime: DebugRuntime,
     breakpoints: HashMap<PathBuf, HashSet<usize>>,
     stop_on_entry: bool,
     step_depth: Option<usize>,
@@ -42,6 +51,7 @@ impl<R: BufRead + 'static, W: Write + 'static> Protocol<R, W> {
             writer,
             sequence: 1,
             program: None,
+            runtime: DebugRuntime::Interpreter,
             breakpoints: HashMap::new(),
             stop_on_entry: false,
             step_depth: None,
@@ -83,7 +93,22 @@ impl<R: BufRead + 'static, W: Write + 'static> Protocol<R, W> {
                     self.respond_error(request, "launch 须给出 arguments.program")?;
                     return Ok(RequestAction::Continue);
                 };
+                let runtime = match request
+                    .pointer("/arguments/runtime")
+                    .and_then(Value::as_str)
+                {
+                    None | Some("interpreter" | "解释器") => DebugRuntime::Interpreter,
+                    Some("vm" | "bytecode" | "虚拟机") => DebugRuntime::Vm,
+                    Some(other) => {
+                        self.respond_error(
+                            request,
+                            &format!("不支持的调试运行时“{other}”，仅支持 interpreter 或 vm"),
+                        )?;
+                        return Ok(RequestAction::Continue);
+                    }
+                };
                 self.program = Some(normalize_path(program));
+                self.runtime = runtime;
                 self.stop_on_entry = request
                     .pointer("/arguments/stopOnEntry")
                     .and_then(Value::as_bool)
@@ -110,14 +135,32 @@ impl<R: BufRead + 'static, W: Write + 'static> Protocol<R, W> {
 
     fn run_program(self) -> io::Result<Self> {
         let program = self.program.clone().expect("checked before run");
+        let runtime = self.runtime;
         let shared = Rc::new(RefCell::new(self));
-        let mut interpreter = Interpreter::silent();
-        interpreter.set_debug_hook(Box::new(ProtocolHook {
-            protocol: shared.clone(),
-        }));
-        let result = crate::run_file_with(&mut interpreter, &program);
-        interpreter.clear_debug_hook();
-        let output = interpreter.take_output();
+        let (result, output): (Result<(), String>, Vec<String>) = match runtime {
+            DebugRuntime::Interpreter => {
+                let mut interpreter = Interpreter::silent();
+                interpreter.set_debug_hook(Box::new(ProtocolHook {
+                    protocol: shared.clone(),
+                }));
+                let result = crate::run_file_with(&mut interpreter, &program)
+                    .map(|_| ())
+                    .map_err(|error| error.to_string());
+                interpreter.clear_debug_hook();
+                let output = interpreter.take_output();
+                (result, output)
+            }
+            DebugRuntime::Vm => {
+                let mut vm = Vm::silent();
+                vm.set_debug_hook(Box::new(ProtocolHook {
+                    protocol: shared.clone(),
+                }));
+                let result = run_file_vm_with(&mut vm, &program);
+                vm.clear_debug_hook();
+                let output = vm.take_output();
+                (result, output)
+            }
+        };
 
         let mut protocol = Rc::try_unwrap(shared)
             .map_err(|_| io::Error::other("调试协议仍被占用"))?
@@ -196,6 +239,11 @@ impl<R: BufRead + 'static, W: Write + 'static> Protocol<R, W> {
                 }
                 "stepIn" => {
                     self.step_into = true;
+                    self.respond(&request, json!({}))?;
+                    return Ok(());
+                }
+                "stepOut" => {
+                    self.step_depth = Some(snapshot.frames.len().saturating_sub(1));
                     self.respond(&request, json!({}))?;
                     return Ok(());
                 }
@@ -390,6 +438,17 @@ impl<R: BufRead + 'static, W: Write + 'static> DebugHook for ProtocolHook<R, W> 
     }
 }
 
+fn run_file_vm_with(vm: &mut Vm, path: &Path) -> Result<(), String> {
+    let (canonical, source) = crate::read_module_source_file(path)?;
+    let statements =
+        crate::parse_named(&source, canonical.display().to_string()).map_err(|e| e.to_string())?;
+    let chunk = crate::bytecode::compile(&statements).map_err(|e| e.to_string())?;
+    let directory = canonical.parent().unwrap_or_else(|| Path::new("."));
+    vm.execute_in_directory(&chunk, directory)
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
 fn normalize_path(path: impl AsRef<Path>) -> PathBuf {
     let path = path.as_ref();
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
@@ -456,6 +515,30 @@ mod tests {
         bytes
     }
 
+    fn run_dap_session(messages: &[Value]) -> Vec<Value> {
+        let reader = Cursor::new(framed(messages));
+        let writer = Rc::new(RefCell::new(Vec::new()));
+        struct SharedWriter(Rc<RefCell<Vec<u8>>>);
+        impl Write for SharedWriter {
+            fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+                self.0.borrow_mut().extend_from_slice(buffer);
+                Ok(buffer.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        Protocol::new(reader, SharedWriter(writer.clone()))
+            .serve()
+            .unwrap();
+        let mut cursor = Cursor::new(writer.borrow().clone());
+        let mut responses = Vec::new();
+        while let Some(message) = read_message(&mut cursor).unwrap() {
+            responses.push(message);
+        }
+        responses
+    }
+
     #[test]
     fn dap_breakpoint_step_stack_and_variables_are_automatable() {
         let unique = SystemTime::now()
@@ -504,6 +587,139 @@ mod tests {
         assert!(output.contains("\"name\":\"值\""));
         assert!(output.contains("\"value\":\"1\""));
         assert!(output.contains("\"event\":\"terminated\""));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn dap_vm_matches_interpreter_for_breakpoints_step_in_step_out_and_variables() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("yanxu-dap-vm-{}-{unique}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let helper = root.join("工具.yx");
+        fs::write(
+            &helper,
+            "公 法 加倍（入：数）：数 则\n    定 倍数：数 为 入 乘 2；\n    归 倍数；\n终\n",
+        )
+        .unwrap();
+        let program = root.join("主.yx");
+        fs::write(
+            &program,
+            "引「工具.yx」取 加倍；\n令 值：数 为 21；\n定 结果：数 为 加倍（值）；\n言 结果；\n",
+        )
+        .unwrap();
+
+        let trace_for = |runtime: &str| {
+            let messages = [
+                json!({"seq":1,"type":"request","command":"initialize","arguments":{}}),
+                json!({"seq":2,"type":"request","command":"launch","arguments":{"program":program,"runtime":runtime}}),
+                json!({"seq":3,"type":"request","command":"setBreakpoints","arguments":{"source":{"path":helper},"breakpoints":[{"line":3}]}}),
+                json!({"seq":4,"type":"request","command":"configurationDone","arguments":{}}),
+                json!({"seq":5,"type":"request","command":"stackTrace","arguments":{"threadId":1}}),
+                json!({"seq":6,"type":"request","command":"variables","arguments":{"variablesReference":1}}),
+                json!({"seq":7,"type":"request","command":"evaluate","arguments":{"expression":"倍数"}}),
+                json!({"seq":8,"type":"request","command":"stepOut","arguments":{"threadId":1}}),
+                json!({"seq":9,"type":"request","command":"stackTrace","arguments":{"threadId":1}}),
+                json!({"seq":10,"type":"request","command":"evaluate","arguments":{"expression":"结果"}}),
+                json!({"seq":11,"type":"request","command":"continue","arguments":{"threadId":1}}),
+                json!({"seq":12,"type":"request","command":"disconnect","arguments":{}}),
+            ];
+            run_dap_session(&messages)
+        };
+
+        let interp_events = trace_for("interpreter");
+        let vm_events = trace_for("vm");
+
+        for (label, events) in [("interpreter", &interp_events), ("vm", &vm_events)] {
+            let stopped: Vec<&str> = events
+                .iter()
+                .filter(|m| m["type"] == "event" && m["event"] == "stopped")
+                .filter_map(|m| m["body"]["reason"].as_str())
+                .collect();
+            assert_eq!(stopped, vec!["breakpoint", "step"], "{label}: {events:?}");
+
+            let stack1 = events
+                .iter()
+                .find(|m| m["type"] == "response" && m["request_seq"] == 5)
+                .unwrap();
+            assert_eq!(stack1["body"]["stackFrames"][0]["line"], 3, "{label}");
+            assert!(
+                stack1["body"]["totalFrames"].as_u64().unwrap() >= 2,
+                "{label}: {stack1}"
+            );
+
+            let vars = events
+                .iter()
+                .find(|m| m["type"] == "response" && m["request_seq"] == 6)
+                .unwrap();
+            let var_list = vars["body"]["variables"].as_array().unwrap();
+            assert!(
+                var_list
+                    .iter()
+                    .any(|v| v["name"] == "入" && v["value"] == "21"),
+                "{label}: {vars}"
+            );
+            assert!(
+                var_list
+                    .iter()
+                    .any(|v| v["name"] == "倍数" && v["value"] == "42"),
+                "{label}: {vars}"
+            );
+
+            let eval_inner = events
+                .iter()
+                .find(|m| m["type"] == "response" && m["request_seq"] == 7)
+                .unwrap();
+            assert_eq!(eval_inner["body"]["result"], "42", "{label}");
+
+            let stack2 = events
+                .iter()
+                .find(|m| m["type"] == "response" && m["request_seq"] == 9)
+                .unwrap();
+            assert_eq!(
+                stack2["body"]["stackFrames"][0]["line"], 4,
+                "{label}: {stack2}"
+            );
+
+            let eval_outer = events
+                .iter()
+                .find(|m| m["type"] == "response" && m["request_seq"] == 10)
+                .unwrap();
+            assert_eq!(eval_outer["body"]["result"], "42", "{label}");
+
+            let stdout: String = events
+                .iter()
+                .filter(|m| {
+                    m["type"] == "event"
+                        && m["event"] == "output"
+                        && m["body"]["category"] == "stdout"
+                })
+                .filter_map(|m| m["body"]["output"].as_str())
+                .collect();
+            assert_eq!(stdout, "42\n", "{label}");
+            assert!(
+                events
+                    .iter()
+                    .any(|m| m["type"] == "event" && m["event"] == "terminated"),
+                "{label}"
+            );
+        }
+
+        // 拒绝未知调试运行时
+        let bad = run_dap_session(&[
+            json!({"seq":1,"type":"request","command":"initialize","arguments":{}}),
+            json!({"seq":2,"type":"request","command":"launch","arguments":{"program":program,"runtime":"unknown"}}),
+            json!({"seq":3,"type":"request","command":"disconnect","arguments":{}}),
+        ]);
+        let bad_launch = bad
+            .iter()
+            .find(|m| m["type"] == "response" && m["request_seq"] == 2)
+            .unwrap();
+        assert_eq!(bad_launch["success"], false);
+
         fs::remove_dir_all(root).unwrap();
     }
 }
