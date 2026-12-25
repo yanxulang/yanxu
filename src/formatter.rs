@@ -177,8 +177,22 @@ impl Formatter {
             StmtKind::Import { path, alias } => {
                 self.output.push_str("引「");
                 self.output.push_str(&escape(path));
-                self.output.push_str("」为 ");
-                self.output.push_str(alias);
+                if let Some((_, members)) = statement.import_members() {
+                    self.output.push_str("」取 ");
+                    for (index, member) in members.iter().enumerate() {
+                        if index > 0 {
+                            self.output.push('，');
+                        }
+                        self.output.push_str(&member.name);
+                        if member.alias != member.name {
+                            self.output.push_str(" 为 ");
+                            self.output.push_str(&member.alias);
+                        }
+                    }
+                } else {
+                    self.output.push_str("」为 ");
+                    self.output.push_str(alias);
+                }
                 self.output.push('；');
             }
             StmtKind::Try {

@@ -51,7 +51,10 @@ fn markdown_with_context(
 ) -> String {
     let public = statements
         .iter()
-        .filter(|statement| statement.public && declaration_name(statement).is_some())
+        .filter(|statement| {
+            statement.public
+                && (declaration_name(statement).is_some() || statement.import_members().is_some())
+        })
         .collect::<Vec<_>>();
     let mut output = format!(
         "# {module_name}\n\n> 由 `yanxu 文` 生成。所有锚点由声明类别与名称确定，可跨版本稳定引用。\n\n"
@@ -62,8 +65,19 @@ fn markdown_with_context(
     } else {
         output.push_str("| 名称 | 类别 | 类型 |\n| --- | --- | --- |\n");
         for statement in &public {
-            let (name, kind, anchor, ty) = declaration_summary(statement, context);
-            output.push_str(&format!("| [`{name}`](#{anchor}) | {kind} | {ty} |\n"));
+            if let Some((path, members)) = statement.import_members() {
+                for member in members {
+                    let anchor = context.declaration_anchor("重导", &member.alias);
+                    let target = context.render_reexport_summary(&member.alias, &member.name, path);
+                    output.push_str(&format!(
+                        "| [`{}`](#{anchor}) | 重导 | {target} |\n",
+                        member.alias
+                    ));
+                }
+            } else {
+                let (name, kind, anchor, ty) = declaration_summary(statement, context);
+                output.push_str(&format!("| [`{name}`](#{anchor}) | {kind} | {ty} |\n"));
+            }
         }
         output.push('\n');
     }
@@ -101,7 +115,7 @@ fn api_manifest_with_index(module_name: &str, statements: &[Stmt], index: &DocIn
     let declarations = statements
         .iter()
         .filter(|statement| statement.public)
-        .filter_map(|statement| api_declaration(statement, module_name, &module_id, index))
+        .flat_map(|statement| api_declarations(statement, module_name, &module_id, index))
         .collect::<Vec<_>>();
     json!({
         "$schema": MODULE_API_SCHEMA,
@@ -111,6 +125,72 @@ fn api_manifest_with_index(module_name: &str, statements: &[Stmt], index: &DocIn
         "module_id": module_id,
         "declarations": declarations,
     })
+}
+
+fn api_declarations(
+    statement: &Stmt,
+    module_name: &str,
+    module_id: &ModuleId,
+    index: &DocIndex,
+) -> Vec<Value> {
+    if let Some((path, members)) = statement.import_members() {
+        let documentation = comment_before(&statement.span).unwrap_or_default();
+        let module = index.modules.get(module_id);
+        return members
+            .iter()
+            .map(|member| {
+                if let Some(target) = index.imported_module(module_id, &member.alias) {
+                    let exports = index
+                        .exposed_exports(&target, &[module_name.to_owned(), member.alias.clone()]);
+                    return json!({
+                        "kind": "module_reexport",
+                        "declaration_kind": "module",
+                        "name": member.alias,
+                        "source": path,
+                        "source_name": member.name,
+                        "owner_module": module_id,
+                        "original_module": target,
+                        "qualified_name": qualified_value_name(module_id, &member.alias),
+                        "exposed_path": [module_name, &member.alias],
+                        "exports": exports,
+                        "documentation": documentation,
+                    });
+                }
+                let type_id = module.and_then(|m| m.local_types.get(&member.alias));
+                let decl_kind = module
+                    .and_then(|m| m.public_symbols.get(&member.alias).cloned())
+                    .or_else(|| {
+                        type_id.map(|id| match id.kind {
+                            TypeDeclarationKind::Class => "class".to_owned(),
+                            TypeDeclarationKind::Protocol => "protocol".to_owned(),
+                        })
+                    })
+                    .unwrap_or_else(|| "reexport".to_owned());
+                let mut entry = json!({
+                    "kind": "reexport",
+                    "declaration_kind": decl_kind,
+                    "name": member.alias,
+                    "source": path,
+                    "source_name": member.name,
+                    "owner_module": module_id,
+                    "original_module": type_id.map_or(module_id, |id| &id.module),
+                    "qualified_name": type_id.map_or_else(
+                        || qualified_value_name(module_id, &member.alias),
+                        TypeId::qualified_name,
+                    ),
+                    "exposed_path": [module_name, &member.alias],
+                    "documentation": documentation,
+                });
+                if let Some(type_id) = type_id {
+                    entry["type_id"] = json!(type_id);
+                }
+                entry
+            })
+            .collect();
+    }
+    api_declaration(statement, module_name, module_id, index)
+        .into_iter()
+        .collect()
 }
 
 fn api_declaration(
@@ -547,11 +627,18 @@ impl DocIndex {
         }
         let imports = statements
             .iter()
-            .filter_map(|statement| match &statement.kind {
-                StmtKind::Import { path, alias } => {
-                    Some((path.clone(), alias.clone(), statement.public))
-                }
-                _ => None,
+            .filter_map(|statement| {
+                statement
+                    .namespace_import()
+                    .map(|(path, alias)| (path.to_owned(), alias.to_owned(), statement.public))
+            })
+            .collect::<Vec<_>>();
+        let member_imports = statements
+            .iter()
+            .filter_map(|statement| {
+                statement
+                    .import_members()
+                    .map(|(path, members)| (path.to_owned(), members, statement.public))
             })
             .collect::<Vec<_>>();
         self.modules.insert(
@@ -567,6 +654,41 @@ impl DocIndex {
             module.imports.insert(alias.clone(), target);
             if public {
                 module.public_imports.insert(alias);
+            }
+        }
+        for (requested, members, public) in member_imports {
+            let target = self.load_import(&requested, directory)?;
+            let target_info = self.modules.get(&target).cloned();
+            let module = self
+                .modules
+                .get_mut(&module_id)
+                .expect("module inserted before imports are loaded");
+            if let Some(target_mod) = target_info {
+                for member in members {
+                    if target_mod.public_types.contains(&member.name)
+                        && let Some(type_id) = target_mod.local_types.get(&member.name)
+                    {
+                        module
+                            .local_types
+                            .insert(member.alias.clone(), type_id.clone());
+                        if public {
+                            module.public_types.insert(member.alias.clone());
+                        }
+                    }
+                    if target_mod.public_imports.contains(&member.name)
+                        && let Some(nested) = target_mod.imports.get(&member.name)
+                    {
+                        module.imports.insert(member.alias.clone(), nested.clone());
+                        if public {
+                            module.public_imports.insert(member.alias.clone());
+                        }
+                    }
+                    if public && let Some(kind) = target_mod.public_symbols.get(&member.name) {
+                        module
+                            .public_symbols
+                            .insert(member.alias.clone(), kind.clone());
+                    }
+                }
             }
         }
         Ok(())
@@ -690,6 +812,7 @@ impl DocIndex {
             });
             if let Some(type_id) = module.local_types.get(name) {
                 export["type_id"] = json!(type_id);
+                export["original_module"] = json!(&type_id.module);
                 export["qualified_name"] = json!(type_id.qualified_name());
             }
             exports.push(export);
@@ -1096,9 +1219,25 @@ fn render_declaration(output: &mut String, statement: &Stmt, context: &TypeLinks
             output.push('\n');
         }
         StmtKind::Import { path, alias } => {
-            heading(output, "模块", alias, statement, context);
-            output.push_str(&format!("```yanxu\n公 引「{path}」为 {alias}；\n```\n\n"));
-            output.push_str(&format!("原始模块：{}\n\n", context.render_module(alias)));
+            if let Some((_, members)) = statement.import_members() {
+                for member in members {
+                    heading(output, "重导", &member.alias, statement, context);
+                    let clause = if member.name == member.alias {
+                        member.name.clone()
+                    } else {
+                        format!("{} 为 {}", member.name, member.alias)
+                    };
+                    output.push_str(&format!("```yanxu\n公 引「{path}」取 {clause}；\n```\n\n"));
+                    output.push_str(&format!(
+                        "目标：{}\n\n",
+                        context.render_reexport_summary(&member.alias, &member.name, path)
+                    ));
+                }
+            } else {
+                heading(output, "模块", alias, statement, context);
+                output.push_str(&format!("```yanxu\n公 引「{path}」为 {alias}；\n```\n\n"));
+                output.push_str(&format!("原始模块：{}\n\n", context.render_module(alias)));
+            }
         }
         _ => {}
     }
@@ -1205,7 +1344,7 @@ fn declaration_name(statement: &Stmt) -> Option<&str> {
         | StmtKind::Function { name, .. }
         | StmtKind::Class { name, .. }
         | StmtKind::Protocol { name, .. } => Some(name),
-        StmtKind::Import { alias, .. } => Some(alias),
+        StmtKind::Import { .. } => statement.namespace_import().map(|(_, alias)| alias),
         _ => None,
     }
 }
@@ -1360,6 +1499,25 @@ impl<'a> TypeLinks<'a> {
         } else {
             format!("`{path}`")
         }
+    }
+
+    fn render_reexport_summary(&self, alias: &str, source_name: &str, path: &str) -> String {
+        if let (Some(index), Some(module_id)) = (self.index, self.module_id.as_ref()) {
+            if let Some(type_id) = index
+                .modules
+                .get(module_id)
+                .and_then(|module| module.local_types.get(alias))
+            {
+                if let Some(anchor) = index.type_anchor(type_id) {
+                    return format!("[`{}`](#{anchor})", type_id.qualified_name());
+                }
+                return format!("`{}`", type_id.qualified_name());
+            }
+            if index.imported_module(module_id, alias).is_some() {
+                return self.render_module(alias);
+            }
+        }
+        format!("`{path}`.`{source_name}`")
     }
 }
 

@@ -1527,11 +1527,41 @@ impl Interpreter {
                 Ok(Control::Continue(protocol))
             }
             StmtKind::Import { path, alias } => {
-                let module = self.load_module(path)?;
-                let value = Value::Module(module);
-                env.borrow_mut()
-                    .define_unchecked(alias.clone(), value.clone(), false);
-                Ok(Control::Continue(value))
+                if let Some((_, members)) = statement.import_members() {
+                    let module = self.load_module(path)?;
+                    let mut last_value = Value::Nil;
+                    for member in members {
+                        if !module.exports.contains(&member.name) {
+                            return Err(RuntimeError::new(format!(
+                                "模块“{}”未导出“{}”",
+                                module.name, member.name
+                            )));
+                        }
+                        let value = module
+                            .environment
+                            .borrow()
+                            .get_local(&member.name)
+                            .ok_or_else(|| {
+                                RuntimeError::new(format!(
+                                    "模块“{}”未导出“{}”",
+                                    module.name, member.name
+                                ))
+                            })?;
+                        env.borrow_mut().define_unchecked(
+                            member.alias.clone(),
+                            value.clone(),
+                            false,
+                        );
+                        last_value = value;
+                    }
+                    Ok(Control::Continue(last_value))
+                } else {
+                    let module = self.load_module(path)?;
+                    let value = Value::Module(module);
+                    env.borrow_mut()
+                        .define_unchecked(alias.clone(), value.clone(), false);
+                    Ok(Control::Continue(value))
+                }
             }
             StmtKind::Try {
                 try_branch,
@@ -3098,22 +3128,30 @@ impl Interpreter {
             .and_then(|name| name.to_str())
             .unwrap_or("无名")
             .to_owned();
-        let exports = statements
-            .iter()
-            .filter_map(|statement| {
-                if !statement.public {
-                    return None;
+        let mut exports = HashSet::new();
+        for statement in statements {
+            if !statement.public {
+                continue;
+            }
+            match &statement.kind {
+                StmtKind::Let { name, .. }
+                | StmtKind::Function { name, .. }
+                | StmtKind::Class { name, .. }
+                | StmtKind::Protocol { name, .. } => {
+                    exports.insert(name.clone());
                 }
-                match &statement.kind {
-                    StmtKind::Let { name, .. }
-                    | StmtKind::Function { name, .. }
-                    | StmtKind::Class { name, .. }
-                    | StmtKind::Protocol { name, .. }
-                    | StmtKind::Import { alias: name, .. } => Some(name.clone()),
-                    _ => None,
+                StmtKind::Import { alias: name, .. } => {
+                    if let Some((_, members)) = statement.import_members() {
+                        for member in members {
+                            exports.insert(member.alias);
+                        }
+                    } else {
+                        exports.insert(name.clone());
+                    }
                 }
-            })
-            .collect();
+                _ => {}
+            }
+        }
         Ok(Rc::new(YanxuModule {
             name,
             module_id,
@@ -3135,7 +3173,13 @@ fn statement_name(statement: &StmtKind) -> &'static str {
         StmtKind::Function { .. } => "法声明",
         StmtKind::Class { .. } => "类声明",
         StmtKind::Protocol { .. } => "协声明",
-        StmtKind::Import { .. } => "引模块",
+        StmtKind::Import { alias, .. } => {
+            if crate::ast::is_member_import_alias(alias) {
+                "引成员"
+            } else {
+                "引模块"
+            }
+        }
         StmtKind::Try { .. } => "尝试",
         StmtKind::Throw(_) => "抛误",
         StmtKind::Return(_) => "归值",

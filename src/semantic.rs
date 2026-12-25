@@ -372,17 +372,40 @@ impl Builder<'_> {
                     }
                     self.statements(methods, Scope::document(), depth + 1, Some(name), true);
                 }
-                StmtKind::Import { alias, path } => self.add(
-                    alias,
-                    SymbolKind::Module,
-                    &statement.span,
-                    scope,
-                    depth,
-                    "模块".into(),
-                    format!("引「{path}」为 {alias}"),
-                    container,
-                    false,
-                ),
+                StmtKind::Import { alias, path } => {
+                    if let Some((_, members)) = statement.import_members() {
+                        for member in members {
+                            let detail = if member.alias == member.name {
+                                format!("引「{path}」取 {}", member.name)
+                            } else {
+                                format!("引「{path}」取 {} 为 {}", member.name, member.alias)
+                            };
+                            self.add(
+                                &member.alias,
+                                SymbolKind::Constant,
+                                &member.span,
+                                scope,
+                                depth,
+                                "导入成员".into(),
+                                detail,
+                                container,
+                                false,
+                            );
+                        }
+                    } else {
+                        self.add(
+                            alias,
+                            SymbolKind::Module,
+                            &statement.span,
+                            scope,
+                            depth,
+                            "模块".into(),
+                            format!("引「{path}」为 {alias}"),
+                            container,
+                            false,
+                        );
+                    }
+                }
                 StmtKind::If {
                     then_branch,
                     else_branch,

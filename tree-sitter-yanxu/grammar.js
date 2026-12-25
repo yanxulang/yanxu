@@ -5,13 +5,13 @@ module.exports = grammar({
   word: $ => $.identifier,
 
   rules: {
-    source_file: $ => repeat(choice($._statement, $.public_import_statement)),
+    source_file: $ => repeat(choice($._statement, $.public_import_statement, $.public_member_import_statement)),
 
     comment: _ => token(choice(seq('#', /.*/), seq('//', /.*/))),
 
     _statement: $ => choice(
       $.declaration, $.function_declaration, $.class_declaration, $.protocol_declaration, $.assignment,
-      $.print_statement, $.return_statement, $.import_statement, $.if_statement,
+      $.print_statement, $.return_statement, $.import_statement, $.member_import_statement, $.if_statement,
       $.while_statement, $.for_statement, $.try_statement, $.throw_statement,
       $.expression_statement
     ),
@@ -23,6 +23,12 @@ module.exports = grammar({
     return_statement: $ => seq('归', optional($.expression), '；'),
     import_statement: $ => seq('引', $.string, choice('为', '作'), $.identifier, '；'),
     public_import_statement: $ => seq('公', '引', $.string, choice('为', '作'), $.identifier, '；'),
+    import_member: $ => seq(
+      field('name', $.identifier),
+      optional(seq(choice('为', '作'), field('alias', $.identifier)))
+    ),
+    member_import_statement: $ => seq('引', $.string, '取', commaSep1($.import_member), '；'),
+    public_member_import_statement: $ => seq('公', '引', $.string, '取', commaSep1($.import_member), '；'),
     function_declaration: $ => seq(optional('公'), optional('异'), '法', field('name', $.identifier), '（',
       optional(commaSep1($.parameter)), '）', optional($.type_annotation), '则',
       repeat($._statement), '终'),

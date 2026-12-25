@@ -415,6 +415,69 @@ fn reviewed_patch_changes_require_exact_paths_and_values() {
 }
 
 #[test]
+fn tree_sitter_node_type_additions_require_minor_and_removals_require_major() {
+    let baseline = normalized(json!({
+        "language": {
+            "tree_sitter_nodes": [
+                {
+                    "type": "source_file",
+                    "named": true,
+                    "children": {
+                        "multiple": true,
+                        "required": false,
+                        "types": [
+                            { "type": "import_statement", "named": true }
+                        ]
+                    }
+                }
+            ]
+        }
+    }));
+    let additive = normalized(json!({
+        "language": {
+            "tree_sitter_nodes": [
+                {
+                    "type": "source_file",
+                    "named": true,
+                    "children": {
+                        "multiple": true,
+                        "required": false,
+                        "types": [
+                            { "type": "import_statement", "named": true },
+                            { "type": "member_import_statement", "named": true }
+                        ]
+                    }
+                },
+                {
+                    "type": "member_import_statement",
+                    "named": true
+                }
+            ]
+        }
+    }));
+    let (bump, _) = classify(&baseline, &additive);
+    assert_eq!(bump, RequiredBump::Minor);
+
+    let removed = normalized(json!({
+        "language": {
+            "tree_sitter_nodes": [
+                {
+                    "type": "source_file",
+                    "named": true,
+                    "children": {
+                        "multiple": true,
+                        "required": false,
+                        "types": []
+                    }
+                }
+            ]
+        }
+    }));
+    let (bump, _) = classify(&baseline, &removed);
+    assert_eq!(bump, RequiredBump::Major);
+}
+
+#[test]
 fn nested_public_rust_addition_requires_minor() {
     let baseline = fixture_sources(&[
         ("src/lib.rs", "pub mod api;\n"),
@@ -2333,7 +2396,7 @@ fn array_identity(value: &Value) -> Option<String> {
         Value::Number(value) => Some(format!("number:{value}")),
         Value::Null => Some("null".into()),
         Value::Object(object) => {
-            let mut parts = ["name", "value", "$id", "schema"]
+            let mut parts = ["name", "value", "$id", "schema", "named"]
                 .into_iter()
                 .filter_map(|key| {
                     object

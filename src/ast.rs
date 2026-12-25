@@ -311,3 +311,81 @@ pub enum StmtKind {
     Throw(Expr),
     Return(Option<Expr>),
 }
+
+const IMPORT_MEMBERS_PREFIX: &str = "\u{0000}取\u{0000}";
+const IMPORT_MEMBER_SEP: char = '\u{001e}';
+const IMPORT_FIELD_SEP: char = '\u{001f}';
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportMember {
+    pub name: String,
+    pub alias: String,
+    pub span: Span,
+}
+
+impl StmtKind {
+    /// 构造具名成员导入语句（`[公] 引「路径」取 成员...；`），保持 1.x `StmtKind` 枚举变体不变。
+    pub fn import_members(path: String, members: &[ImportMember]) -> Self {
+        let mut encoded = String::from(IMPORT_MEMBERS_PREFIX);
+        for (index, member) in members.iter().enumerate() {
+            if index > 0 {
+                encoded.push(IMPORT_MEMBER_SEP);
+            }
+            encoded.push_str(&member.name);
+            encoded.push(IMPORT_FIELD_SEP);
+            encoded.push_str(&member.alias);
+            encoded.push(IMPORT_FIELD_SEP);
+            encoded.push_str(&format!(
+                "{}:{}:{}:{}",
+                member.span.line, member.span.column, member.span.end_line, member.span.end_column
+            ));
+        }
+        Self::Import {
+            path,
+            alias: encoded,
+        }
+    }
+}
+
+impl Stmt {
+    /// 若本语句为具名成员导入（`[公] 引「路径」取 ...；`），返回路径与成员列表。
+    pub fn import_members(&self) -> Option<(&str, Vec<ImportMember>)> {
+        let StmtKind::Import { path, alias } = &self.kind else {
+            return None;
+        };
+        let encoded = alias.strip_prefix(IMPORT_MEMBERS_PREFIX)?;
+        let mut members = Vec::new();
+        for entry in encoded.split(IMPORT_MEMBER_SEP) {
+            if entry.is_empty() {
+                continue;
+            }
+            let mut fields = entry.split(IMPORT_FIELD_SEP);
+            let name = fields.next()?.to_owned();
+            let member_alias = fields.next()?.to_owned();
+            let coords = fields.next()?;
+            let mut numbers = coords.split(':');
+            let line = numbers.next()?.parse().ok()?;
+            let column = numbers.next()?.parse().ok()?;
+            let end_line = numbers.next()?.parse().ok()?;
+            let end_column = numbers.next()?.parse().ok()?;
+            members.push(ImportMember {
+                name,
+                alias: member_alias,
+                span: Span::new(self.span.source.clone(), line, column, end_line, end_column),
+            });
+        }
+        Some((path.as_str(), members))
+    }
+
+    /// 若本语句为命名空间导入（`[公] 引「路径」为 别名；`），返回路径与模块别名。
+    pub fn namespace_import(&self) -> Option<(&str, &str)> {
+        let StmtKind::Import { path, alias } = &self.kind else {
+            return None;
+        };
+        (!alias.starts_with(IMPORT_MEMBERS_PREFIX)).then_some((path.as_str(), alias.as_str()))
+    }
+}
+
+pub(crate) fn is_member_import_alias(alias: &str) -> bool {
+    alias.starts_with(IMPORT_MEMBERS_PREFIX)
+}

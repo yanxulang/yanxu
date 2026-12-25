@@ -420,6 +420,7 @@ struct ModuleContext {
     module_id: ModuleId,
     local_types: BTreeMap<String, LocalType>,
     imports: BTreeMap<String, ModuleSummary>,
+    imported_symbols: BTreeMap<String, ExportedSymbol>,
 }
 
 type Scope = HashMap<String, Binding>;
@@ -591,41 +592,82 @@ impl Checker {
         source_path: Option<PathBuf>,
     ) -> ModuleSummary {
         let mut imports = BTreeMap::new();
+        let mut imported_symbols = BTreeMap::new();
+        let mut local_types: BTreeMap<String, LocalType> = BTreeMap::new();
         for statement in statements {
-            if let StmtKind::Import { alias, path } = &statement.kind
+            if let Some((path, members)) = statement.import_members() {
+                if let Some(summary) = self.load_module_summary(path, &statement.span) {
+                    for member in members {
+                        let Some(symbol) = summary.exports.get(&member.name).cloned() else {
+                            self.error(
+                                format!("模块“{}”未公开成员“{}”", summary.module_id, member.name),
+                                member.span.clone(),
+                            );
+                            continue;
+                        };
+                        match &symbol {
+                            ExportedSymbol::Class { type_id, .. }
+                            | ExportedSymbol::Protocol { type_id, .. } => {
+                                local_types.insert(
+                                    member.alias.clone(),
+                                    LocalType {
+                                        type_id: type_id.clone(),
+                                        public: statement.public,
+                                    },
+                                );
+                            }
+                            ExportedSymbol::Module {
+                                summary: nested, ..
+                            } => {
+                                imports.insert(member.alias.clone(), (**nested).clone());
+                            }
+                            ExportedSymbol::Value { .. } => {}
+                        }
+                        imported_symbols.insert(member.alias.clone(), symbol);
+                    }
+                }
+            } else if let Some((path, alias)) = statement.namespace_import()
                 && let Some(summary) = self.load_module_summary(path, &statement.span)
             {
-                imports.insert(alias.clone(), summary);
+                imports.insert(alias.to_owned(), summary);
             }
         }
-        let local_types = statements
-            .iter()
-            .filter_map(|statement| match &statement.kind {
-                StmtKind::Class { name, .. } => Some((
-                    name.clone(),
-                    LocalType {
-                        type_id: TypeId::new(module_id.clone(), name, TypeDeclarationKind::Class),
-                        public: statement.public,
-                    },
-                )),
-                StmtKind::Protocol { name, .. } => Some((
-                    name.clone(),
-                    LocalType {
-                        type_id: TypeId::new(
-                            module_id.clone(),
-                            name,
-                            TypeDeclarationKind::Protocol,
-                        ),
-                        public: statement.public,
-                    },
-                )),
-                _ => None,
-            })
-            .collect();
+        for statement in statements {
+            match &statement.kind {
+                StmtKind::Class { name, .. } => {
+                    local_types.insert(
+                        name.clone(),
+                        LocalType {
+                            type_id: TypeId::new(
+                                module_id.clone(),
+                                name,
+                                TypeDeclarationKind::Class,
+                            ),
+                            public: statement.public,
+                        },
+                    );
+                }
+                StmtKind::Protocol { name, .. } => {
+                    local_types.insert(
+                        name.clone(),
+                        LocalType {
+                            type_id: TypeId::new(
+                                module_id.clone(),
+                                name,
+                                TypeDeclarationKind::Protocol,
+                            ),
+                            public: statement.public,
+                        },
+                    );
+                }
+                _ => {}
+            }
+        }
         self.module_contexts.push(ModuleContext {
             module_id: module_id.clone(),
             local_types,
             imports,
+            imported_symbols,
         });
         self.register_object_declarations(statements);
         let module_scope = self.check_scope(statements, Scope::new(), None);
@@ -1050,7 +1092,18 @@ impl Checker {
                     );
                 }
                 StmtKind::Import { alias, .. } => {
-                    if let Some(summary) = self
+                    if let Some((_, members)) = statement.import_members() {
+                        for member in members {
+                            if let Some(symbol) = self
+                                .module_contexts
+                                .last()
+                                .and_then(|context| context.imported_symbols.get(&member.alias))
+                                .cloned()
+                            {
+                                exports.insert(member.alias, symbol);
+                            }
+                        }
+                    } else if let Some(summary) = self
                         .module_contexts
                         .last()
                         .and_then(|context| context.imports.get(alias))
@@ -1117,6 +1170,27 @@ impl Checker {
         scope
     }
 
+    fn effective_initializer(&self, class_id: &TypeId) -> Option<Vec<TypeSet>> {
+        let mut visited = BTreeSet::new();
+        let mut current = Some(class_id.clone());
+        while let Some(id) = current {
+            if !visited.insert(id.clone()) {
+                break;
+            }
+            if let Some(method) = self
+                .classes
+                .get(&id)
+                .and_then(|shape| shape.methods.get("初始化"))
+                && !method.is_static
+                && let Some(function) = &method.function
+            {
+                return Some(function.params.clone());
+            }
+            current = self.class_parents.get(&id).cloned();
+        }
+        None
+    }
+
     fn predeclare(&mut self, statements: &[Stmt], scope: &mut Scope) {
         for statement in statements {
             if let StmtKind::Protocol { name, .. } = &statement.kind {
@@ -1166,19 +1240,11 @@ impl Checker {
                         },
                     );
                 }
-                StmtKind::Class { name, methods, .. } => {
+                StmtKind::Class { name, .. } => {
                     let Some(type_id) = self.local_type_id(name) else {
                         continue;
                     };
-                    let initializer = methods.iter().find_map(|method| match &method.kind {
-                        StmtKind::Function { name, params, .. } if name == "初始化" => Some(
-                            params
-                                .iter()
-                                .map(|parameter| self.parameter_type(parameter))
-                                .collect(),
-                        ),
-                        _ => None,
-                    });
+                    let initializer = self.effective_initializer(&type_id);
                     scope.insert(
                         name.clone(),
                         Binding {
@@ -1194,14 +1260,54 @@ impl Checker {
                     );
                 }
                 StmtKind::Import { alias, .. } => {
-                    let module = self
-                        .module_contexts
-                        .last()
-                        .and_then(|context| context.imports.get(alias))
-                        .cloned();
-                    let mut imported = binding(TypeSet::named("模块"), false);
-                    imported.module = module;
-                    scope.insert(alias.clone(), imported);
+                    if let Some((_, members)) = statement.import_members() {
+                        for member in members {
+                            let Some(symbol) = self
+                                .module_contexts
+                                .last()
+                                .and_then(|context| context.imported_symbols.get(&member.alias))
+                                .cloned()
+                            else {
+                                continue;
+                            };
+                            let imported = match symbol {
+                                ExportedSymbol::Value { binding, .. } => binding,
+                                ExportedSymbol::Class {
+                                    type_id,
+                                    constructor,
+                                    ..
+                                } => Binding {
+                                    ty: TypeSet::named("类"),
+                                    mutable: false,
+                                    function: Some(constructor),
+                                    class_id: Some(type_id),
+                                    module: None,
+                                },
+                                ExportedSymbol::Protocol { .. } => Binding {
+                                    ty: TypeSet::named("协"),
+                                    mutable: false,
+                                    function: None,
+                                    class_id: None,
+                                    module: None,
+                                },
+                                ExportedSymbol::Module { summary, .. } => {
+                                    let mut b = binding(TypeSet::named("模块"), false);
+                                    b.module = Some(*summary);
+                                    b
+                                }
+                            };
+                            scope.insert(member.alias, imported);
+                        }
+                    } else {
+                        let module = self
+                            .module_contexts
+                            .last()
+                            .and_then(|context| context.imports.get(alias))
+                            .cloned();
+                        let mut imported = binding(TypeSet::named("模块"), false);
+                        imported.module = module;
+                        scope.insert(alias.clone(), imported);
+                    }
                 }
                 StmtKind::Protocol { .. } => {}
                 _ => {}
@@ -2083,6 +2189,9 @@ impl Checker {
                     span.clone(),
                 );
             }
+            if name == "初始化" {
+                continue;
+            }
             if inherited.visibility == Visibility::Public
                 && method.visibility == Visibility::Private
             {
@@ -2141,7 +2250,7 @@ impl Checker {
     }
 
     fn require(&mut self, expected: &TypeSet, actual: &TypeSet, span: &Span, subject: String) {
-        if !expected.accepts(actual) && !self.named_assignable(expected, actual) {
+        if !self.type_set_accepts(expected, actual) {
             self.error(
                 format!("{subject}应为 {expected}，实为 {actual}"),
                 span.clone(),
@@ -2149,18 +2258,83 @@ impl Checker {
         }
     }
 
-    fn named_assignable(&self, expected: &TypeSet, actual: &TypeSet) -> bool {
-        actual.variants.iter().all(|actual| {
-            let StaticType::Named(NamedType::Declared(class_id)) = actual else {
-                return false;
-            };
-            expected.variants.iter().any(|expected| {
-                let StaticType::Named(NamedType::Declared(expected_id)) = expected else {
-                    return false;
-                };
-                self.class_is_a(class_id, expected_id)
+    fn type_set_accepts(&self, expected: &TypeSet, actual: &TypeSet) -> bool {
+        expected
+            .variants
+            .iter()
+            .any(|ty| matches!(ty, StaticType::Any))
+            || actual.variants.iter().all(|actual| {
+                expected
+                    .variants
+                    .iter()
+                    .any(|expected| self.static_type_accepts(expected, actual))
             })
-        })
+    }
+
+    fn static_type_accepts(&self, expected: &StaticType, actual: &StaticType) -> bool {
+        match (expected, actual) {
+            (StaticType::Any, _) | (_, StaticType::Any) => true,
+            (StaticType::TypeVar(expected), StaticType::TypeVar(actual)) => expected == actual,
+            (StaticType::TypeVar(_), _) | (_, StaticType::TypeVar(_)) => true,
+            (
+                StaticType::Named(NamedType::Declared(expected_id)),
+                StaticType::Named(NamedType::Declared(actual_id)),
+            ) => self.class_is_a(actual_id, expected_id),
+            (StaticType::Named(expected), StaticType::Named(actual)) => expected == actual,
+            (StaticType::Named(NamedType::Builtin(name)), StaticType::List(_))
+            | (StaticType::List(_), StaticType::Named(NamedType::Builtin(name))) => name == "列",
+            (StaticType::Named(NamedType::Builtin(name)), StaticType::Tuple(_))
+            | (StaticType::Tuple(_), StaticType::Named(NamedType::Builtin(name))) => name == "元",
+            (StaticType::Named(NamedType::Builtin(name)), StaticType::Map(_, _))
+            | (StaticType::Map(_, _), StaticType::Named(NamedType::Builtin(name))) => name == "典",
+            (StaticType::Named(NamedType::Builtin(name)), StaticType::Iterator(_))
+            | (StaticType::Iterator(_), StaticType::Named(NamedType::Builtin(name))) => {
+                name == "遍器"
+            }
+            (StaticType::Named(NamedType::Builtin(name)), StaticType::Function(_, _))
+            | (StaticType::Function(_, _), StaticType::Named(NamedType::Builtin(name))) => {
+                name == "法"
+            }
+            (StaticType::Named(NamedType::Builtin(name)), StaticType::Task(_))
+            | (StaticType::Task(_), StaticType::Named(NamedType::Builtin(name))) => name == "任务",
+            (StaticType::List(expected), StaticType::List(actual)) => {
+                self.type_set_accepts(expected, actual)
+            }
+            (StaticType::Iterator(expected), StaticType::Iterator(actual)) => {
+                self.type_set_accepts(expected, actual)
+            }
+            (StaticType::Iterable(expected), actual) => iterable_element_one(actual)
+                .is_some_and(|element| self.type_set_accepts(expected, &element)),
+            (
+                StaticType::Map(expected_key, expected_value),
+                StaticType::Map(actual_key, actual_value),
+            ) => {
+                self.type_set_accepts(expected_key, actual_key)
+                    && self.type_set_accepts(expected_value, actual_value)
+            }
+            (StaticType::Tuple(expected), StaticType::Tuple(actual)) => {
+                expected.len() == actual.len()
+                    && expected
+                        .iter()
+                        .zip(actual)
+                        .all(|(expected, actual)| self.type_set_accepts(expected, actual))
+            }
+            (
+                StaticType::Function(expected_params, expected_result),
+                StaticType::Function(actual_params, actual_result),
+            ) => {
+                expected_params.len() == actual_params.len()
+                    && expected_params
+                        .iter()
+                        .zip(actual_params)
+                        .all(|(expected, actual)| self.type_set_accepts(actual, expected))
+                    && self.type_set_accepts(expected_result, actual_result)
+            }
+            (StaticType::Task(expected), StaticType::Task(actual)) => {
+                self.type_set_accepts(expected, actual)
+            }
+            _ => false,
+        }
     }
 
     fn class_is_a(&self, class_id: &TypeId, expected_id: &TypeId) -> bool {

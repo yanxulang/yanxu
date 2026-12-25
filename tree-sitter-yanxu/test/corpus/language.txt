@@ -316,3 +316,47 @@
     (print_statement
       (expression
         (identifier)))))
+
+==================
+具名成员导入与扁平重导出
+==================
+
+引「控件/按钮.yx」取 按钮，复选框 为 勾选框；
+公 引「控件/按钮.yx」取 按钮，复选框 作 主勾选框；
+类 盒子 则
+    法 取（）：数 则
+        归 1；
+    终
+终
+
+---
+
+(source_file
+  (member_import_statement
+    (string)
+    (import_member
+      name: (identifier))
+    (import_member
+      name: (identifier)
+      alias: (identifier)))
+  (public_member_import_statement
+    (string)
+    (import_member
+      name: (identifier))
+    (import_member
+      name: (identifier)
+      alias: (identifier)))
+  (class_declaration
+    name: (identifier)
+    (class_member
+      (method_declaration
+        name: (identifier)
+        (type_annotation
+          (type
+            (named_type
+              (type_path
+                (identifier)))))
+        (return_statement
+          (expression
+            (number)))))))
+

@@ -59,7 +59,11 @@ impl LintAnalyzer {
         let mut seen = HashSet::new();
         for statement in statements {
             if let StmtKind::Import { path, .. } = &statement.kind
-                && !seen.insert(path.clone())
+                && !seen.insert((
+                    path.clone(),
+                    statement.public,
+                    statement.import_members().is_some(),
+                ))
             {
                 self.warnings.push(LintWarning {
                     code: CODE_DUPLICATE_IMPORT,
