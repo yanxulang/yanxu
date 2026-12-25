@@ -367,12 +367,37 @@ impl Parser {
             TokenKind::String(path) => path,
             _ => return Err(self.error_previous("“引”之后须有文字路径")),
         };
-        if !self.matches(&TokenKind::Be) && !self.matches(&TokenKind::As) {
-            return Err(self.error_here("模块路径之后须有“为”或“作”"));
+        if self.matches(&TokenKind::Be) || self.matches(&TokenKind::As) {
+            let (alias, _) = self.identifier_token("“为”之后须有模块名")?;
+            self.end_statement()?;
+            return Ok(self.stmt(start, StmtKind::Import { path, alias }));
         }
-        let (alias, _) = self.identifier_token("“为”之后须有模块名")?;
-        self.end_statement()?;
-        Ok(self.stmt(start, StmtKind::Import { path, alias }))
+        if matches!(&self.peek().kind, TokenKind::Identifier(word) if word == "取") {
+            self.advance();
+            let mut members = Vec::new();
+            loop {
+                let (name, name_span) = self.identifier_token("“取”之后须有成员名")?;
+                let (alias, member_span) =
+                    if self.matches(&TokenKind::Be) || self.matches(&TokenKind::As) {
+                        let (alias, alias_span) =
+                            self.identifier_token("“为”或“作”之后须有成员别名")?;
+                        (alias, name_span.through(&alias_span))
+                    } else {
+                        (name.clone(), name_span)
+                    };
+                members.push(crate::ast::ImportMember {
+                    name,
+                    alias,
+                    span: member_span,
+                });
+                if !self.matches(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.end_statement()?;
+            return Ok(self.stmt(start, StmtKind::import_members(path, &members)));
+        }
+        Err(self.error_here("模块路径之后须有“为”、“作”或“取”"))
     }
 
     fn statement(&mut self) -> Result<Stmt, ParseError> {

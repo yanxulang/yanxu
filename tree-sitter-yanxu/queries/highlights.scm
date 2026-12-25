@@ -9,6 +9,12 @@
   "引" "作" "归" "试" "救" "抛"
 ] @keyword
 
+(member_import_statement
+  "取" @keyword)
+
+(public_member_import_statement
+  "取" @keyword)
+
 [
   "真" "假" "空"
 ] @constant.builtin

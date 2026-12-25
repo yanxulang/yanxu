@@ -398,12 +398,21 @@ pub fn compile_with_module_id(
     for statement in statements {
         compiler.statement(statement)?;
         if statement.public {
-            let export = match &statement.kind {
-                StmtKind::Import { alias, .. } => Some(alias.as_str()),
-                _ => declared_name(statement),
-            };
-            if let Some(name) = export {
-                compiler.chunk.exports.push(name.into());
+            match &statement.kind {
+                StmtKind::Import { alias, .. } => {
+                    if let Some((_, members)) = statement.import_members() {
+                        for member in members {
+                            compiler.chunk.exports.push(member.alias);
+                        }
+                    } else {
+                        compiler.chunk.exports.push(alias.clone());
+                    }
+                }
+                _ => {
+                    if let Some(name) = declared_name(statement) {
+                        compiler.chunk.exports.push(name.into());
+                    }
+                }
             }
         }
     }
@@ -418,6 +427,7 @@ pub fn compile_with_module_id(
 struct Compiler {
     chunk: Chunk,
     local_types: Rc<BTreeMap<String, TypeId>>,
+    import_counter: usize,
 }
 
 impl Compiler {
@@ -425,6 +435,7 @@ impl Compiler {
         Self {
             chunk: Chunk::empty(module_id),
             local_types,
+            import_counter: 0,
         }
     }
 
@@ -670,13 +681,37 @@ impl Compiler {
                 self.emit(Instruction::DefineProtocol(index), statement.span.clone());
             }
             StmtKind::Import { path, alias } => {
-                self.emit(
-                    Instruction::Import {
-                        path: path.clone(),
-                        alias: alias.clone(),
-                    },
-                    statement.span.clone(),
-                );
+                if let Some((_, members)) = statement.import_members() {
+                    let module_alias = format!("<引模块#{}>", self.import_counter);
+                    self.import_counter += 1;
+                    self.emit(
+                        Instruction::Import {
+                            path: path.clone(),
+                            alias: module_alias.clone(),
+                        },
+                        statement.span.clone(),
+                    );
+                    for member in members {
+                        self.emit(Instruction::Load(module_alias.clone()), member.span.clone());
+                        self.emit(Instruction::GetProperty(member.name), member.span.clone());
+                        self.emit(
+                            Instruction::Define {
+                                name: member.alias,
+                                mutable: false,
+                                type_ref: None,
+                            },
+                            member.span,
+                        );
+                    }
+                } else {
+                    self.emit(
+                        Instruction::Import {
+                            path: path.clone(),
+                            alias: alias.clone(),
+                        },
+                        statement.span.clone(),
+                    );
+                }
             }
             StmtKind::Try {
                 try_branch,

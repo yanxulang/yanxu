@@ -36,10 +36,10 @@ impl Resolver {
     fn scope(&mut self, statements: &[Stmt], initial: &[String]) -> Result<(), SemanticError> {
         let mut names: HashSet<String> = initial.iter().cloned().collect();
         for statement in statements {
-            if let Some((name, span)) = declared_name(statement)
-                && !names.insert(name.to_owned())
-            {
-                return Err(self.error(format!("同一作用域重复声明“{name}”"), span.clone()));
+            for (name, span) in declared_names(statement) {
+                if !names.insert(name.to_owned()) {
+                    return Err(self.error(format!("同一作用域重复声明“{name}”"), span.clone()));
+                }
             }
             self.statement(statement)?;
         }
@@ -262,14 +262,23 @@ impl Resolver {
     }
 }
 
-fn declared_name(statement: &Stmt) -> Option<(&str, &Span)> {
+fn declared_names(statement: &Stmt) -> Vec<(String, Span)> {
     match &statement.kind {
         StmtKind::Let { name, .. }
         | StmtKind::Function { name, .. }
         | StmtKind::Class { name, .. }
-        | StmtKind::Protocol { name, .. } => Some((name, &statement.span)),
-        StmtKind::Import { alias, .. } => Some((alias, &statement.span)),
-        _ => None,
+        | StmtKind::Protocol { name, .. } => vec![(name.clone(), statement.span.clone())],
+        StmtKind::Import { alias, .. } => {
+            if let Some((_, members)) = statement.import_members() {
+                members
+                    .into_iter()
+                    .map(|member| (member.alias, member.span))
+                    .collect()
+            } else {
+                vec![(alias.clone(), statement.span.clone())]
+            }
+        }
+        _ => Vec::new(),
     }
 }
 

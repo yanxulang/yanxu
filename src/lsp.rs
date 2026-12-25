@@ -453,6 +453,7 @@ struct LspModule {
     local_types: BTreeMap<String, TypeId>,
 }
 
+#[derive(Clone)]
 struct LspExport {
     symbol: Symbol,
     statement: Stmt,
@@ -516,6 +517,7 @@ fn resolve_type(
 
 struct ParsedModuleSurface {
     imports: Vec<(String, String, bool, Stmt)>,
+    member_imports: Vec<(String, Vec<crate::ast::ImportMember>, bool)>,
     exports: BTreeMap<String, LspExport>,
     local_types: BTreeMap<String, TypeId>,
     public_modules: Vec<(String, Symbol, Stmt)>,
@@ -528,14 +530,23 @@ fn parse_module_surface(
 ) -> ParsedModuleSurface {
     let imports = statements
         .iter()
-        .filter_map(|statement| match &statement.kind {
-            StmtKind::Import { path, alias } => Some((
-                path.clone(),
-                alias.clone(),
-                statement.public,
-                statement.clone(),
-            )),
-            _ => None,
+        .filter_map(|statement| {
+            statement.namespace_import().map(|(path, alias)| {
+                (
+                    path.to_owned(),
+                    alias.to_owned(),
+                    statement.public,
+                    statement.clone(),
+                )
+            })
+        })
+        .collect::<Vec<_>>();
+    let member_imports = statements
+        .iter()
+        .filter_map(|statement| {
+            statement
+                .import_members()
+                .map(|(path, members)| (path.to_owned(), members, statement.public))
         })
         .collect::<Vec<_>>();
     let mut exports = BTreeMap::new();
@@ -595,6 +606,7 @@ fn parse_module_surface(
         .collect();
     ParsedModuleSurface {
         imports,
+        member_imports,
         exports,
         local_types,
         public_modules,
@@ -1106,6 +1118,46 @@ impl LspSession {
                         target_module: Some(target),
                     },
                 );
+            }
+        }
+        for (requested, members, public) in surface.member_imports {
+            let target = match self.load_import(&requested, directory) {
+                Ok(target) => target,
+                Err(error) => {
+                    self.rollback_incomplete(&module_id, &imported);
+                    return Err(error);
+                }
+            };
+            imported.insert(target.clone());
+            self.reverse_dependencies
+                .entry(target.clone())
+                .or_default()
+                .insert(module_id.clone());
+            let target_exports = self
+                .modules
+                .get(&target)
+                .map(|m| m.exports.clone())
+                .unwrap_or_default();
+            let module = self
+                .modules
+                .get_mut(&module_id)
+                .expect("模块在链接导入前已放入缓存");
+            for member in members {
+                if let Some(exported) = target_exports.get(&member.name).cloned() {
+                    if let Some(type_id) = &exported.type_id {
+                        module
+                            .local_types
+                            .insert(member.alias.clone(), type_id.clone());
+                    }
+                    if let Some(target_mod) = &exported.target_module {
+                        module
+                            .imports
+                            .insert(member.alias.clone(), target_mod.clone());
+                    }
+                    if public {
+                        module.exports.insert(member.alias, exported);
+                    }
+                }
             }
         }
         self.dependencies.insert(module_id.clone(), imported);
@@ -2931,5 +2983,71 @@ mod tests {
             warnings.iter().all(|item| item["severity"] == 2),
             "弃用与默认 Lint 必须为非破坏性警告：{warnings:?}"
         );
+    }
+
+    #[test]
+    fn resolves_flat_member_reexport_definition_and_hover() {
+        let root = std::env::temp_dir().join(format!(
+            "yanxu-lsp-flat-reexport-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join("controls")).unwrap();
+        let button_path = root.join("controls/button.yx");
+        std::fs::write(
+            &button_path,
+            "公 类 按钮 则\n    公 域 标题：文 为 「」；\n    法 初始化（标题：文）则 置 此.标题 为 标题；终\n终\n",
+        )
+        .unwrap();
+        let facade_path = root.join("index.yx");
+        std::fs::write(
+            &facade_path,
+            "公 引「controls/button.yx」取 按钮 为 主按钮；\n",
+        )
+        .unwrap();
+        let main_path = root.join("main.yx");
+        let main_source =
+            "引「index.yx」为 界面；\n定 实：界面.主按钮 为 界面.主按钮（「确定」）；\n";
+        std::fs::write(&main_path, main_source).unwrap();
+        let canonical_uri = |path: &Path| {
+            url::Url::from_file_path(std::fs::canonicalize(path).unwrap())
+                .unwrap()
+                .to_string()
+        };
+        let main_uri = canonical_uri(&main_path);
+
+        let diags = diagnostics(main_source, &main_uri);
+        assert!(diags.is_empty(), "flat re-export diagnostics: {diags:?}");
+
+        let (line, character) = last_position(main_source, "界面.主按钮", 3);
+        let definition = semantic_response(
+            "textDocument/definition",
+            &main_uri,
+            main_source,
+            &request_for(
+                &main_uri,
+                "textDocument/definition",
+                line,
+                character,
+                "未用",
+            ),
+        );
+        assert_eq!(definition["uri"], canonical_uri(&button_path));
+        assert_eq!(definition["range"]["start"]["line"], 0);
+
+        let hover = semantic_response(
+            "textDocument/hover",
+            &main_uri,
+            main_source,
+            &request_for(&main_uri, "textDocument/hover", line, character, "未用"),
+        );
+        let hover_text = hover["contents"]["value"].as_str().unwrap();
+        assert!(hover_text.contains("完整限定名称"), "{hover_text}");
+        assert!(hover_text.contains("标题"), "{hover_text}");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

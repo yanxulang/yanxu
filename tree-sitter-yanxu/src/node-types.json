@@ -312,6 +312,10 @@
           "named": true
         },
         {
+          "type": "member_import_statement",
+          "named": true
+        },
+        {
           "type": "print_statement",
           "named": true
         },
@@ -391,6 +395,10 @@
         },
         {
           "type": "import_statement",
+          "named": true
+        },
+        {
+          "type": "member_import_statement",
           "named": true
         },
         {
@@ -507,6 +515,10 @@
           "named": true
         },
         {
+          "type": "member_import_statement",
+          "named": true
+        },
+        {
           "type": "print_statement",
           "named": true
         },
@@ -531,6 +543,32 @@
           "named": true
         }
       ]
+    }
+  },
+  {
+    "type": "import_member",
+    "named": true,
+    "fields": {
+      "alias": {
+        "multiple": false,
+        "required": false,
+        "types": [
+          {
+            "type": "identifier",
+            "named": true
+          }
+        ]
+      },
+      "name": {
+        "multiple": false,
+        "required": true,
+        "types": [
+          {
+            "type": "identifier",
+            "named": true
+          }
+        ]
+      }
     }
   },
   {
@@ -617,6 +655,25 @@
     }
   },
   {
+    "type": "member_import_statement",
+    "named": true,
+    "fields": {},
+    "children": {
+      "multiple": true,
+      "required": true,
+      "types": [
+        {
+          "type": "import_member",
+          "named": true
+        },
+        {
+          "type": "string",
+          "named": true
+        }
+      ]
+    }
+  },
+  {
     "type": "member_modifiers",
     "named": true,
     "fields": {}
@@ -670,6 +727,10 @@
         },
         {
           "type": "import_statement",
+          "named": true
+        },
+        {
+          "type": "member_import_statement",
           "named": true
         },
         {
@@ -889,6 +950,25 @@
     }
   },
   {
+    "type": "public_member_import_statement",
+    "named": true,
+    "fields": {},
+    "children": {
+      "multiple": true,
+      "required": true,
+      "types": [
+        {
+          "type": "import_member",
+          "named": true
+        },
+        {
+          "type": "string",
+          "named": true
+        }
+      ]
+    }
+  },
+  {
     "type": "return_statement",
     "named": true,
     "fields": {},
@@ -945,6 +1025,10 @@
           "named": true
         },
         {
+          "type": "member_import_statement",
+          "named": true
+        },
+        {
           "type": "print_statement",
           "named": true
         },
@@ -954,6 +1038,10 @@
         },
         {
           "type": "public_import_statement",
+          "named": true
+        },
+        {
+          "type": "public_member_import_statement",
           "named": true
         },
         {
@@ -1047,6 +1135,10 @@
         },
         {
           "type": "import_statement",
+          "named": true
+        },
+        {
+          "type": "member_import_statement",
           "named": true
         },
         {
@@ -1258,6 +1350,10 @@
           "named": true
         },
         {
+          "type": "member_import_statement",
+          "named": true
+        },
+        {
           "type": "print_statement",
           "named": true
         },
@@ -1407,6 +1503,10 @@
   },
   {
     "type": "协",
+    "named": false
+  },
+  {
+    "type": "取",
     "named": false
   },
   {
