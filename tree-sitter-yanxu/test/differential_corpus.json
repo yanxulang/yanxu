@@ -1,0 +1,70 @@
+{
+  "accept": [
+    {
+      "name": "member_import_and_public_reexport",
+      "source": "引「./模型.yx」取 用户，订单 为 业务订单；\n公 引「./控件.yx」取 按钮，复选框 作 主勾选框；\n"
+    },
+    {
+      "name": "contextual_take_identifier_in_method_and_binding",
+      "source": "类 盒子 则\n    法 取（键：文）：数 则\n        归 1；\n    终\n终\n定 取：数 为 2；\n"
+    },
+    {
+      "name": "multi_file_oop_inheritance_protocols_and_qualified_types",
+      "source": "公 引「base.yx」为 基础；\n公 类 按钮 承 基础.视图 纳 基础.可描述，协议.可点击 则\n    公 只 域 标签：文 为「确定」；\n    法 初始化（标签：文）则\n        父.初始化（标签）；\n        置 此.标签 为 标签；\n    终\n    公 法 列表（）：列<基础.视图|基础.窗口?> 则\n        归【此】；\n    终\n终\n"
+    },
+    {
+      "name": "async_await_and_function_types",
+      "source": "异 法 加载（回调：法（数）：文）：文 则\n    定 项：数 为 1 加 2 乘 3；\n    归 回调（项）；\n终\n定 任务值：任务<文> 为 加载（处理）；\n言 候 任务值；\n"
+    },
+    {
+      "name": "control_flow_containers_slices_and_error_handling",
+      "source": "定 表：典<文，列<数>> 为 {「甲」：【1，2，3】}；\n令 计：数 为 0；\n当 计 小于 3 则\n    置 计 为 计 加 1；\n终\n逐 项 于 表【「甲」】【0：2】则\n    若 项 是 数 且 项 不小于 1 则\n        言 项；\n    否则\n        抛「异常」；\n    终\n终\n试 则\n    言 表；\n救 误值 则\n    言 误值；\n终\n"
+    },
+    {
+      "name": "comments_and_ascii_quotes",
+      "source": "# 井号注释\n// 双斜杠注释\n定 路径：文 为 \"a/b.yx\"；\n定 值：理 为 非 假 或 真；\n"
+    }
+  ],
+  "reject": [
+    {
+      "name": "empty_member_import_clause",
+      "source": "引「./模型.yx」取 ；\n"
+    },
+    {
+      "name": "member_import_missing_alias_after_be",
+      "source": "引「./模型.yx」取 用户 为 ；\n"
+    },
+    {
+      "name": "import_missing_keyword_after_path",
+      "source": "引「./模型.yx」模型；\n"
+    },
+    {
+      "name": "unclosed_function_block",
+      "source": "法 测试（甲：数）：数 则\n    归 甲；\n"
+    },
+    {
+      "name": "declaration_missing_value",
+      "source": "定 甲：数 为 ；\n"
+    },
+    {
+      "name": "class_missing_then_keyword",
+      "source": "类 示例\n    公 域 值：数；\n终\n"
+    },
+    {
+      "name": "stray_else_without_if",
+      "source": "否则\n    言 1；\n终\n"
+    },
+    {
+      "name": "unclosed_string_literal",
+      "source": "定 文值：文 为 「未闭合\n"
+    },
+    {
+      "name": "protocol_field_missing_type",
+      "source": "协 可名 则\n    域 名称；\n终\n"
+    },
+    {
+      "name": "assignment_missing_be_keyword",
+      "source": "置 甲 1；\n"
+    }
+  ]
+}

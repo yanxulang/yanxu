@@ -153,6 +153,21 @@ impl fmt::Display for VmValue {
     }
 }
 
+#[cold]
+fn vm_debug_value(value: &VmValue) -> String {
+    match value {
+        VmValue::List(items) => format!("<列，{} 项>", items.borrow().len()),
+        VmValue::Tuple(items) => format!("<元，{} 项>", items.len()),
+        VmValue::Map(map) => format!("<典，{} 项>", map.borrow().entries.len()),
+        VmValue::Iterator(_) => "<遍器>".into(),
+        VmValue::Class(class) => format!("<类 {}>", class.type_id),
+        VmValue::Protocol(protocol) => format!("<协 {}>", protocol.type_id),
+        VmValue::Instance(instance) => format!("<{}之实例>", instance.borrow().class.type_id),
+        VmValue::Module(module) => format!("<模块 {}>", module.module_id),
+        value => value.to_string(),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VmError {
     pub code: &'static str,
@@ -584,6 +599,8 @@ struct CallFrame {
     return_env: Option<EnvRef>,
     charged_call_depth: bool,
     initializer_instance: Option<Rc<RefCell<VmInstance>>>,
+    debug_param_slots: u16,
+    debug_last_step: Option<(usize, usize)>,
 }
 
 struct Handler {
@@ -915,6 +932,8 @@ pub struct Vm {
     resources: crate::budget::ResourceMeter,
     native_extensions_v2: HashMap<String, Rc<native_abi_v2::NativeExtensionV2>>,
     host_state: Box<VmHostState>,
+    debug_hook: Option<Box<dyn crate::interpreter::DebugHook>>,
+    debug_defined_locals: HashSet<(usize, u16)>,
 }
 
 impl Vm {
@@ -980,6 +999,8 @@ impl Vm {
             resources: crate::budget::ResourceMeter::new(crate::budget::ExecutionBudget::default()),
             native_extensions_v2: HashMap::new(),
             host_state,
+            debug_hook: None,
+            debug_defined_locals: HashSet::new(),
         };
         for (name, arity, kind) in [
             ("时刻", 0, NativeKind::Clock),
@@ -1010,6 +1031,16 @@ impl Vm {
             vm.define_native(&globals, name, arity, kind);
         }
         vm
+    }
+
+    pub fn set_debug_hook(&mut self, hook: Box<dyn crate::interpreter::DebugHook>) {
+        self.debug_hook = Some(hook);
+        self.debug_defined_locals.clear();
+    }
+
+    pub fn clear_debug_hook(&mut self) {
+        self.debug_hook = None;
+        self.debug_defined_locals.clear();
     }
 
     pub fn output(&self) -> &[String] {
@@ -1239,6 +1270,8 @@ impl Vm {
             return_env: None,
             charged_call_depth: false,
             initializer_instance: None,
+            debug_param_slots: 0,
+            debug_last_step: None,
         });
         self.run_frames_until(target_depth)
     }
@@ -1322,6 +1355,13 @@ impl Vm {
                     &mut directory,
                 )?;
                 continue;
+            }
+
+            if self.debug_hook.is_some()
+                && !matches!(op, ExecOp::Halt | ExecOp::Nop)
+                && let Err(message) = self.notify_debug_hook(&exec, offset, &current_env)
+            {
+                return Err(error(&exec.spans[offset], message));
             }
 
             let step_result: Result<(), VmError> = match op {
@@ -1412,6 +1452,9 @@ impl Vm {
                     };
                     if let Ok(()) = check {
                         self.locals[local_base + usize::from(slot)] = value.clone();
+                        if self.debug_hook.is_some() {
+                            self.debug_defined_locals.insert((self.frames.len(), slot));
+                        }
                         last = value;
                     }
                     check
@@ -2194,6 +2237,11 @@ impl Vm {
         directory: &mut Rc<PathBuf>,
     ) -> Result<Option<VmValue>, VmError> {
         let popped = self.frames.pop().expect("active frame");
+        if self.debug_hook.is_some() {
+            let popped_depth = self.frames.len() + 1;
+            self.debug_defined_locals
+                .retain(|&(depth, _)| depth < popped_depth);
+        }
         self.stack.truncate(popped.stack_base);
         self.locals.truncate(popped.local_base);
         self.handlers.truncate(popped.handler_base);
@@ -2262,6 +2310,11 @@ impl Vm {
                 return Ok(());
             }
             let popped = self.frames.pop().expect("active frame");
+            if self.debug_hook.is_some() {
+                let popped_depth = self.frames.len() + 1;
+                self.debug_defined_locals
+                    .retain(|&(depth, _)| depth < popped_depth);
+            }
             runtime_error
                 .frames
                 .push(format!("{}（{}）", popped.name, popped.span));
@@ -2283,6 +2336,129 @@ impl Vm {
             *pending_error = caller.pending_error.take();
             *directory = caller.directory.clone();
         }
+    }
+
+    #[cold]
+    fn notify_debug_hook(
+        &mut self,
+        exec: &Rc<ExecChunk>,
+        offset: usize,
+        active_env: &EnvRef,
+    ) -> Result<(), String> {
+        let Some(span) = exec.spans.get(offset) else {
+            return Ok(());
+        };
+        if span.line == 0 || span.source.name == "<合成>" {
+            return Ok(());
+        }
+        let should_fire = match self.frames.last().and_then(|frame| frame.debug_last_step) {
+            Some((last_line, last_offset)) => span.line != last_line || offset <= last_offset,
+            None => true,
+        };
+        if !should_fire {
+            return Ok(());
+        }
+        if let Some(frame) = self.frames.last_mut() {
+            frame.debug_last_step = Some((span.line, offset));
+        }
+        let snapshot = self.vm_debug_snapshot(span, active_env);
+        let mut hook = self.debug_hook.take().expect("debug hook checked");
+        let result = hook.before_statement(&snapshot);
+        self.debug_hook = Some(hook);
+        result
+    }
+
+    #[cold]
+    fn vm_debug_snapshot(
+        &self,
+        current_span: &Span,
+        active_env: &EnvRef,
+    ) -> crate::interpreter::DebugSnapshot {
+        let total = self.frames.len();
+        let frames = self
+            .frames
+            .iter()
+            .enumerate()
+            .rev()
+            .enumerate()
+            .map(|(display_idx, (frame_idx, frame))| {
+                let is_active = frame_idx + 1 == total;
+                let frame_span = if is_active {
+                    current_span.clone()
+                } else {
+                    frame
+                        .exec_chunk
+                        .spans
+                        .get(frame.ip.saturating_sub(1))
+                        .filter(|span| span.line > 0 && span.source.name != "<合成>")
+                        .cloned()
+                        .unwrap_or_else(|| frame.span.clone())
+                };
+                let env = if is_active {
+                    active_env
+                } else {
+                    &frame.current_env
+                };
+                crate::interpreter::DebugFrame {
+                    id: display_idx + 1,
+                    name: frame.name.to_string(),
+                    span: frame_span,
+                    variables: self.vm_debug_variables(frame, frame_idx + 1, env),
+                }
+            })
+            .collect();
+        crate::interpreter::DebugSnapshot {
+            span: current_span.clone(),
+            frames,
+        }
+    }
+
+    #[cold]
+    fn vm_debug_variables(
+        &self,
+        frame: &CallFrame,
+        depth: usize,
+        environment: &EnvRef,
+    ) -> Vec<crate::interpreter::DebugVariable> {
+        let mut variables = HashMap::<String, crate::interpreter::DebugVariable>::new();
+        if frame.exec_chunk.uses_fast_slots {
+            for (slot, meta) in frame.exec_chunk.local_meta.iter().enumerate() {
+                let slot_u16 = slot as u16;
+                let is_defined = slot < usize::from(frame.debug_param_slots)
+                    || self.debug_defined_locals.contains(&(depth, slot_u16));
+                if !is_defined {
+                    continue;
+                }
+                if let Some(value) = self.locals.get(frame.local_base + slot) {
+                    variables.entry(meta.name.to_string()).or_insert_with(|| {
+                        crate::interpreter::DebugVariable {
+                            name: meta.name.to_string(),
+                            value: vm_debug_value(value),
+                            type_name: value.type_name(),
+                        }
+                    });
+                }
+            }
+        }
+        let mut current = Some(environment.clone());
+        while let Some(scope) = current {
+            let borrowed = scope.borrow();
+            for (name, &slot_idx) in &borrowed.values {
+                if let Some(binding) = borrowed.slots.get(slot_idx) {
+                    variables.entry(name.clone()).or_insert_with(|| {
+                        crate::interpreter::DebugVariable {
+                            name: name.clone(),
+                            value: vm_debug_value(&binding.value),
+                            type_name: binding.value.type_name(),
+                        }
+                    });
+                }
+            }
+            current = borrowed.parent.clone();
+        }
+        let mut list = variables.into_values().collect::<Vec<_>>();
+        list.sort_by(|left, right| left.name.cmp(&right.name));
+        list
     }
 
     fn push_closure_frame_from_stack(
@@ -2335,6 +2511,7 @@ impl Vm {
         }
 
         let new_local_base = self.locals.len();
+        let mut debug_param_slots = 0u16;
         let frame_env =
             if exec_chunk.uses_fast_slots && exec_chunk.has_this_slot == instance.is_some() {
                 let total_slots = exec_chunk.local_meta.len();
@@ -2345,6 +2522,7 @@ impl Vm {
                 self.locals.extend(self.stack.drain(callee_idx + 1..));
                 self.stack.pop(); // pop callee
                 let filled = usize::from(exec_chunk.has_this_slot) + arg_count;
+                debug_param_slots = filled.min(usize::from(u16::MAX)) as u16;
                 if total_slots > filled {
                     self.locals
                         .resize(new_local_base + total_slots, VmValue::Nil);
@@ -2405,6 +2583,8 @@ impl Vm {
             return_env: Some(closure.closure.clone()),
             charged_call_depth: true,
             initializer_instance,
+            debug_param_slots,
+            debug_last_step: None,
         });
         Ok(())
     }
@@ -3283,6 +3463,7 @@ impl Vm {
         }
 
         let exec_chunk = &func.exec_chunk;
+        let mut debug_param_slots = 0u16;
         let frame_env =
             if exec_chunk.uses_fast_slots && exec_chunk.has_this_slot == instance.is_some() {
                 let total_slots = exec_chunk.local_meta.len();
@@ -3293,6 +3474,7 @@ impl Vm {
                 let arg_count = arguments.len();
                 self.locals.extend(arguments);
                 let filled = usize::from(exec_chunk.has_this_slot) + arg_count;
+                debug_param_slots = filled.min(usize::from(u16::MAX)) as u16;
                 if total_slots > filled {
                     self.locals
                         .resize(new_local_base + total_slots, VmValue::Nil);
@@ -3352,6 +3534,8 @@ impl Vm {
             return_env: Some(closure.closure.clone()),
             charged_call_depth: true,
             initializer_instance: None,
+            debug_param_slots,
+            debug_last_step: None,
         });
         self.run_frames_until(target_depth)
     }
