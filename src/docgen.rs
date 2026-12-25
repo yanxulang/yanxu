@@ -7,7 +7,7 @@ use crate::type_model::{
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const BUILTIN_TYPES: &[(&str, &str)] = &[
     ("数", "有限浮点数"),
@@ -549,6 +549,7 @@ struct DocIndex {
     root_module: ModuleId,
     modules: BTreeMap<ModuleId, DocModule>,
     documented_modules: BTreeSet<ModuleId>,
+    package_root: Option<PathBuf>,
     trusted_package_roots: crate::package::TrustedPackageRoots,
     opened_module_roots_only: bool,
 }
@@ -561,6 +562,7 @@ impl DocIndex {
             root_module: module_id.clone(),
             modules: BTreeMap::from([(module_id, module)]),
             documented_modules: BTreeSet::new(),
+            package_root: None,
             trusted_package_roots: crate::package::TrustedPackageRoots::default(),
             opened_module_roots_only: false,
         }
@@ -620,6 +622,9 @@ impl DocIndex {
                 .authorize_module(&requested_directory, &directory)
                 .map_err(|error| error.to_string())?;
         }
+        let package_root = crate::package::discover(&directory)
+            .map_err(|error| error.to_string())?
+            .map(|manifest| fs::canonicalize(&manifest.root).unwrap_or(manifest.root));
         let root_module = module_id_for_statements(statements, module_name);
         if let Some(source) = statements.first().and_then(|statement| {
             let path = Path::new(&statement.span.source.name);
@@ -633,6 +638,7 @@ impl DocIndex {
             root_module: root_module.clone(),
             modules: BTreeMap::new(),
             documented_modules: BTreeSet::from([root_module.clone()]),
+            package_root,
             trusted_package_roots,
             opened_module_roots_only: false,
         };
@@ -654,10 +660,14 @@ impl DocIndex {
             || ModuleId::for_source("<空文档目录>"),
             |(name, statements)| module_id_for_statements(statements, name),
         );
+        let package_root = crate::package::discover(root)
+            .map_err(|error| error.to_string())?
+            .map(|manifest| fs::canonicalize(&manifest.root).unwrap_or(manifest.root));
         let mut index = Self {
             root_module,
             modules: BTreeMap::new(),
             documented_modules: BTreeSet::new(),
+            package_root,
             trusted_package_roots,
             opened_module_roots_only: true,
         };
@@ -775,12 +785,16 @@ impl DocIndex {
             let (dependency, capabilities) = if self.opened_module_roots_only {
                 crate::package::resolve_dependency_scoped_with_opened_capabilities(
                     &self.trusted_package_roots,
-                    None,
+                    self.package_root.as_deref(),
                     directory,
                     name,
                 )
             } else {
-                crate::package::resolve_dependency_scoped_with_capabilities(None, directory, name)
+                crate::package::resolve_dependency_scoped_with_capabilities(
+                    self.package_root.as_deref(),
+                    directory,
+                    name,
+                )
             }
             .map_err(|error| error.to_string())?;
             capabilities
