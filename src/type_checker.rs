@@ -1376,6 +1376,13 @@ impl Checker {
                 self.narrow_condition(condition, &mut else_scope, false);
                 self.check_scope(then_branch, then_scope, expected_return);
                 self.check_scope(else_branch, else_scope, expected_return);
+                let then_exits = branch_always_exits(then_branch);
+                let else_exits = !else_branch.is_empty() && branch_always_exits(else_branch);
+                if then_exits && !else_exits {
+                    self.narrow_condition(condition, scope, false);
+                } else if else_exits && !then_exits {
+                    self.narrow_condition(condition, scope, true);
+                }
             }
             StmtKind::While { condition, body } => {
                 self.expression(condition, scope);
@@ -2357,21 +2364,44 @@ impl Checker {
     }
 
     fn narrow_condition(&mut self, condition: &Expr, scope: &mut Scope, truthy: bool) {
-        if let ExprKind::TypeTest { value, type_ref } = &condition.kind
-            && let ExprKind::Variable(name) = &value.kind
-        {
-            let expected = self.type_set_from_ref(type_ref);
-            if let Some(binding) = scope.get_mut(name) {
-                binding.ty = if truthy {
-                    expected
-                } else {
-                    binding.ty.without(&expected)
-                };
-                binding.function = binding.ty.function();
+        match &condition.kind {
+            ExprKind::Unary {
+                operator: TokenKind::Not | TokenKind::Bang,
+                right,
+            } => {
+                self.narrow_condition(right, scope, !truthy);
             }
-            return;
+            ExprKind::Binary {
+                left,
+                operator: TokenKind::And,
+                right,
+            } if truthy => {
+                self.narrow_condition(left, scope, true);
+                self.narrow_condition(right, scope, true);
+            }
+            ExprKind::Binary {
+                left,
+                operator: TokenKind::Or,
+                right,
+            } if !truthy => {
+                self.narrow_condition(left, scope, false);
+                self.narrow_condition(right, scope, false);
+            }
+            ExprKind::TypeTest { value, type_ref } => {
+                if let ExprKind::Variable(name) = &value.kind {
+                    let expected = self.type_set_from_ref(type_ref);
+                    if let Some(binding) = scope.get_mut(name) {
+                        binding.ty = if truthy {
+                            expected
+                        } else {
+                            binding.ty.without(&expected)
+                        };
+                        binding.function = binding.ty.function();
+                    }
+                }
+            }
+            _ => narrow_value_condition(condition, scope, truthy),
         }
-        narrow_value_condition(condition, scope, truthy);
     }
 
     fn check_builtin_call(
@@ -3411,6 +3441,27 @@ fn binding(ty: TypeSet, mutable: bool) -> Binding {
         class_id: None,
         module: None,
     }
+}
+
+fn branch_always_exits(statements: &[Stmt]) -> bool {
+    statements.iter().any(|statement| match &statement.kind {
+        StmtKind::Return(_) | StmtKind::Throw(_) => true,
+        StmtKind::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            !else_branch.is_empty()
+                && branch_always_exits(then_branch)
+                && branch_always_exits(else_branch)
+        }
+        StmtKind::Try {
+            try_branch,
+            catch_branch,
+            ..
+        } => branch_always_exits(try_branch) && branch_always_exits(catch_branch),
+        _ => false,
+    })
 }
 
 fn narrow_value_condition(condition: &Expr, scope: &mut Scope, truthy: bool) {
@@ -4587,5 +4638,30 @@ mod tests {
         assert_eq!((hits, misses), (1, 0));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn narrows_negated_type_tests_and_guard_clause_fallthrough() {
+        let source = r#"
+            类 迁移 则
+                公 域 编号：文 为「001」；
+            终
+
+            法 收集（候：迁移?，备：文?）：列<迁移> 则
+                定 结果：列<迁移> 为【】；
+                若 非（候 是 迁移） 则
+                    抛「缺失」；
+                终
+                追加（结果，候）；
+                若 备 == 空 则
+                    归 结果；
+                终
+                定 文本：文 为 备；
+                言 文本；
+                归 结果；
+            终
+        "#;
+        let statements = crate::parse(source).unwrap();
+        check(&statements).expect("guard-clause and negated narrowing should succeed");
     }
 }
