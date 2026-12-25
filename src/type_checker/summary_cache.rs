@@ -346,6 +346,7 @@ impl CachedBinding {
     fn to_binding(&self) -> Binding {
         Binding {
             ty: self.ty.to_type_set(),
+            declared_ty: None,
             mutable: self.mutable,
             function: self.function.as_ref().map(CachedFunctionType::to_function),
             class_id: self.class_id.clone(),
