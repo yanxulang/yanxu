@@ -237,8 +237,12 @@ fn multi_file_oop_flat_facade_custom_and_inherited_initializers_match_all_engine
     let md =
         docgen::markdown_in_directory("索引", &facade_stmts, facade.parent().unwrap()).unwrap();
     assert!(
-        md.contains("`经典按钮`"),
-        "markdown missing alias re-export:\n{md}"
+        md.contains("## 类 `经典按钮`"),
+        "markdown missing inlined alias class:\n{md}"
+    );
+    assert!(
+        md.contains("### 法 `渲染`"),
+        "markdown missing inlined class methods:\n{md}"
     );
     assert!(
         md.contains("`图标按钮`"),
@@ -254,9 +258,16 @@ fn multi_file_oop_flat_facade_custom_and_inherited_initializers_match_all_engine
         .iter()
         .find(|d| d["name"] == "经典按钮")
         .expect("classic button re-export in manifest");
-    assert_eq!(classic["kind"], "reexport");
+    assert_eq!(classic["kind"], "class");
     assert_eq!(classic["declaration_kind"], "class");
+    assert_eq!(classic["reexported"], true);
     assert_eq!(classic["source_name"], "按钮");
+    assert!(
+        classic["methods"]
+            .as_array()
+            .is_some_and(|methods| methods.iter().any(|m| m["name"] == "渲染")),
+        "re-exported class missing methods in manifest: {classic}"
+    );
     assert!(classic["type_id"].is_object());
     assert_ne!(classic["original_module"], classic["owner_module"]);
 

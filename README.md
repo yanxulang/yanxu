@@ -4,7 +4,7 @@
 [![Release](https://img.shields.io/github/v/release/YanXuLang/yanxu?include_prereleases)](https://github.com/YanXuLang/yanxu/releases)
 [![License](https://img.shields.io/badge/license-MIT-c43b2f)](LICENSE)
 
-言序是一门面向现代软件工程的中文编程语言。它使用中文关键字、标识符与诊断信息，同时提供静态检查、模块与包、结构化错误、字节码虚拟机、自包含应用和可嵌入运行时。1.2.0 在保持 1.x 向后兼容与无标注动态代码兼容的前提下，统一内建类型变量与 LSP 签名单一真源，补齐稳定诊断编号与诊断 JSON Schema，并支持项目级 `yanxu 查` 与非破坏性默认 Lint。1.1.21 交付的语言服务模块图复用与 1.1.20 安全边界继续有效。
+言序是一门面向现代软件工程的中文编程语言。它使用中文关键字、标识符与诊断信息，同时提供静态检查、模块与包、结构化错误、字节码虚拟机、自包含应用和可嵌入运行时。1.2.1 在保持 1.x 向后兼容的前提下新增多文件具名导入与扁平重导出（`[公] 引「路径」取 成员；`）、修复跨文件子类构造器与容器/可空类型多态检查，并在 `yanxu 文` 单文件与 JSON API 清单中透明展开重导出类/协议文档；同时延续 1.2.0 的内建类型变量、稳定诊断编号、项目级 `yanxu 查`、非破坏性默认 Lint、字节码 VM 性能优化与跨进程增量类型缓存。
 
 - [官方网站](https://yanxu.dev/)
 - [语言文档](https://docs.yanxu.dev/)
