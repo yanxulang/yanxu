@@ -64,7 +64,7 @@ path = "src/runtime_main.rs"
 strip = "symbols"
 
 [dependencies]
-base64 = "0.22"
+base64 = "0.23"
 flate2 = "1"
 getrandom = "0.2"
 hmac = "0.12"
