@@ -234,6 +234,117 @@ pub fn remove_path(path: &Path, recursive: bool) -> Result<(), String> {
     Err(format!("不可删除特殊文件“{}”", path.display()))
 }
 
+const FILE_SNAPSHOT_MAX_ENTRIES: usize = 100_000;
+const FILE_SNAPSHOT_MAX_DEPTH: usize = 64;
+
+pub(crate) struct FileSnapshotDiff {
+    pub changed: bool,
+    pub snapshot: std::collections::BTreeMap<String, String>,
+    pub added: Vec<String>,
+    pub modified: Vec<String>,
+    pub removed: Vec<String>,
+}
+
+fn file_fingerprint(metadata: &std::fs::Metadata) -> String {
+    let modified_nanos = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |duration| duration.as_nanos());
+    format!("{}:{modified_nanos}", metadata.len())
+}
+
+fn collect_snapshot_entry(
+    path: &Path,
+    depth: usize,
+    permissions: &crate::permissions::PermissionSet,
+    out: &mut std::collections::BTreeMap<String, String>,
+) -> Result<(), String> {
+    if depth > FILE_SNAPSHOT_MAX_DEPTH {
+        return Err(format!(
+            "文件快照目录深度超过上限 {FILE_SNAPSHOT_MAX_DEPTH}"
+        ));
+    }
+    permissions
+        .check_file(path)
+        .map_err(|error| error.to_string())?;
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("不能取得“{}”状态：{error}", path.display())),
+    };
+    if metadata.file_type().is_symlink() {
+        return Ok(());
+    }
+    if metadata.is_file() {
+        if out.len() >= FILE_SNAPSHOT_MAX_ENTRIES {
+            return Err(format!(
+                "文件快照条目数超过上限 {FILE_SNAPSHOT_MAX_ENTRIES}"
+            ));
+        }
+        let key = path_normalize(&path.to_string_lossy()).replace('\\', "/");
+        out.insert(key, file_fingerprint(&metadata));
+        return Ok(());
+    }
+    if metadata.is_dir() {
+        let mut children: Vec<PathBuf> = std::fs::read_dir(path)
+            .map_err(|error| format!("不能读取目录“{}”：{error}", path.display()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("不能遍历目录“{}”：{error}", path.display()))?
+            .into_iter()
+            .filter(|entry| entry.file_name() != ".git")
+            .map(|entry| entry.path())
+            .collect();
+        children.sort();
+        for child in children {
+            collect_snapshot_entry(&child, depth + 1, permissions, out)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn file_snapshot(
+    roots: &[PathBuf],
+    permissions: &crate::permissions::PermissionSet,
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let mut snapshot = std::collections::BTreeMap::new();
+    for root in roots {
+        collect_snapshot_entry(root, 0, permissions, &mut snapshot)?;
+    }
+    Ok(snapshot)
+}
+
+pub(crate) fn file_detect_changes(
+    roots: &[PathBuf],
+    previous: &std::collections::BTreeMap<String, String>,
+    permissions: &crate::permissions::PermissionSet,
+) -> Result<FileSnapshotDiff, String> {
+    let snapshot = file_snapshot(roots, permissions)?;
+    let mut added = Vec::new();
+    let mut modified = Vec::new();
+    let mut removed = Vec::new();
+    for (path, fingerprint) in &snapshot {
+        match previous.get(path) {
+            None => added.push(path.clone()),
+            Some(old) if old != fingerprint => modified.push(path.clone()),
+            Some(_) => {}
+        }
+    }
+    for path in previous.keys() {
+        if !snapshot.contains_key(path) {
+            removed.push(path.clone());
+        }
+    }
+    let changed = !added.is_empty() || !modified.is_empty() || !removed.is_empty();
+    Ok(FileSnapshotDiff {
+        changed,
+        snapshot,
+        added,
+        modified,
+        removed,
+    })
+}
+
 pub fn sha256(text: &str) -> String {
     let digest = Sha256::digest(text.as_bytes());
     digest.iter().map(|byte| format!("{byte:02x}")).collect()

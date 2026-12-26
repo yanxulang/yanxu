@@ -182,12 +182,25 @@ impl Default for WindowConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuildConfig {
     pub target: String,
+    max_steps: Option<u64>,
+}
+
+impl BuildConfig {
+    pub fn max_steps(&self) -> Option<u64> {
+        self.max_steps
+    }
+
+    pub fn with_max_steps(mut self, max_steps: Option<u64>) -> Self {
+        self.max_steps = max_steps;
+        self
+    }
 }
 
 impl Default for BuildConfig {
     fn default() -> Self {
         Self {
             target: "字节码".into(),
+            max_steps: None,
         }
     }
 }
@@ -2414,11 +2427,35 @@ fn parse(text: &str, path: PathBuf, root: PathBuf) -> Result<Manifest, ManifestE
         })
         .collect::<Result<Vec<_>, ManifestError>>()?;
 
+    let build_table = table_alias(&document, &["构建", "build"]);
+    let max_steps = match build_table
+        .and_then(|table| table.get("最大步数").or_else(|| table.get("max_steps")))
+    {
+        None => None,
+        Some(toml::Value::Integer(0)) => Some(u64::MAX),
+        Some(toml::Value::Integer(value)) if *value > 0 => Some(*value as u64),
+        Some(toml::Value::String(text))
+            if matches!(
+                text.trim().to_ascii_lowercase().as_str(),
+                "unlimited" | "无限"
+            ) =>
+        {
+            Some(u64::MAX)
+        }
+        Some(_) => {
+            return Err(manifest_error(
+                &path,
+                None,
+                "构建配置“最大步数”须为非负整数（0 表示无上限）或“无限”",
+            ));
+        }
+    };
     let build = BuildConfig {
-        target: table_alias(&document, &["构建", "build"])
+        target: build_table
             .and_then(|table| string_alias(table, &["目标", "target"]))
             .unwrap_or("字节码")
             .to_owned(),
+        max_steps,
     };
     if !matches!(build.target.as_str(), "字节码" | "bytecode") {
         return Err(manifest_error(
@@ -2448,8 +2485,12 @@ fn parse(text: &str, path: PathBuf, root: PathBuf) -> Result<Manifest, ManifestE
     let mut permissions = crate::permissions::PermissionSet::sandboxed();
     if let Some(table) = table_alias(&document, &["权限", "permissions"]) {
         for permission_path in array_alias(table, &["文件", "file"]).unwrap_or_default() {
-            let permission_path = manifest_relative_path(permission_path, &path, "权限文件")?;
-            permissions = permissions.allow_file(root.join(permission_path));
+            if matches!(permission_path.trim(), "*" | "任意") {
+                permissions = permissions.allow_all_files();
+            } else {
+                let permission_path = manifest_relative_path(permission_path, &path, "权限文件")?;
+                permissions = permissions.allow_file(root.join(permission_path));
+            }
         }
         for host in array_alias(table, &["网络", "network"]).unwrap_or_default() {
             permissions = permissions.allow_network(host);

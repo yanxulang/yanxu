@@ -61,8 +61,16 @@ pub struct ApplicationArchive {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub licenses: BTreeMap<String, String>,
     pub permissions: PermissionSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_steps: Option<u64>,
     pub lock_checksum: Option<String>,
     pub content_checksum: String,
+}
+
+impl ApplicationArchive {
+    pub fn max_steps(&self) -> Option<u64> {
+        self.max_steps
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,18 +166,22 @@ pub struct PermissionSummary {
 
 impl PermissionSummary {
     fn from_permissions(permissions: &PermissionSet, root: &Path) -> Self {
+        let mut files: Vec<String> = permissions
+            .file_roots()
+            .iter()
+            .map(|path| {
+                path.strip_prefix(root)
+                    .unwrap_or(path)
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        if !permissions.is_unrestricted() && permissions.all_files_allowed() {
+            files.push("*".into());
+        }
         Self {
             unrestricted: permissions.is_unrestricted(),
-            files: permissions
-                .file_roots()
-                .iter()
-                .map(|path| {
-                    path.strip_prefix(root)
-                        .unwrap_or(path)
-                        .to_string_lossy()
-                        .replace('\\', "/")
-                })
-                .collect(),
+            files,
             network: permissions.network_hosts().map(str::to_owned).collect(),
             local_network: permissions.local_network_allowed(),
             tcp_listen: permissions.tcp_listen_hosts().map(str::to_owned).collect(),
@@ -196,7 +208,11 @@ impl PermissionSummary {
         }
         let mut permissions = PermissionSet::sandboxed();
         for path in &self.files {
-            permissions = permissions.allow_file(root.join(path));
+            if path == "*" {
+                permissions = permissions.allow_all_files();
+            } else {
+                permissions = permissions.allow_file(root.join(path));
+            }
         }
         for host in &self.network {
             permissions = permissions.allow_network(host);
@@ -364,6 +380,7 @@ pub fn compile_application(
                         version: manifest.version.to_string(),
                     },
                     summary,
+                    manifest.build.max_steps(),
                     Some(graph),
                     Some(capabilities),
                     resources,
@@ -398,6 +415,7 @@ pub fn compile_application(
         PermissionSummary::from_permissions(&PermissionSet::unrestricted(), Path::new(".")),
         None,
         None,
+        None,
         BTreeMap::new(),
         BTreeMap::new(),
         None,
@@ -414,6 +432,7 @@ fn compile_resolved_application(
     package_root: Option<PathBuf>,
     package_info: ApplicationPackage,
     permissions: PermissionSummary,
+    max_steps: Option<u64>,
     graph: Option<ResolutionGraph>,
     resolution_capabilities: Option<package::ResolutionCapabilities>,
     resources: BTreeMap<String, ApplicationResource>,
@@ -472,6 +491,7 @@ fn compile_resolved_application(
         application,
         licenses,
         permissions,
+        max_steps,
         lock_checksum,
         content_checksum: String::new(),
     };

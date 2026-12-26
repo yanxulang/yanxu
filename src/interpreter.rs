@@ -31,6 +31,7 @@ enum NativeKind {
     Filter,
     Fold,
     Sort,
+    SortBy,
     Reverse,
     Contains,
     Find,
@@ -52,6 +53,8 @@ enum GuardedNative {
     ReadDirectory,
     CreateDirectory,
     RemovePath,
+    FileSnapshot,
+    FileDetectChanges,
     HttpGet,
     HttpPost,
     HttpRequest,
@@ -951,6 +954,7 @@ impl Interpreter {
         define_intrinsic(&globals, "筛选", 2, NativeKind::Filter);
         define_intrinsic(&globals, "折叠", 3, NativeKind::Fold);
         define_intrinsic(&globals, "排序", 1, NativeKind::Sort);
+        define_intrinsic(&globals, "按排序", 2, NativeKind::SortBy);
         define_intrinsic(&globals, "反转", 1, NativeKind::Reverse);
         define_intrinsic(&globals, "包含", 2, NativeKind::Contains);
         define_intrinsic(&globals, "寻找", 2, NativeKind::Find);
@@ -1944,6 +1948,19 @@ impl Interpreter {
                 values.sort_by(compare_values_for_sort);
                 Ok(Value::List(Rc::new(RefCell::new(values))))
             }
+            NativeKind::SortBy => {
+                ensure_callable(&arguments[1], "按排序之法")?;
+                let iterator = self.make_iterator(arguments[0].clone())?;
+                let values = self.collect_iterator(&iterator)?;
+                let mut keyed = Vec::with_capacity(values.len());
+                for item in values {
+                    let key = self.call(arguments[1].clone(), vec![item.clone()])?;
+                    keyed.push((key, item));
+                }
+                keyed.sort_by(|(left, _), (right, _)| compare_values_for_sort(left, right));
+                let sorted = keyed.into_iter().map(|(_, item)| item).collect();
+                Ok(Value::List(Rc::new(RefCell::new(sorted))))
+            }
             NativeKind::Reverse => {
                 let iterator = self.make_iterator(arguments[0].clone())?;
                 let mut values = self.collect_iterator(&iterator)?;
@@ -2079,6 +2096,50 @@ impl Interpreter {
                 )
                 .map(|()| Value::Nil)
                 .map_err(RuntimeError::new)
+            }
+            GuardedNative::FileSnapshot => {
+                let roots: Vec<PathBuf> = string_sequence_argument(arguments, 0, "文件.快照")?
+                    .into_iter()
+                    .map(PathBuf::from)
+                    .collect();
+                let snapshot = crate::stdlib::file_snapshot(&roots, &self.permissions)
+                    .map_err(RuntimeError::new)?;
+                let entries = snapshot
+                    .into_iter()
+                    .map(|(key, value)| (Value::String(key), Value::String(value)))
+                    .collect();
+                Ok(Value::Map(Rc::new(RefCell::new(YanxuMap { entries }))))
+            }
+            GuardedNative::FileDetectChanges => {
+                let roots: Vec<PathBuf> = string_sequence_argument(arguments, 0, "文件.检测变更")?
+                    .into_iter()
+                    .map(PathBuf::from)
+                    .collect();
+                let previous: std::collections::BTreeMap<String, String> =
+                    string_map_argument(arguments, 1, "文件.检测变更")?
+                        .into_iter()
+                        .collect();
+                let diff = crate::stdlib::file_detect_changes(&roots, &previous, &self.permissions)
+                    .map_err(RuntimeError::new)?;
+                let snapshot_map = Value::Map(Rc::new(RefCell::new(YanxuMap {
+                    entries: diff
+                        .snapshot
+                        .into_iter()
+                        .map(|(key, value)| (Value::String(key), Value::String(value)))
+                        .collect(),
+                })));
+                let to_list = |items: Vec<String>| {
+                    Value::List(Rc::new(RefCell::new(
+                        items.into_iter().map(Value::String).collect(),
+                    )))
+                };
+                Ok(string_key_map(vec![
+                    ("变化", Value::Bool(diff.changed)),
+                    ("快照", snapshot_map),
+                    ("新增", to_list(diff.added)),
+                    ("修改", to_list(diff.modified)),
+                    ("删除", to_list(diff.removed)),
+                ]))
             }
             GuardedNative::HttpGet => {
                 native_http_get(arguments, &self.permissions, self.resources.host_limits())
@@ -3211,6 +3272,9 @@ fn standard_module(name: &str) -> Result<Rc<YanxuModule>, RuntimeError> {
             define_export_native(&environment, &mut exports, "替换", 3, native_replace);
             define_export_native(&environment, &mut exports, "始于", 2, native_starts_with);
             define_export_native(&environment, &mut exports, "终于", 2, native_ends_with);
+            define_export_native(&environment, &mut exports, "包含", 2, native_text_contains);
+            define_export_native(&environment, &mut exports, "查找", 2, native_text_find);
+            define_export_native(&environment, &mut exports, "比较", 2, native_text_compare);
             define_export_native(&environment, &mut exports, "大写", 1, native_uppercase);
             define_export_native(&environment, &mut exports, "小写", 1, native_lowercase);
             define_export_native(&environment, &mut exports, "字符列", 1, native_characters);
@@ -3298,6 +3362,8 @@ fn standard_module(name: &str) -> Result<Rc<YanxuModule>, RuntimeError> {
                 ("状态", 1, GuardedNative::FileStatus),
                 ("创建目录", 1, GuardedNative::CreateDirectory),
                 ("删除", 2, GuardedNative::RemovePath),
+                ("快照", 1, GuardedNative::FileSnapshot),
+                ("检测变更", 2, GuardedNative::FileDetectChanges),
             ] {
                 define_export_intrinsic(
                     &environment,
@@ -4392,6 +4458,36 @@ fn native_ends_with(arguments: &[Value]) -> Result<Value, RuntimeError> {
     Ok(Value::Bool(
         string_argument(arguments, 0, "终于")?.ends_with(string_argument(arguments, 1, "终于")?),
     ))
+}
+
+fn native_text_contains(arguments: &[Value]) -> Result<Value, RuntimeError> {
+    Ok(Value::Bool(
+        string_argument(arguments, 0, "文字.包含")?.contains(string_argument(
+            arguments,
+            1,
+            "文字.包含",
+        )?),
+    ))
+}
+
+fn native_text_find(arguments: &[Value]) -> Result<Value, RuntimeError> {
+    let haystack = string_argument(arguments, 0, "文字.查找")?;
+    let needle = string_argument(arguments, 1, "文字.查找")?;
+    Ok(match haystack.find(needle) {
+        Some(byte_index) => Value::Number(haystack[..byte_index].chars().count() as f64),
+        None => Value::Nil,
+    })
+}
+
+fn native_text_compare(arguments: &[Value]) -> Result<Value, RuntimeError> {
+    let left = string_argument(arguments, 0, "文字.比较")?;
+    let right = string_argument(arguments, 1, "文字.比较")?;
+    let order = match left.cmp(right) {
+        Ordering::Less => -1.0,
+        Ordering::Equal => 0.0,
+        Ordering::Greater => 1.0,
+    };
+    Ok(Value::Number(order))
 }
 
 fn native_uppercase(arguments: &[Value]) -> Result<Value, RuntimeError> {
@@ -5503,6 +5599,16 @@ fn compare_values_for_sort(left: &Value, right: &Value) -> Ordering {
     match (left, right) {
         (Value::Number(left), Value::Number(right)) => left.total_cmp(right),
         (Value::String(left), Value::String(right)) => left.cmp(right),
+        (Value::Bool(left), Value::Bool(right)) => left.cmp(right),
+        (Value::Tuple(left), Value::Tuple(right)) => {
+            for (l, r) in left.iter().zip(right.iter()) {
+                let order = compare_values_for_sort(l, r);
+                if order != Ordering::Equal {
+                    return order;
+                }
+            }
+            left.len().cmp(&right.len())
+        }
         (left, right) => left
             .type_name()
             .cmp(&right.type_name())

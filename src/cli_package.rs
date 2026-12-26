@@ -20,10 +20,26 @@ pub(crate) fn set_max_steps_override(max_steps: u64) {
 }
 
 pub(crate) fn parse_max_steps(raw: &str) -> Result<u64, String> {
-    match raw.trim().parse::<u64>() {
-        Ok(max_steps) if max_steps > 0 => Ok(max_steps),
-        _ => Err(format!("max_steps 须为正整数，得到“{}”", raw.trim())),
+    let trimmed = raw.trim();
+    if matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "0" | "unlimited" | "无限"
+    ) {
+        return Ok(u64::MAX);
     }
+    match trimmed.parse::<u64>() {
+        Ok(max_steps) if max_steps > 0 => Ok(max_steps),
+        _ => Err(format!("max_steps 须为正整数、0 或“无限”，得到“{trimmed}”")),
+    }
+}
+
+fn budget_for_max_steps(max_steps: u64) -> ExecutionBudget {
+    let default = ExecutionBudget::default();
+    ExecutionBudget::new(
+        max_steps,
+        default.max_call_depth,
+        default.max_collection_elements,
+    )
 }
 
 /// 命令行 --max-steps 优先，其次 YANXU_MAX_STEPS 环境变量；都未设置时返回 None。
@@ -35,14 +51,7 @@ pub(crate) fn configured_budget() -> Result<Option<ExecutionBudget>, String> {
             _ => None,
         },
     };
-    Ok(max_steps.map(|max_steps| {
-        let default = ExecutionBudget::default();
-        ExecutionBudget::new(
-            max_steps,
-            default.max_call_depth,
-            default.max_collection_elements,
-        )
-    }))
+    Ok(max_steps.map(budget_for_max_steps))
 }
 
 pub(crate) fn package_info(path: &str) -> ExitCode {
@@ -52,8 +61,18 @@ pub(crate) fn package_info(path: &str) -> ExitCode {
             println!("清单格式：{}", manifest.format_version);
             println!("根：{}", manifest.root.display());
             println!("入口：{}", manifest.entry.display());
+            if let Some(max_steps) = manifest.build.max_steps() {
+                if max_steps == u64::MAX {
+                    println!("构建最大步数：无限");
+                } else {
+                    println!("构建最大步数：{max_steps}");
+                }
+            }
             for (name, dependency) in &manifest.dependencies {
                 println!("依赖：{name} = {dependency}");
+            }
+            if manifest.permissions.all_files_allowed() && !manifest.permissions.is_unrestricted() {
+                println!("权限：文件 *（任意路径）");
             }
             for root in manifest.permissions.file_roots() {
                 println!("权限：文件 {}", root.display());
@@ -110,10 +129,15 @@ pub(crate) fn package_run(path: &str, arguments: &[String]) -> ExitCode {
         Ok(entry) => entry,
         Err(error) => return fail(error.to_string()),
     };
+    let manifest_max_steps = manifest.build.max_steps();
     let mut interpreter = Interpreter::with_permissions(manifest.permissions);
     match configured_budget() {
         Ok(Some(budget)) => interpreter.set_budget(budget),
-        Ok(None) => {}
+        Ok(None) => {
+            if let Some(max_steps) = manifest_max_steps {
+                interpreter.set_budget(budget_for_max_steps(max_steps));
+            }
+        }
         Err(message) => return fail(message),
     }
     interpreter.set_arguments(arguments.to_vec());
@@ -144,6 +168,19 @@ pub(crate) fn package_protocol_command(arguments: &[String]) -> ExitCode {
     } else {
         ExitCode::from(1)
     }
+}
+
+fn default_standalone_runtime() -> Result<PathBuf, yanxu::application::ApplicationError> {
+    let current = env::current_exe().map_err(|error| yanxu::application::ApplicationError {
+        message: format!("不能定位言序运行时：{error}"),
+    })?;
+    if let Some(parent) = current.parent() {
+        let candidate = parent.join(format!("yanxu-runtime{}", env::consts::EXE_SUFFIX));
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    Ok(current)
 }
 
 pub(crate) fn compile_command(arguments: &[String]) -> ExitCode {
@@ -184,8 +221,8 @@ pub(crate) fn compile_command(arguments: &[String]) -> ExitCode {
     if standalone && bundle {
         return fail("--standalone 与 --bundle 不能同时使用");
     }
-    if runtime.is_some() && !bundle {
-        return fail("--runtime 只可与 --bundle 一同使用");
+    if runtime.is_some() && !bundle && !standalone {
+        return fail("--runtime 只可与 --standalone 或 --bundle 一同使用");
     }
     let archive = match yanxu::application::compile_application(input, profile) {
         Ok(archive) => archive,
@@ -231,10 +268,11 @@ pub(crate) fn compile_command(arguments: &[String]) -> ExitCode {
         };
     }
     let result = if standalone {
-        env::current_exe()
-            .map_err(|error| yanxu::application::ApplicationError {
-                message: format!("不能定位言序运行时：{error}"),
-            })
+        let runtime_path = match runtime {
+            Some(explicit) => Ok(explicit),
+            None => default_standalone_runtime(),
+        };
+        runtime_path
             .and_then(|runtime| yanxu::application::write_standalone(runtime, &archive, &output))
     } else {
         yanxu::application::write_archive(&archive, &output)
@@ -308,7 +346,11 @@ pub(crate) fn run_archive(
     let mut vm = yanxu::vm::Vm::new();
     match configured_budget() {
         Ok(Some(budget)) => vm.set_budget(budget),
-        Ok(None) => {}
+        Ok(None) => {
+            if let Some(max_steps) = archive.max_steps() {
+                vm.set_budget(budget_for_max_steps(max_steps));
+            }
+        }
         Err(message) => return fail(message),
     }
     vm.set_arguments(arguments.to_vec());
