@@ -31,6 +31,7 @@ pub const PERMISSION_CAPABILITIES: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PermissionSet {
     allow_all: bool,
+    allow_all_files: bool,
     file_roots: Vec<PathBuf>,
     network_hosts: BTreeSet<String>,
     local_network: bool,
@@ -52,6 +53,7 @@ impl PermissionSet {
     pub fn unrestricted() -> Self {
         Self {
             allow_all: true,
+            allow_all_files: true,
             file_roots: Vec::new(),
             network_hosts: BTreeSet::new(),
             local_network: true,
@@ -73,6 +75,7 @@ impl PermissionSet {
     pub fn sandboxed() -> Self {
         Self {
             allow_all: false,
+            allow_all_files: false,
             file_roots: Vec::new(),
             network_hosts: BTreeSet::new(),
             local_network: false,
@@ -97,6 +100,11 @@ impl PermissionSet {
             self.file_roots.push(root);
             self.file_roots.sort();
         }
+        self
+    }
+
+    pub fn allow_all_files(mut self) -> Self {
+        self.allow_all_files = true;
         self
     }
 
@@ -181,26 +189,36 @@ impl PermissionSet {
         if requested.allow_all {
             return self.clone();
         }
+        let allow_all_files = self.allow_all_files && requested.allow_all_files;
         let mut file_roots = Vec::new();
-        for host_root in &self.file_roots {
-            for requested_root in &requested.file_roots {
-                let narrower = if host_root.starts_with(requested_root) {
-                    Some(host_root)
-                } else if requested_root.starts_with(host_root) {
-                    Some(requested_root)
-                } else {
-                    None
-                };
-                if let Some(root) = narrower
-                    && !file_roots.contains(root)
-                {
-                    file_roots.push(root.clone());
+        if allow_all_files {
+            // Both sides allow arbitrary file paths.
+        } else if self.allow_all_files {
+            file_roots = requested.file_roots.clone();
+        } else if requested.allow_all_files {
+            file_roots = self.file_roots.clone();
+        } else {
+            for host_root in &self.file_roots {
+                for requested_root in &requested.file_roots {
+                    let narrower = if host_root.starts_with(requested_root) {
+                        Some(host_root)
+                    } else if requested_root.starts_with(host_root) {
+                        Some(requested_root)
+                    } else {
+                        None
+                    };
+                    if let Some(root) = narrower
+                        && !file_roots.contains(root)
+                    {
+                        file_roots.push(root.clone());
+                    }
                 }
             }
+            file_roots.sort();
         }
-        file_roots.sort();
         Self {
             allow_all: false,
+            allow_all_files,
             file_roots,
             network_hosts: intersect_network_grants(&self.network_hosts, &requested.network_hosts),
             local_network: self.local_network && requested.local_network,
@@ -229,7 +247,7 @@ impl PermissionSet {
     }
 
     pub fn check_file(&self, path: impl AsRef<Path>) -> Result<(), PermissionError> {
-        if self.allow_all {
+        if self.allow_all || self.allow_all_files {
             return Ok(());
         }
         let requested = normalize_existing_or_lexical(path.as_ref());
@@ -445,6 +463,10 @@ impl PermissionSet {
 
     pub fn file_roots(&self) -> &[PathBuf] {
         &self.file_roots
+    }
+
+    pub fn all_files_allowed(&self) -> bool {
+        self.allow_all || self.allow_all_files
     }
 
     pub fn network_hosts(&self) -> impl Iterator<Item = &str> {

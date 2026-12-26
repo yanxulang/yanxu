@@ -2680,7 +2680,7 @@ fn standard_module_shape(name: &str) -> Option<ObjectShape> {
                 ],
                 TypeSet::named("文"),
             );
-            for function in ["始于", "终于"] {
+            for function in ["始于", "终于", "包含"] {
                 insert_std_function(
                     &mut shape,
                     function,
@@ -2688,6 +2688,18 @@ fn standard_module_shape(name: &str) -> Option<ObjectShape> {
                     TypeSet::named("理"),
                 );
             }
+            insert_std_function(
+                &mut shape,
+                "查找",
+                vec![TypeSet::named("文"), TypeSet::named("文")],
+                TypeSet::union(vec![TypeSet::named("数"), TypeSet::named("空")]),
+            );
+            insert_std_function(
+                &mut shape,
+                "比较",
+                vec![TypeSet::named("文"), TypeSet::named("文")],
+                TypeSet::named("数"),
+            );
             insert_std_function(
                 &mut shape,
                 "联结",
@@ -2823,6 +2835,26 @@ fn standard_module_shape(name: &str) -> Option<ObjectShape> {
                 "删除",
                 vec![TypeSet::named("文"), TypeSet::named("理")],
                 TypeSet::named("空"),
+            );
+            let text_list = TypeSet::single(StaticType::List(Box::new(TypeSet::named("文"))));
+            let snapshot_map = TypeSet::single(StaticType::Map(
+                Box::new(TypeSet::named("文")),
+                Box::new(TypeSet::named("文")),
+            ));
+            insert_std_function(
+                &mut shape,
+                "快照",
+                vec![text_list.clone()],
+                snapshot_map.clone(),
+            );
+            insert_std_function(
+                &mut shape,
+                "检测变更",
+                vec![text_list, snapshot_map],
+                TypeSet::single(StaticType::Map(
+                    Box::new(TypeSet::named("文")),
+                    Box::new(TypeSet::any()),
+                )),
             );
         }
         "JSON" | "json" => {
@@ -3598,6 +3630,7 @@ const BUILTIN_NAMES: &[&str] = &[
     "筛选",
     "折叠",
     "排序",
+    "按排序",
     "反转",
     "包含",
     "寻找",
@@ -3699,6 +3732,11 @@ fn builtin_scheme(name: &str) -> Option<BuiltinScheme> {
             b(),
         ),
         "排序" | "反转" => (&["甲"], vec![iterable_of(a())], list_of(a())),
+        "按排序" => (
+            &["甲", "乙"],
+            vec![iterable_of(a()), func_of(vec![a()], b())],
+            list_of(a()),
+        ),
         "包含" => (
             &[],
             vec![iterable_of(TypeSet::any()), TypeSet::any()],

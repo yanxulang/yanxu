@@ -1021,6 +1021,7 @@ impl Vm {
             ("筛选", 2, NativeKind::Filter),
             ("折叠", 3, NativeKind::Fold),
             ("排序", 1, NativeKind::Sort),
+            ("按排序", 2, NativeKind::SortBy),
             ("反转", 1, NativeKind::Reverse),
             ("包含", 2, NativeKind::Contains),
             ("寻找", 2, NativeKind::Find),
@@ -4325,6 +4326,23 @@ impl Vm {
                 }
                 Ok(VmValue::List(Rc::new(RefCell::new(values))))
             }
+            NativeKind::SortBy => {
+                ensure_callable(&arguments[1], span)?;
+                let iterator = self.make_iterator(arguments[0].clone(), span, directory)?;
+                let mut keyed = Vec::new();
+                while let Some(value) = self.next_iterator(&iterator, span, directory)? {
+                    let key = self.call_value(
+                        arguments[1].clone(),
+                        vec![value.clone()],
+                        span,
+                        directory,
+                    )?;
+                    keyed.push((key, value));
+                }
+                keyed.sort_by(|(left, _), (right, _)| compare_values_for_sort(left, right));
+                let sorted = keyed.into_iter().map(|(_, value)| value).collect();
+                Ok(VmValue::List(Rc::new(RefCell::new(sorted))))
+            }
             NativeKind::Contains => {
                 let iterator = self.make_iterator(arguments[0].clone(), span, directory)?;
                 while let Some(value) = self.next_iterator(&iterator, span, directory)? {
@@ -4527,6 +4545,33 @@ impl Vm {
                     span,
                 )?),
             )),
+            Std::TextContains => Ok(VmValue::Bool(
+                vm_string(&arguments[0], "文字.包含", span)?.contains(vm_string(
+                    &arguments[1],
+                    "文字.包含",
+                    span,
+                )?),
+            )),
+            Std::TextFind => {
+                let haystack = vm_string(&arguments[0], "文字.查找", span)?;
+                let needle = vm_string(&arguments[1], "文字.查找", span)?;
+                Ok(match haystack.find(needle) {
+                    Some(byte_index) => {
+                        VmValue::Number(haystack[..byte_index].chars().count() as f64)
+                    }
+                    None => VmValue::Nil,
+                })
+            }
+            Std::TextCompare => {
+                let left = vm_string(&arguments[0], "文字.比较", span)?;
+                let right = vm_string(&arguments[1], "文字.比较", span)?;
+                let order = match left.cmp(right) {
+                    Ordering::Less => -1.0,
+                    Ordering::Equal => 0.0,
+                    Ordering::Greater => 1.0,
+                };
+                Ok(VmValue::Number(order))
+            }
             Std::Uppercase => Ok(VmValue::String(
                 vm_string(&arguments[0], "大写", span)?.to_uppercase(),
             )),
@@ -4774,6 +4819,51 @@ impl Vm {
                 crate::stdlib::remove_path(Path::new(path), recursive)
                     .map(|()| VmValue::Nil)
                     .map_err(|message| error(span, message))
+            }
+            Std::FileSnapshot => {
+                let roots: Vec<PathBuf> = vm_string_sequence(&arguments[0], "文件.快照", span)?
+                    .into_iter()
+                    .map(PathBuf::from)
+                    .collect();
+                let snapshot = crate::stdlib::file_snapshot(&roots, &self.permissions)
+                    .map_err(|message| error(span, message))?;
+                let entries = snapshot
+                    .into_iter()
+                    .map(|(key, value)| (VmValue::String(key), VmValue::String(value)))
+                    .collect();
+                Ok(VmValue::Map(Rc::new(RefCell::new(VmMap::from_entries(
+                    entries,
+                )))))
+            }
+            Std::FileDetectChanges => {
+                let roots: Vec<PathBuf> = vm_string_sequence(&arguments[0], "文件.检测变更", span)?
+                    .into_iter()
+                    .map(PathBuf::from)
+                    .collect();
+                let previous: std::collections::BTreeMap<String, String> =
+                    vm_string_map(&arguments[1], "文件.检测变更", span)?
+                        .into_iter()
+                        .collect();
+                let diff = crate::stdlib::file_detect_changes(&roots, &previous, &self.permissions)
+                    .map_err(|message| error(span, message))?;
+                let snapshot_map = VmValue::Map(Rc::new(RefCell::new(VmMap::from_entries(
+                    diff.snapshot
+                        .into_iter()
+                        .map(|(key, value)| (VmValue::String(key), VmValue::String(value)))
+                        .collect(),
+                ))));
+                let to_list = |items: Vec<String>| {
+                    VmValue::List(Rc::new(RefCell::new(
+                        items.into_iter().map(VmValue::String).collect(),
+                    )))
+                };
+                Ok(vm_string_key_map(vec![
+                    ("变化", VmValue::Bool(diff.changed)),
+                    ("快照", snapshot_map),
+                    ("新增", to_list(diff.added)),
+                    ("修改", to_list(diff.modified)),
+                    ("删除", to_list(diff.removed)),
+                ]))
             }
             Std::JsonParse => {
                 let json = serde_json::from_str(vm_string(&arguments[0], "JSON.解析", span)?)
@@ -6176,6 +6266,13 @@ impl Vm {
                 ("替换", 3, NativeKind::Standard(StandardNative::Replace)),
                 ("始于", 2, NativeKind::Standard(StandardNative::StartsWith)),
                 ("终于", 2, NativeKind::Standard(StandardNative::EndsWith)),
+                (
+                    "包含",
+                    2,
+                    NativeKind::Standard(StandardNative::TextContains),
+                ),
+                ("查找", 2, NativeKind::Standard(StandardNative::TextFind)),
+                ("比较", 2, NativeKind::Standard(StandardNative::TextCompare)),
                 ("大写", 1, NativeKind::Standard(StandardNative::Uppercase)),
                 ("小写", 1, NativeKind::Standard(StandardNative::Lowercase)),
                 (
@@ -6248,6 +6345,16 @@ impl Vm {
                     NativeKind::Standard(StandardNative::CreateDirectory),
                 ),
                 ("删除", 2, NativeKind::Standard(StandardNative::RemovePath)),
+                (
+                    "快照",
+                    1,
+                    NativeKind::Standard(StandardNative::FileSnapshot),
+                ),
+                (
+                    "检测变更",
+                    2,
+                    NativeKind::Standard(StandardNative::FileDetectChanges),
+                ),
             ],
             "JSON" | "json" => &[
                 ("解析", 1, NativeKind::Standard(StandardNative::JsonParse)),
@@ -6800,6 +6907,16 @@ fn compare_values_for_sort(left: &VmValue, right: &VmValue) -> Ordering {
     match (left, right) {
         (VmValue::Number(left), VmValue::Number(right)) => left.total_cmp(right),
         (VmValue::String(left), VmValue::String(right)) => left.cmp(right),
+        (VmValue::Bool(left), VmValue::Bool(right)) => left.cmp(right),
+        (VmValue::Tuple(left), VmValue::Tuple(right)) => {
+            for (l, r) in left.iter().zip(right.iter()) {
+                let order = compare_values_for_sort(l, r);
+                if order != Ordering::Equal {
+                    return order;
+                }
+            }
+            left.len().cmp(&right.len())
+        }
         (left, right) => left
             .type_name()
             .cmp(&right.type_name())

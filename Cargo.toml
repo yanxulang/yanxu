@@ -56,6 +56,13 @@ crate-type = ["rlib", "cdylib"]
 name = "yanxu"
 path = "src/main.rs"
 
+[[bin]]
+name = "yanxu-runtime"
+path = "src/runtime_main.rs"
+
+[profile.release]
+strip = "symbols"
+
 [dependencies]
 base64 = "0.22"
 flate2 = "1"

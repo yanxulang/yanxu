@@ -10,8 +10,10 @@
       "members": [
         {"name":"修剪","signature":"法（文）：文"},{"name":"分割","signature":"法（文，文）：列<文>"},
         {"name":"替换","signature":"法（文，文，文）：文"},{"name":"始于","signature":"法（文，文）：理"},
-        {"name":"终于","signature":"法（文，文）：理"},{"name":"大写","signature":"法（文）：文"},
-        {"name":"小写","signature":"法（文）：文"},{"name":"字符列","signature":"法（文）：列<文>"},
+        {"name":"终于","signature":"法（文，文）：理"},{"name":"包含","signature":"法（文，文）：理"},
+        {"name":"查找","signature":"法（文，文）：数?"},{"name":"比较","signature":"法（文，文）：数"},
+        {"name":"大写","signature":"法（文）：文"},{"name":"小写","signature":"法（文）：文"},
+        {"name":"字符列","signature":"法（文）：列<文>"},
         {"name":"联结","signature":"法（列<文>|元<文>，文）：文","errors":["非文字元素"]}
       ]
     },
@@ -60,7 +62,9 @@
         {"name":"存在","signature":"法（文）：理","errors":["权限"]},
         {"name":"目录","signature":"法（文）：列<文>","errors":["权限","I/O"]},
         {"name":"创建目录","signature":"法（文）：空","errors":["权限","I/O"]},
-        {"name":"删除","signature":"法（文，递归：理）：空","errors":["权限","I/O","特殊文件"]}
+        {"name":"删除","signature":"法（文，递归：理）：空","errors":["权限","I/O","特殊文件"]},
+        {"name":"快照","signature":"法（列<文>）：典<文，文>","errors":["权限","I/O"]},
+        {"name":"检测变更","signature":"法（列<文>，典<文，文>）：典<文，任意>","errors":["权限","I/O"]}
       ]
     },
     {

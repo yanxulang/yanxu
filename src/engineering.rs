@@ -1119,7 +1119,7 @@ fn manifest_json(manifest: &Manifest) -> Value {
             },
         })),
         "permissions": {
-            "files": manifest.permissions.file_roots(),
+            "files": permission_file_entries(&manifest.permissions),
             "network": manifest.permissions.network_hosts().collect::<Vec<_>>(),
             "local_network": manifest.permissions.local_network_allowed(),
             "tcp_listen": manifest.permissions.tcp_listen_hosts().collect::<Vec<_>>(),
@@ -1140,6 +1140,18 @@ fn manifest_json(manifest: &Manifest) -> Value {
             "artifacts": native.artifacts,
         })),
     })
+}
+
+fn permission_file_entries(permissions: &crate::permissions::PermissionSet) -> Vec<String> {
+    let mut files: Vec<String> = permissions
+        .file_roots()
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect();
+    if permissions.all_files_allowed() && !permissions.is_unrestricted() {
+        files.push("*".into());
+    }
+    files
 }
 
 fn dependency_table_json(
