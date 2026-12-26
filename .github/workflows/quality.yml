@@ -273,7 +273,11 @@ jobs:
           set -euo pipefail
           target/debug/yanxu 标准库 --json > "$RUNNER_TEMP/stdlib.json"
           jq -e '.schema_version == 1 and (.modules | length) == 25' "$RUNNER_TEMP/stdlib.json" >/dev/null
-          cmp stdlib/api-v1.json stdlib/snapshots/1.1.7-api-v1.json
+          cmp stdlib/api-v1.json stdlib/snapshots/1.2.1-api-v1.json
+          jq -e -n --slurpfile base stdlib/snapshots/1.1.7-api-v1.json --slurpfile cur stdlib/api-v1.json '
+            ($cur[0].modules | map({(.name): (.members | map(.name))}) | add) as $cur_map |
+            all($base[0].modules[]; .name as $m | ($cur_map[$m] != null) and all(.members[]; .name as $mem | ($cur_map[$m] | index($mem)) != null))
+          ' >/dev/null
       - name: 校验版本与工程能力握手
         shell: bash
         run: |
