@@ -318,7 +318,20 @@ pub(super) enum ExecOp {
     BuildTuple(u32),
     BuildMap(u32),
     Index,
+    IndexLocalLocal {
+        obj: u16,
+        idx: u16,
+    },
+    IndexLocalConst {
+        obj: u16,
+        constant: u32,
+    },
     Slice,
+    SliceLocal {
+        obj: u16,
+        start: u16,
+        end: u16,
+    },
     SetIndex,
     GetProperty {
         name: u32,
@@ -348,6 +361,7 @@ pub(super) enum ExecOp {
     TryBegin(u32),
     TryEnd,
     BindError(u32),
+    BindErrorLocal(u16),
     Throw,
     Halt,
 }
@@ -554,8 +568,13 @@ impl ExecChunk {
                     }
                 };
                 let mut temp_ops = Vec::with_capacity(chunk.code.len());
+                let mut try_catch_depths: HashMap<usize, usize> = HashMap::new();
                 let mut ok = true;
-                for instruction in &chunk.code {
+                for (ip, instruction) in chunk.code.iter().enumerate() {
+                    if let Some(&outer_depth) = try_catch_depths.get(&ip) {
+                        scopes.truncate(outer_depth);
+                        scopes.push(FastMap::default());
+                    }
                     let op = match instruction {
                         Instruction::Constant(i) => ExecOp::Constant(*i as u32),
                         Instruction::Load(name) => {
@@ -599,6 +618,26 @@ impl ExecChunk {
                             }
                             ExecOp::DefineLocal(slot)
                         }
+                        Instruction::TryBegin(target) => {
+                            try_catch_depths.insert(*target, scopes.len().saturating_sub(1));
+                            ExecOp::TryBegin(*target as u32)
+                        }
+                        Instruction::BindError(name) => {
+                            if local_meta.len() >= usize::from(u16::MAX) {
+                                ok = false;
+                                break;
+                            }
+                            let slot = local_meta.len() as u16;
+                            local_meta.push(LocalSlotMeta {
+                                name: Rc::from(name.as_str()),
+                                mutable: false,
+                                type_idx: NO_TYPE,
+                            });
+                            if let Some(top) = scopes.last_mut() {
+                                top.insert(name.clone(), slot);
+                            }
+                            ExecOp::BindErrorLocal(slot)
+                        }
                         Instruction::EnterScope => {
                             scopes.push(FastMap::default());
                             ExecOp::Nop
@@ -617,6 +656,7 @@ impl ExecChunk {
                     temp_ops.push(op);
                 }
                 if ok {
+                    fuse_fast_slot_ops(&mut temp_ops);
                     ops = temp_ops;
                     uses_fast_slots = true;
                     has_this_slot = want_this;
@@ -817,18 +857,22 @@ fn can_use_fast_slots(code: &[Instruction]) -> bool {
     let mut next_scope_id = 1_u32;
     let mut jumps: Vec<(usize, usize)> = Vec::new();
     let mut defines_at: Vec<(usize, Vec<u32>)> = Vec::new();
+    let mut try_catch_outer: HashMap<usize, Vec<u32>> = HashMap::new();
 
     for (ip, instruction) in code.iter().enumerate() {
+        if let Some(outer_path) = try_catch_outer.get(&ip) {
+            if ip == 0 || !matches!(code[ip - 1], Instruction::Jump(_)) || active != *outer_path {
+                return false;
+            }
+            active.push(next_scope_id);
+            next_scope_id += 1;
+        }
         scope_paths.push(active.clone());
         match instruction {
             Instruction::MakeClosure(_)
             | Instruction::DefineClass(_)
             | Instruction::DefineProtocol(_)
-            | Instruction::Import { .. }
-            | Instruction::TryBegin(_)
-            | Instruction::TryEnd
-            | Instruction::BindError(_)
-            | Instruction::GetSuper(_) => return false,
+            | Instruction::Import { .. } => return false,
             Instruction::EnterScope => {
                 active.push(next_scope_id);
                 next_scope_id += 1;
@@ -839,8 +883,18 @@ fn can_use_fast_slots(code: &[Instruction]) -> bool {
                 }
                 active.pop();
             }
-            Instruction::Define { .. } => {
+            Instruction::Define { .. } | Instruction::BindError(_) => {
                 defines_at.push((ip, active.clone()));
+            }
+            Instruction::TryBegin(target) => {
+                if active.len() < 2
+                    || *target <= ip
+                    || *target > len
+                    || try_catch_outer.contains_key(target)
+                {
+                    return false;
+                }
+                try_catch_outer.insert(*target, active[..active.len() - 1].to_vec());
             }
             Instruction::Jump(target)
             | Instruction::JumpIfFalse(target)
@@ -867,7 +921,7 @@ fn can_use_fast_slots(code: &[Instruction]) -> bool {
         }
         let lo = src.min(dst);
         let hi = src.max(dst);
-        // Reject if any jump skips over or loops back past a Define at the exact same scope path.
+        // Reject if any jump skips over or loops back past a Define/BindError at the exact same scope path.
         for (def_ip, def_path) in &defines_at {
             if *def_ip >= lo && *def_ip < hi && def_path == src_path {
                 return false;
@@ -875,6 +929,68 @@ fn can_use_fast_slots(code: &[Instruction]) -> bool {
         }
     }
     true
+}
+
+/// Fuses common local-slot indexing and slicing sequences into zero-clone super-ops
+/// without shifting instruction offsets or invalidating any jump/handler targets.
+fn fuse_fast_slot_ops(ops: &mut [ExecOp]) {
+    let len = ops.len();
+    let mut is_jump_target = vec![false; len + 1];
+    for op in ops.iter() {
+        let target = match *op {
+            ExecOp::Jump(target)
+            | ExecOp::JumpIfFalse(target)
+            | ExecOp::JumpIfTrue(target)
+            | ExecOp::IteratorNext(target)
+            | ExecOp::TryBegin(target) => Some(target as usize),
+            _ => None,
+        };
+        if let Some(target) = target
+            && target <= len
+        {
+            is_jump_target[target] = true;
+        }
+    }
+
+    let mut ip = 0;
+    while ip < len {
+        if ip + 3 < len
+            && !is_jump_target[ip + 1]
+            && !is_jump_target[ip + 2]
+            && !is_jump_target[ip + 3]
+            && let (
+                ExecOp::LoadLocal(obj),
+                ExecOp::LoadLocal(start),
+                ExecOp::LoadLocal(end),
+                ExecOp::Slice,
+            ) = (ops[ip], ops[ip + 1], ops[ip + 2], ops[ip + 3])
+        {
+            ops[ip] = ExecOp::SliceLocal { obj, start, end };
+            ip += 4;
+            continue;
+        }
+        if ip + 2 < len
+            && !is_jump_target[ip + 1]
+            && !is_jump_target[ip + 2]
+            && let (ExecOp::LoadLocal(obj), second, ExecOp::Index) =
+                (ops[ip], ops[ip + 1], ops[ip + 2])
+        {
+            match second {
+                ExecOp::LoadLocal(idx) => {
+                    ops[ip] = ExecOp::IndexLocalLocal { obj, idx };
+                    ip += 3;
+                    continue;
+                }
+                ExecOp::Constant(constant) => {
+                    ops[ip] = ExecOp::IndexLocalConst { obj, constant };
+                    ip += 3;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        ip += 1;
+    }
 }
 
 /// Identifies balanced `EnterScope`..`ExitScope` pairs in environment-mode chunks

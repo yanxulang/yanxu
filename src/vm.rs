@@ -987,9 +987,58 @@ pub struct Vm {
     host_state: Box<VmHostState>,
     debug_hook: Option<Box<dyn crate::interpreter::DebugHook>>,
     debug_defined_locals: HashSet<(usize, u16)>,
+    utf8_slot_cache: Vec<Utf8SlotEntry>,
 }
 
 const DEFAULT_GC_THRESHOLD: usize = 4096;
+const UTF8_SLOT_STRIDE: usize = 64;
+const UTF8_SLOT_CACHE_CAPACITY: usize = 8;
+
+struct Utf8SlotEntry {
+    abs_slot: usize,
+    ptr: usize,
+    byte_len: usize,
+    char_len: usize,
+    checkpoints: Vec<usize>,
+}
+
+impl Utf8SlotEntry {
+    fn build(abs_slot: usize, text: &str) -> Self {
+        let mut checkpoints = Vec::with_capacity(text.len() / UTF8_SLOT_STRIDE + 1);
+        let mut char_len = 0_usize;
+        for (byte_idx, _) in text.char_indices() {
+            if char_len.is_multiple_of(UTF8_SLOT_STRIDE) {
+                checkpoints.push(byte_idx);
+            }
+            char_len += 1;
+        }
+        Self {
+            abs_slot,
+            ptr: text.as_ptr() as usize,
+            byte_len: text.len(),
+            char_len,
+            checkpoints,
+        }
+    }
+
+    fn byte_offset_for_char(&self, text: &str, index: usize) -> Option<usize> {
+        if index == self.char_len {
+            return Some(text.len());
+        }
+        if index > self.char_len {
+            return None;
+        }
+        let base_byte = self.checkpoints[index / UTF8_SLOT_STRIDE];
+        let rem = index % UTF8_SLOT_STRIDE;
+        if rem == 0 {
+            return Some(base_byte);
+        }
+        text[base_byte..]
+            .char_indices()
+            .nth(rem)
+            .map(|(rel, _)| base_byte + rel)
+    }
+}
 
 impl Vm {
     pub fn new() -> Self {
@@ -1064,6 +1113,7 @@ impl Vm {
             host_state,
             debug_hook: None,
             debug_defined_locals: HashSet::new(),
+            utf8_slot_cache: Vec::with_capacity(UTF8_SLOT_CACHE_CAPACITY),
         };
         for (name, arity, kind) in [
             ("时刻", 0, NativeKind::Clock),
@@ -1462,14 +1512,18 @@ impl Vm {
                             format!("“{}”乃定值，不可改写", meta.name),
                         ))
                     } else if meta.type_idx == NO_TYPE {
-                        self.locals[local_base + usize::from(slot)] = value.clone();
+                        let abs_slot = local_base + usize::from(slot);
+                        self.invalidate_utf8_slot(abs_slot);
+                        self.locals[abs_slot] = value.clone();
                         last = value;
                         Ok(())
                     } else {
                         let expected = &exec.types[meta.type_idx as usize];
                         match expected.fast_matches(&value) {
                             Some(true) => {
-                                self.locals[local_base + usize::from(slot)] = value.clone();
+                                let abs_slot = local_base + usize::from(slot);
+                                self.invalidate_utf8_slot(abs_slot);
+                                self.locals[abs_slot] = value.clone();
                                 last = value;
                                 Ok(())
                             }
@@ -1488,7 +1542,9 @@ impl Vm {
                                     &exec.spans[offset],
                                 )
                                 .map(|()| {
-                                    self.locals[local_base + usize::from(slot)] = value.clone();
+                                    let abs_slot = local_base + usize::from(slot);
+                                    self.invalidate_utf8_slot(abs_slot);
+                                    self.locals[abs_slot] = value.clone();
                                     last = value;
                                 }),
                         }
@@ -1522,7 +1578,9 @@ impl Vm {
                         }
                     };
                     if let Ok(()) = check {
-                        self.locals[local_base + usize::from(slot)] = value.clone();
+                        let abs_slot = local_base + usize::from(slot);
+                        self.invalidate_utf8_slot(abs_slot);
+                        self.locals[abs_slot] = value.clone();
                         if self.debug_hook.is_some() {
                             self.debug_defined_locals.insert((self.frames.len(), slot));
                         }
@@ -2084,14 +2142,53 @@ impl Vm {
                 }
                 ExecOp::Index => match (self.stack.pop(), self.stack.pop()) {
                     (Some(index), Some(object)) => {
-                        index_value(object, index, &exec.spans[offset]).map(|v| self.stack.push(v))
+                        index_value(&object, &index, &exec.spans[offset])
+                            .map(|v| self.stack.push(v))
                     }
                     _ => Err(error(&exec.spans[offset], "值栈为空")),
                 },
+                ExecOp::IndexLocalLocal { obj, idx } => {
+                    ip += 2;
+                    let span = &exec.spans[offset + 2];
+                    let res = self
+                        .resources
+                        .charge_step()
+                        .and_then(|()| self.resources.charge_step())
+                        .map_err(|message| error(span, message))
+                        .and_then(|()| {
+                            self.index_local_with_slot(
+                                local_base + usize::from(obj),
+                                local_base + usize::from(idx),
+                                span,
+                            )
+                        });
+                    res.map(|v| self.stack.push(v))
+                }
+                ExecOp::IndexLocalConst { obj, constant } => {
+                    ip += 2;
+                    let span = &exec.spans[offset + 2];
+                    let res = self
+                        .resources
+                        .charge_step()
+                        .and_then(|()| self.resources.charge_step())
+                        .map_err(|message| error(span, message))
+                        .and_then(|()| {
+                            let idx_val = exec
+                                .constants
+                                .get(constant as usize)
+                                .ok_or_else(|| error(span, "常量池下标越界"))?;
+                            self.index_local_with_value(
+                                local_base + usize::from(obj),
+                                idx_val,
+                                span,
+                            )
+                        });
+                    res.map(|v| self.stack.push(v))
+                }
                 ExecOp::Slice => match (self.stack.pop(), self.stack.pop(), self.stack.pop()) {
                     (Some(end), Some(start), Some(object)) => {
                         let span = &exec.spans[offset];
-                        slice_value(object, start, end, span).and_then(|value| {
+                        slice_value(&object, &start, &end, span).and_then(|value| {
                             self.ensure_value_budget_fast(&value, span)?;
                             self.track_value_tree(&value);
                             self.stack.push(value);
@@ -2100,19 +2197,46 @@ impl Vm {
                     }
                     _ => Err(error(&exec.spans[offset], "值栈为空")),
                 },
+                ExecOp::SliceLocal { obj, start, end } => {
+                    ip += 3;
+                    let span = &exec.spans[offset + 3];
+                    self.resources
+                        .charge_step()
+                        .and_then(|()| self.resources.charge_step())
+                        .and_then(|()| self.resources.charge_step())
+                        .map_err(|message| error(span, message))
+                        .and_then(|()| {
+                            let value = self.slice_local_slots(
+                                local_base + usize::from(obj),
+                                local_base + usize::from(start),
+                                local_base + usize::from(end),
+                                span,
+                            )?;
+                            self.ensure_value_budget_fast(&value, span)?;
+                            self.track_value_tree(&value);
+                            self.stack.push(value);
+                            Ok(())
+                        })
+                }
                 ExecOp::SetIndex => match (self.stack.pop(), self.stack.pop(), self.stack.pop()) {
                     (Some(value), Some(index), Some(object)) => self
                         .set_index(object, index, value.clone(), &exec.spans[offset])
                         .map(|()| last = value),
                     _ => Err(error(&exec.spans[offset], "值栈为空")),
                 },
-                ExecOp::GetSuper(name) => self
-                    .get_super(
+                ExecOp::GetSuper(name) => {
+                    let this_slot = exec
+                        .has_this_slot
+                        .then(|| self.locals.get(local_base))
+                        .flatten();
+                    self.get_super(
                         &current_env,
+                        this_slot,
                         &exec.names[name as usize],
                         &exec.spans[offset],
                     )
-                    .map(|value| self.stack.push(value)),
+                    .map(|value| self.stack.push(value))
+                }
                 ExecOp::IsType(type_idx) => match self.stack.pop() {
                     Some(value) => {
                         let expected = &exec.types[type_idx as usize];
@@ -2274,6 +2398,18 @@ impl Vm {
                     }
                     None => Err(error(&exec.spans[offset], "没有待绑定之误")),
                 },
+                ExecOp::BindErrorLocal(slot) => match pending_error.take() {
+                    Some(value) => {
+                        let abs_slot = local_base + usize::from(slot);
+                        self.invalidate_utf8_slot(abs_slot);
+                        self.locals[abs_slot] = value;
+                        if self.debug_hook.is_some() {
+                            self.debug_defined_locals.insert((self.frames.len(), slot));
+                        }
+                        Ok(())
+                    }
+                    None => Err(error(&exec.spans[offset], "没有待绑定之误")),
+                },
                 ExecOp::Throw => match self.stack.pop() {
                     Some(value) => Err(thrown(value, &exec.spans[offset])),
                     None => Err(error(&exec.spans[offset], "值栈为空")),
@@ -2316,6 +2452,7 @@ impl Vm {
                 .retain(|&(depth, _)| depth < popped_depth);
         }
         self.stack.truncate(popped.stack_base);
+        self.invalidate_utf8_slots_from(popped.local_base);
         self.locals.truncate(popped.local_base);
         self.handlers.truncate(popped.handler_base);
         if popped.charged_call_depth {
@@ -2392,6 +2529,7 @@ impl Vm {
                 .frames
                 .push(format!("{}（{}）", popped.name, popped.span));
             self.stack.truncate(popped.stack_base);
+            self.invalidate_utf8_slots_from(popped.local_base);
             self.locals.truncate(popped.local_base);
             self.handlers.truncate(popped.handler_base);
             if popped.charged_call_depth {
@@ -3786,15 +3924,21 @@ impl Vm {
         }
     }
 
-    fn get_super(&self, environment: &EnvRef, name: &str, span: &Span) -> Result<VmValue, VmError> {
+    fn get_super(
+        &self,
+        environment: &EnvRef,
+        this_slot: Option<&VmValue>,
+        name: &str,
+        span: &Span,
+    ) -> Result<VmValue, VmError> {
         let owner = self
             .frames
             .last()
             .and_then(|frame| frame.owner_class.as_ref())
             .ok_or_else(|| error(span, "“父”只可用于类之法内"))?;
-        let instance = environment
-            .borrow()
-            .get("此")
+        let instance = this_slot
+            .cloned()
+            .or_else(|| environment.borrow().get("此"))
             .ok_or_else(|| error(span, "“父”只可用于实例法"))?;
         let VmValue::Instance(instance) = instance else {
             return Err(error(span, "“父”只可用于实例法"));
@@ -4257,7 +4401,7 @@ impl Vm {
                     .as_secs_f64(),
             )),
             NativeKind::Length => match &arguments[0] {
-                VmValue::String(value) => Ok(VmValue::Number(value.chars().count() as f64)),
+                VmValue::String(value) => Ok(VmValue::Number(string_char_len(value) as f64)),
                 VmValue::Bytes(value) => Ok(VmValue::Number(value.len() as f64)),
                 VmValue::List(value) => Ok(VmValue::Number(value.borrow().len() as f64)),
                 VmValue::Tuple(value) => Ok(VmValue::Number(value.len() as f64)),
@@ -7556,6 +7700,63 @@ impl Vm {
         self.gc_stats.live_environments = self.heap_environments.len();
         self.gc_stats
     }
+
+    #[inline]
+    fn invalidate_utf8_slot(&mut self, abs_slot: usize) {
+        if !self.utf8_slot_cache.is_empty() {
+            self.utf8_slot_cache
+                .retain(|entry| entry.abs_slot != abs_slot);
+        }
+    }
+
+    #[inline]
+    fn invalidate_utf8_slots_from(&mut self, local_base: usize) {
+        if !self.utf8_slot_cache.is_empty() {
+            self.utf8_slot_cache
+                .retain(|entry| entry.abs_slot < local_base);
+        }
+    }
+
+    fn index_local_with_slot(
+        &mut self,
+        obj_slot: usize,
+        idx_slot: usize,
+        span: &Span,
+    ) -> Result<VmValue, VmError> {
+        let object = &self.locals[obj_slot];
+        let index = &self.locals[idx_slot];
+        index_slot_ref(obj_slot, object, index, &mut self.utf8_slot_cache, span)
+    }
+
+    fn index_local_with_value(
+        &mut self,
+        obj_slot: usize,
+        index: &VmValue,
+        span: &Span,
+    ) -> Result<VmValue, VmError> {
+        let object = &self.locals[obj_slot];
+        index_slot_ref(obj_slot, object, index, &mut self.utf8_slot_cache, span)
+    }
+
+    fn slice_local_slots(
+        &mut self,
+        obj_slot: usize,
+        start_slot: usize,
+        end_slot: usize,
+        span: &Span,
+    ) -> Result<VmValue, VmError> {
+        let object = &self.locals[obj_slot];
+        let start = &self.locals[start_slot];
+        let end = &self.locals[end_slot];
+        slice_slot_ref(
+            obj_slot,
+            object,
+            start,
+            end,
+            &mut self.utf8_slot_cache,
+            span,
+        )
+    }
 }
 
 impl Drop for Vm {
@@ -7717,10 +7918,166 @@ fn list_index(value: &VmValue, span: &Span) -> Result<usize, VmError> {
     }
 }
 
-fn index_value(object: VmValue, index: VmValue, span: &Span) -> Result<VmValue, VmError> {
+#[inline]
+fn string_char_len(text: &str) -> usize {
+    if text.is_ascii() {
+        text.len()
+    } else {
+        text.chars().count()
+    }
+}
+
+fn get_or_build_utf8_slot<'a>(
+    cache: &'a mut Vec<Utf8SlotEntry>,
+    abs_slot: usize,
+    text: &str,
+) -> &'a Utf8SlotEntry {
+    let ptr = text.as_ptr() as usize;
+    let byte_len = text.len();
+    if let Some(pos) = cache
+        .iter()
+        .position(|e| e.abs_slot == abs_slot && e.ptr == ptr && e.byte_len == byte_len)
+    {
+        return &cache[pos];
+    }
+    if cache.len() >= UTF8_SLOT_CACHE_CAPACITY {
+        cache.remove(0);
+    }
+    cache.push(Utf8SlotEntry::build(abs_slot, text));
+    cache.last().expect("pushed utf8 slot entry")
+}
+
+fn index_slot_ref(
+    obj_slot: usize,
+    object: &VmValue,
+    index: &VmValue,
+    cache: &mut Vec<Utf8SlotEntry>,
+    span: &Span,
+) -> Result<VmValue, VmError> {
+    if let VmValue::String(text) = object {
+        let index = list_index(index, span)?;
+        if text.is_ascii() {
+            return text
+                .as_bytes()
+                .get(index)
+                .map(|&byte| VmValue::String(String::from(byte as char)))
+                .ok_or_else(|| error(span, format!("文字下标 {index} 超出范围")));
+        }
+        if text.len() >= 128 {
+            let entry = get_or_build_utf8_slot(cache, obj_slot, text);
+            if index >= entry.char_len {
+                return Err(error(span, format!("文字下标 {index} 超出范围")));
+            }
+            let byte_offset = entry
+                .byte_offset_for_char(text, index)
+                .ok_or_else(|| error(span, format!("文字下标 {index} 超出范围")))?;
+            let character = text[byte_offset..]
+                .chars()
+                .next()
+                .ok_or_else(|| error(span, format!("文字下标 {index} 超出范围")))?;
+            return Ok(VmValue::String(character.to_string()));
+        }
+        return text
+            .chars()
+            .nth(index)
+            .map(|character| VmValue::String(character.to_string()))
+            .ok_or_else(|| error(span, format!("文字下标 {index} 超出范围")));
+    }
+    index_value(object, index, span)
+}
+
+fn slice_slot_ref(
+    obj_slot: usize,
+    object: &VmValue,
+    start: &VmValue,
+    end: &VmValue,
+    cache: &mut Vec<Utf8SlotEntry>,
+    span: &Span,
+) -> Result<VmValue, VmError> {
+    if let VmValue::String(text) = object {
+        if text.is_ascii() {
+            let (start, end) = bounds(start, end, text.len(), span)?;
+            return Ok(VmValue::String(text[start..end].to_owned()));
+        }
+        if text.len() >= 128 {
+            let entry = get_or_build_utf8_slot(cache, obj_slot, text);
+            let (start_idx, end_idx) = bounds(start, end, entry.char_len, span)?;
+            let start_byte = entry
+                .byte_offset_for_char(text, start_idx)
+                .ok_or_else(|| error(span, "切片范围无效"))?;
+            let end_byte = entry
+                .byte_offset_for_char(text, end_idx)
+                .ok_or_else(|| error(span, "切片范围无效"))?;
+            return Ok(VmValue::String(text[start_byte..end_byte].to_owned()));
+        }
+        return slice_utf8_no_alloc(text, start, end, span).map(VmValue::String);
+    }
+    slice_value(object, start, end, span)
+}
+
+fn slice_utf8_no_alloc(
+    text: &str,
+    start: &VmValue,
+    end: &VmValue,
+    span: &Span,
+) -> Result<String, VmError> {
+    if text.is_ascii() {
+        let (start, end) = bounds(start, end, text.len(), span)?;
+        return Ok(text[start..end].to_owned());
+    }
+    let start_idx = if matches!(start, VmValue::Nil) {
+        0
+    } else {
+        list_index(start, span)?
+    };
+    let end_opt = if matches!(end, VmValue::Nil) {
+        None
+    } else {
+        Some(list_index(end, span)?)
+    };
+    if let Some(end_idx) = end_opt
+        && start_idx > end_idx
+    {
+        return Err(error(span, "切片范围无效"));
+    }
+    let mut start_byte = (start_idx == 0).then_some(0_usize);
+    let mut end_byte = (end_opt == Some(0)).then_some(0_usize);
+    let mut char_pos = 0_usize;
+    if end_byte.is_none() {
+        for (byte_idx, _) in text.char_indices() {
+            if char_pos == start_idx {
+                start_byte = Some(byte_idx);
+            }
+            if end_opt == Some(char_pos) {
+                end_byte = Some(byte_idx);
+                break;
+            }
+            char_pos += 1;
+        }
+    }
+    if start_byte.is_none() && start_idx == char_pos {
+        start_byte = Some(text.len());
+    }
+    if end_byte.is_none() {
+        match end_opt {
+            None => end_byte = Some(text.len()),
+            Some(end_idx) if end_idx == char_pos => end_byte = Some(text.len()),
+            Some(_) => return Err(error(span, "切片范围无效")),
+        }
+    }
+    let (Some(start_byte), Some(end_byte)) = (start_byte, end_byte) else {
+        return Err(error(span, "切片范围无效"));
+    };
+    if start_byte > end_byte {
+        return Err(error(span, "切片范围无效"));
+    }
+    Ok(text[start_byte..end_byte].to_owned())
+}
+
+fn index_value(object: &VmValue, index: &VmValue, span: &Span) -> Result<VmValue, VmError> {
     match object {
         VmValue::List(items) => {
-            let index = list_index(&index, span)?;
+            let index = list_index(index, span)?;
             items
                 .borrow()
                 .get(index)
@@ -7728,22 +8085,29 @@ fn index_value(object: VmValue, index: VmValue, span: &Span) -> Result<VmValue, 
                 .ok_or_else(|| error(span, format!("列下标 {index} 超出范围")))
         }
         VmValue::Tuple(items) => {
-            let index = list_index(&index, span)?;
+            let index = list_index(index, span)?;
             items
                 .get(index)
                 .cloned()
                 .ok_or_else(|| error(span, format!("元组下标 {index} 超出范围")))
         }
         VmValue::String(text) => {
-            let index = list_index(&index, span)?;
-            text.chars()
-                .nth(index)
-                .map(|character| VmValue::String(character.to_string()))
-                .ok_or_else(|| error(span, format!("文字下标 {index} 超出范围")))
+            let index = list_index(index, span)?;
+            if text.is_ascii() {
+                text.as_bytes()
+                    .get(index)
+                    .map(|&byte| VmValue::String(String::from(byte as char)))
+                    .ok_or_else(|| error(span, format!("文字下标 {index} 超出范围")))
+            } else {
+                text.chars()
+                    .nth(index)
+                    .map(|character| VmValue::String(character.to_string()))
+                    .ok_or_else(|| error(span, format!("文字下标 {index} 超出范围")))
+            }
         }
         VmValue::Map(map) => map
             .borrow()
-            .get(&index)
+            .get(index)
             .cloned()
             .ok_or_else(|| error(span, format!("典中未有键“{index}”"))),
         value => Err(error(span, format!("{}不可用下标读取", value.type_name()))),
@@ -7751,28 +8115,24 @@ fn index_value(object: VmValue, index: VmValue, span: &Span) -> Result<VmValue, 
 }
 
 fn slice_value(
-    object: VmValue,
-    start: VmValue,
-    end: VmValue,
+    object: &VmValue,
+    start: &VmValue,
+    end: &VmValue,
     span: &Span,
 ) -> Result<VmValue, VmError> {
     match object {
         VmValue::List(items) => {
             let items = items.borrow();
-            let (start, end) = bounds(&start, &end, items.len(), span)?;
+            let (start, end) = bounds(start, end, items.len(), span)?;
             Ok(VmValue::List(Rc::new(RefCell::new(
                 items[start..end].to_vec(),
             ))))
         }
         VmValue::Tuple(items) => {
-            let (start, end) = bounds(&start, &end, items.len(), span)?;
+            let (start, end) = bounds(start, end, items.len(), span)?;
             Ok(VmValue::Tuple(Rc::new(items[start..end].to_vec())))
         }
-        VmValue::String(text) => {
-            let characters = text.chars().collect::<Vec<_>>();
-            let (start, end) = bounds(&start, &end, characters.len(), span)?;
-            Ok(VmValue::String(characters[start..end].iter().collect()))
-        }
+        VmValue::String(text) => slice_utf8_no_alloc(text, start, end, span).map(VmValue::String),
         value => Err(error(span, format!("{}不可切片", value.type_name()))),
     }
 }
