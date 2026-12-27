@@ -434,7 +434,7 @@ fn run_function_case_with_timeout(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn run_case_with_timeout(
     file: crate::package::ResolvedPackageFileSnapshot,
     timeout: Duration,
