@@ -256,3 +256,73 @@ fn manifest_max_steps_and_wildcard_files_work_in_standalone_runtime() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn fmt_cli_preserves_comments_supports_check_and_directories() {
+    let dir = temp_dir("fmt_cli");
+    let sub = dir.join("nested");
+    fs::create_dir_all(&sub).unwrap();
+
+    let file_a = dir.join("a.yx");
+    let file_b = sub.join("b.yx");
+    let comment_only = sub.join("notes.yx");
+
+    fs::write(
+        &file_a,
+        "// 顶层注释\n定 和 为 （（1 加 2） 加 3）； // 尾注\n定 串 为 「甲\\r\\n\\t乙」；\n",
+    )
+    .unwrap();
+    fs::write(&file_b, "若 真 则 言 1；终\n").unwrap();
+    fs::write(&comment_only, "# 纯注释文件\n\n// 保留\n").unwrap();
+
+    let yanxu_bin = env!("CARGO_BIN_EXE_yanxu");
+
+    // 1. --check fails on unformatted directory
+    let check_before = Command::new(yanxu_bin)
+        .args(["fmt", "--check", dir.to_str().unwrap()])
+        .output()
+        .expect("run fmt --check before");
+    assert!(
+        !check_before.status.success(),
+        "expected --check to fail before formatting"
+    );
+
+    // 2. --write formats entire directory recursively
+    let write_dir = Command::new(yanxu_bin)
+        .args(["fmt", "--write", dir.to_str().unwrap()])
+        .output()
+        .expect("run fmt --write");
+    assert!(
+        write_dir.status.success(),
+        "fmt --write failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&write_dir.stdout),
+        String::from_utf8_lossy(&write_dir.stderr)
+    );
+
+    let formatted_a = fs::read_to_string(&file_a).unwrap();
+    assert!(formatted_a.contains("// 顶层注释"));
+    assert!(formatted_a.contains("定 和 为 1 加 2 加 3； // 尾注"));
+    assert!(formatted_a.contains("\\r\\n\\t"));
+    assert!(!formatted_a.contains('\r'));
+    assert!(!formatted_a.contains('\t'));
+
+    let formatted_b = fs::read_to_string(&file_b).unwrap();
+    assert_eq!(formatted_b, "若 真 则\n    言 1；\n终\n");
+
+    let formatted_notes = fs::read_to_string(&comment_only).unwrap();
+    assert_eq!(formatted_notes, "# 纯注释文件\n\n// 保留\n");
+
+    // 3. --check now passes cleanly on the whole directory
+    let check_after = Command::new(yanxu_bin)
+        .args(["格", "--检查", dir.to_str().unwrap()])
+        .output()
+        .expect("run 格 --检查 after");
+    assert!(
+        check_after.status.success(),
+        "expected --check to pass after formatting:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&check_after.stdout),
+        String::from_utf8_lossy(&check_after.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
