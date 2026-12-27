@@ -1,6 +1,6 @@
 {
   "name": "tree-sitter-yanxu",
-  "version": "2.0.0-alpha.4",
+  "version": "2.0.0-alpha.5",
   "description": "Tree-sitter grammar for the Yanxu programming language",
   "main": "bindings/node",
   "scripts": {

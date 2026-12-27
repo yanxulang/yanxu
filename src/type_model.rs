@@ -88,6 +88,7 @@ impl fmt::Display for ModuleId {
 pub enum TypeDeclarationKind {
     Class,
     Protocol,
+    Enum,
 }
 
 impl fmt::Display for TypeDeclarationKind {
@@ -95,6 +96,7 @@ impl fmt::Display for TypeDeclarationKind {
         formatter.write_str(match self {
             Self::Class => "类",
             Self::Protocol => "协",
+            Self::Enum => "枚",
         })
     }
 }

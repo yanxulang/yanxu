@@ -3,6 +3,9 @@ module.exports = grammar({
 
   extras: $ => [/\s/, $.comment],
   word: $ => $.identifier,
+  conflicts: $ => [
+    [$.match_statement, $.match_expression],
+  ],
 
   rules: {
     source_file: $ => repeat(choice($._statement, $.public_import_statement, $.public_member_import_statement)),
@@ -10,11 +13,11 @@ module.exports = grammar({
     comment: _ => token(choice(seq('#', /.*/), seq('//', /.*/))),
 
     _statement: $ => choice(
-      $.declaration, $.function_declaration, $.class_declaration, $.protocol_declaration,
-      $.assignment, $.compound_assignment, $.print_statement, $.return_statement,
-      $.import_statement, $.member_import_statement, $.if_statement,
-      $.while_statement, $.for_statement, $.break_statement, $.continue_statement,
-      $.try_statement, $.throw_statement, $.expression_statement
+      $.declaration, $.function_declaration, $.class_declaration, $.enum_declaration,
+      $.protocol_declaration, $.assignment, $.compound_assignment, $.print_statement,
+      $.return_statement, $.import_statement, $.member_import_statement, $.if_statement,
+      $.match_statement, $.while_statement, $.for_statement, $.break_statement,
+      $.continue_statement, $.try_statement, $.throw_statement, $.expression_statement
     ),
 
     declaration: $ => seq(
@@ -74,7 +77,14 @@ module.exports = grammar({
     ),
     member_import_statement: $ => seq('引', $.string, '取', commaSep1($.import_member), choice('；', ';')),
     public_member_import_statement: $ => seq('公', '引', $.string, '取', commaSep1($.import_member), choice('；', ';')),
-    function_declaration: $ => seq(optional('公'), optional('异'), '法', field('name', $.identifier), choice('（', '('),
+    type_param: $ => seq(
+      field('name', $.identifier),
+      optional(seq(choice('：', ':'), $.type_path, repeat(seq('+', $.type_path))))
+    ),
+    type_params: $ => seq('<', commaSep1($.type_param), '>'),
+    type_args: $ => seq('<', commaSep1($.type), '>'),
+    function_declaration: $ => seq(optional('公'), optional('异'), '法', field('name', $.identifier),
+      optional($.type_params), choice('（', '('),
       optional(commaSep1($.parameter)), choice('）', ')'), optional($.type_annotation), '则',
       repeat($._statement), '终'),
     parameter: $ => seq(
@@ -84,20 +94,47 @@ module.exports = grammar({
       optional(seq('为', $.expression))
     ),
     class_declaration: $ => seq(optional('公'), '类', field('name', $.identifier),
-      optional(seq('承', field('superclass', $.type_path))),
-      optional(seq('纳', commaSep1(field('protocol', $.type_path)))),
+      optional($.type_params),
+      optional(seq('承', field('superclass', $.type_path), optional($.type_args))),
+      optional(seq('纳', commaSep1(seq(field('protocol', $.type_path), optional($.type_args))))),
       '则', repeat($.class_member), '终'),
     class_member: $ => choice($.field_declaration, $.method_declaration),
+    enum_declaration: $ => seq(
+      optional('公'),
+      '枚',
+      field('name', $.identifier),
+      optional($.type_params),
+      '则',
+      repeat($.enum_member),
+      '终'
+    ),
+    enum_member: $ => choice($.enum_variant, $.method_declaration),
+    enum_variant: $ => seq(
+      field('name', $.identifier),
+      optional(seq(
+        choice('（', '('),
+        optional(seq(commaSep1($.enum_variant_field), optional(choice(',', '，')))),
+        choice('）', ')')
+      )),
+      optional(choice('；', ';', ',', '，'))
+    ),
+    enum_variant_field: $ => choice(
+      seq(field('name', $.identifier), choice('：', ':'), $.type),
+      $.type
+    ),
     member_modifiers: _ => repeat1(choice('公', '私', '只', '静')),
     field_declaration: $ => seq(optional($.member_modifiers), '域', field('name', $.identifier),
       $.type_annotation, optional(seq('为', $.expression)), choice('；', ';')),
-    method_declaration: $ => seq(optional($.member_modifiers), optional('异'), '法', field('name', $.identifier), choice('（', '('),
+    method_declaration: $ => seq(optional($.member_modifiers), optional('异'), '法', field('name', $.identifier),
+      optional($.type_params), choice('（', '('),
       optional(commaSep1($.parameter)), choice('）', ')'), optional($.type_annotation), '则',
       repeat($._statement), '终'),
-    protocol_declaration: $ => seq(optional('公'), '协', field('name', $.identifier), '则',
+    protocol_declaration: $ => seq(optional('公'), '协', field('name', $.identifier),
+      optional($.type_params), '则',
       repeat(choice($.protocol_field, $.protocol_method)), '终'),
     protocol_field: $ => seq('域', field('name', $.identifier), $.type_annotation, choice('；', ';')),
-    protocol_method: $ => seq(optional('异'), '法', field('name', $.identifier), choice('（', '('),
+    protocol_method: $ => seq(optional('异'), '法', field('name', $.identifier),
+      optional($.type_params), choice('（', '('),
       optional(commaSep1($.parameter)), choice('）', ')'), optional($.type_annotation), choice('；', ';')),
     expression_statement: $ => seq($.expression, choice('；', ';')),
 
@@ -107,6 +144,90 @@ module.exports = grammar({
       repeat($.else_if_clause),
       optional(seq('否则', repeat($._statement))),
       '终'
+    ),
+    match_statement: $ => seq(
+      '匹',
+      $.expression,
+      '则',
+      repeat1($.match_arm),
+      '终'
+    ),
+    match_expression: $ => seq(
+      '匹',
+      $.expression,
+      '则',
+      repeat1($.match_arm),
+      '终'
+    ),
+    match_arm: $ => seq(
+      '案',
+      $.match_pattern,
+      optional(seq('若', $.expression)),
+      choice(
+        seq('=>', choice(
+          $._statement,
+          seq($.expression, optional(choice(',', '，')))
+        )),
+        seq('则', repeat($._statement), '终', optional(choice('；', ';', ',', '，')))
+      )
+    ),
+    match_pattern: $ => prec.left(1, seq(
+      $._match_pattern_atom,
+      repeat(seq('|', $._match_pattern_atom))
+    )),
+    _match_pattern_atom: $ => choice(
+      $.match_variant_pattern,
+      $.match_tuple_pattern,
+      $.match_list_pattern,
+      $.match_typed_pattern,
+      $.match_literal_pattern,
+      $.identifier
+    ),
+    match_literal_pattern: $ => choice(
+      seq('-', $.number),
+      $.number,
+      $.string,
+      '真',
+      '假',
+      '空'
+    ),
+    match_typed_pattern: $ => prec(2, seq($.identifier, $.type_annotation)),
+    match_variant_pattern: $ => prec(3, choice(
+      seq(
+        $.identifier,
+        repeat1(seq('.', $.identifier)),
+        optional(seq(choice('（', '('), optional(commaSep1($.match_pattern)), choice('）', ')')))
+      ),
+      seq(
+        '.',
+        field('variant', $.identifier),
+        optional(seq(choice('（', '('), optional(commaSep1($.match_pattern)), choice('）', ')')))
+      ),
+      seq(
+        field('variant', $.identifier),
+        choice('（', '('),
+        optional(commaSep1($.match_pattern)),
+        choice('）', ')')
+      )
+    )),
+    match_tuple_pattern: $ => seq(
+      choice('（', '('),
+      optional(seq(
+        $.match_pattern,
+        repeat(seq(choice(',', '，'), $.match_pattern)),
+        optional(choice(',', '，'))
+      )),
+      choice('）', ')')
+    ),
+    match_rest_pattern: $ => seq('...', $.identifier, optional($.type_annotation)),
+    match_list_pattern: $ => seq(
+      choice('【', '['),
+      optional(seq(
+        choice($.match_rest_pattern, $.match_pattern),
+        repeat(seq(choice(',', '，'), choice($.match_rest_pattern, $.match_pattern))),
+        optional(choice(',', '，'))
+      )),
+      choice('】', ']')
     ),
     while_statement: $ => seq('当', $.expression, '则', repeat($._statement), '终'),
     for_statement: $ => seq('逐', $.identifier, optional($.type_annotation), '于',
@@ -129,12 +250,12 @@ module.exports = grammar({
     nullable_type: $ => prec(3, seq(choice($.generic_type, $.function_type, $.named_type), choice('?', '？'))),
     generic_type: $ => prec(2, seq($.type_path, '<', commaSep1($.type), '>')),
     function_type: $ => prec(4, seq('法', choice('（', '('), optional(commaSep1($.type)), choice('）', ')'), choice('：', ':'), $.type)),
-    named_type: $ => choice($.type_path, '法', '类', '空'),
+    named_type: $ => choice($.type_path, '法', '类', '协', '枚', '空'),
     type_path: $ => prec.right(10, seq($.identifier, repeat(seq('.', $.identifier)))),
 
     expression: $ => choice(
       $.identifier, $.number, $.string, $.interpolated_string, $.lambda_expression,
-      '真', '假', '空', '此', $.super_expression,
+      $.match_expression, '真', '假', '空', '此', $.super_expression,
       $.list, $.tuple, $.map, $.unary_expression, $.await_expression, $.binary_expression,
       $.type_test_expression, $.call_expression, $.member_expression, $.index_expression
     ),
@@ -175,8 +296,21 @@ module.exports = grammar({
         ['乘', 11], ['*', 11], ['×', 11], ['除', 11], ['/', 11], ['÷', 11], ['整除', 11], ['%', 11]
       ].map(([op, level]) => prec.left(level, seq($.expression, op, $.expression)))
     ),
-    call_expression: $ => prec(13, seq($.expression, choice('（', '('), optional(commaSep($.expression)), choice('）', ')'))),
-    member_expression: $ => prec(13, seq($.expression, '.', $.identifier)),
+    type_apply_expression: $ => prec(13, seq(
+      choice($.identifier, $.member_expression),
+      $.type_args
+    )),
+    call_expression: $ => prec(13, seq(
+      choice($.expression, $.type_apply_expression),
+      choice('（', '('),
+      optional(commaSep($.expression)),
+      choice('）', ')')
+    )),
+    member_expression: $ => prec(13, seq(
+      choice($.expression, $.type_apply_expression),
+      '.',
+      $.identifier
+    )),
     index_expression: $ => prec(13, seq($.expression, choice('【', '['), optional($.expression),
       optional(seq(choice('：', ':'), optional($.expression))), choice('】', ']'))),
 

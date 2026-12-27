@@ -4,7 +4,9 @@
 //! 声明注释。它不执行程序，也不替代完整类型检查器；LSP、REPL 等交互工具可在
 //! 一次构建后共享查询结果。
 
-use crate::ast::{Expr, ExprKind, Literal, Parameter, Stmt, StmtKind, TypeRef};
+use crate::ast::{
+    Expr, ExprKind, Literal, MatchArmBody, Parameter, Stmt, StmtKind, TypeParam, TypeRef,
+};
 use crate::source::Span;
 use crate::token::{Token, TokenKind};
 use std::collections::{HashMap, HashSet};
@@ -15,6 +17,8 @@ pub enum SymbolKind {
     Module,
     Class,
     Protocol,
+    Enum,
+    EnumVariant,
     Function,
     Method,
     Field,
@@ -30,10 +34,12 @@ impl SymbolKind {
             Self::Class => 5,
             Self::Method => 6,
             Self::Field => 8,
+            Self::Enum => 10,
             Self::Protocol => 11,
             Self::Function => 12,
             Self::Variable | Self::Parameter => 13,
             Self::Constant => 14,
+            Self::EnumVariant => 22,
         }
     }
 
@@ -46,6 +52,8 @@ impl SymbolKind {
             Self::Class => 7,
             Self::Protocol => 8,
             Self::Module => 9,
+            Self::Enum => 13,
+            Self::EnumVariant => 20,
             Self::Constant => 21,
         }
     }
@@ -55,6 +63,8 @@ impl SymbolKind {
             Self::Module => "模块",
             Self::Class => "类",
             Self::Protocol => "协",
+            Self::Enum => "枚",
+            Self::EnumVariant => "变体",
             Self::Function => "法",
             Self::Method => "方法",
             Self::Field => "域",
@@ -313,14 +323,19 @@ impl Builder<'_> {
                 }
                 StmtKind::Function {
                     name,
+                    type_params,
                     params,
                     return_type,
                     body,
                     is_async,
-                    ..
                 } => {
-                    let signature =
-                        function_signature(name, params, return_type.as_ref(), *is_async);
+                    let type_param_suffix = format_type_params_detail(type_params);
+                    let signature = function_signature(
+                        &format!("{name}{type_param_suffix}"),
+                        params,
+                        return_type.as_ref(),
+                        *is_async,
+                    );
                     self.add(
                         name,
                         if methods {
@@ -344,10 +359,12 @@ impl Builder<'_> {
                 }
                 StmtKind::Class {
                     name,
+                    type_params,
                     fields,
                     methods,
                     ..
                 } => {
+                    let tp = format_type_params_detail(type_params);
                     self.add(
                         name,
                         SymbolKind::Class,
@@ -355,7 +372,7 @@ impl Builder<'_> {
                         scope,
                         depth,
                         name.clone(),
-                        format!("类 {name}"),
+                        format!("类 {name}{tp}"),
                         container,
                         false,
                     );
@@ -374,11 +391,60 @@ impl Builder<'_> {
                     }
                     self.statements(methods, Scope::document(), depth + 1, Some(name), true);
                 }
+                StmtKind::Enum {
+                    name,
+                    type_params,
+                    variants,
+                    methods,
+                } => {
+                    let tp = format_type_params_detail(type_params);
+                    self.add(
+                        name,
+                        SymbolKind::Enum,
+                        &statement.span,
+                        scope,
+                        depth,
+                        name.clone(),
+                        format!("枚 {name}{tp}"),
+                        container,
+                        false,
+                    );
+                    for variant in variants {
+                        let detail = if variant.fields.is_empty() {
+                            format!("{name}.{}", variant.name)
+                        } else {
+                            let fields_str = variant
+                                .fields
+                                .iter()
+                                .map(|f| match &f.name {
+                                    Some(fname) => format!("{fname}：{}", f.type_ref.name),
+                                    None => f.type_ref.name.clone(),
+                                })
+                                .collect::<Vec<_>>()
+                                .join("，");
+                            format!("{name}.{}（{fields_str}）", variant.name)
+                        };
+                        self.add(
+                            &variant.name,
+                            SymbolKind::EnumVariant,
+                            &variant.span,
+                            Scope::document(),
+                            depth + 1,
+                            name.clone(),
+                            detail,
+                            Some(name),
+                            true,
+                        );
+                    }
+                    self.statements(methods, Scope::document(), depth + 1, Some(name), true);
+                }
                 StmtKind::Protocol {
                     name,
+                    type_params,
                     fields,
                     methods,
                 } => {
+                    let tp = format_type_params_detail(type_params);
                     self.add(
                         name,
                         SymbolKind::Protocol,
@@ -386,7 +452,7 @@ impl Builder<'_> {
                         scope,
                         depth,
                         name.clone(),
-                        format!("协 {name}"),
+                        format!("协 {name}{tp}"),
                         container,
                         false,
                     );
@@ -449,6 +515,39 @@ impl Builder<'_> {
                         self.nested(elif_body, &statement.span, depth, container);
                     }
                     self.nested(else_branch, &statement.span, depth, container);
+                }
+                StmtKind::Match { arms, .. } => {
+                    for arm in arms {
+                        let arm_scope = Scope::from_span(&arm.span);
+                        for (bound_name, span) in arm.pattern.bound_names() {
+                            self.add(
+                                bound_name,
+                                SymbolKind::Constant,
+                                span,
+                                arm_scope,
+                                depth + 1,
+                                "任意".into(),
+                                format!("案 {bound_name}"),
+                                container,
+                                false,
+                            );
+                        }
+                        match &arm.body {
+                            MatchArmBody::Expr(_) => {}
+                            MatchArmBody::Stmt(stmt) => {
+                                self.statements(
+                                    std::slice::from_ref(stmt.as_ref()),
+                                    arm_scope,
+                                    depth + 1,
+                                    container,
+                                    false,
+                                );
+                            }
+                            MatchArmBody::Block(stmts) => {
+                                self.statements(stmts, arm_scope, depth + 1, container, false);
+                            }
+                        }
+                    }
                 }
                 StmtKind::While { body, .. } => {
                     self.nested(body, &statement.span, depth, container)
@@ -671,6 +770,30 @@ fn function_type(params: &[Parameter], result: Option<&TypeRef>, is_async: bool)
             result
         }
     )
+}
+
+fn format_type_params_detail(type_params: &[TypeParam]) -> String {
+    if type_params.is_empty() {
+        return String::new();
+    }
+    let parts = type_params
+        .iter()
+        .map(|tp| {
+            if tp.bounds.is_empty() {
+                tp.name.clone()
+            } else {
+                let bounds = tp
+                    .bounds
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(" + ");
+                format!("{}：{bounds}", tp.name)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("，");
+    format!("<{parts}>")
 }
 
 fn type_name(type_ref: Option<&TypeRef>) -> String {

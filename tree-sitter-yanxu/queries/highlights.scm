@@ -5,8 +5,8 @@
 (identifier) @variable
 
 [
-  "公" "令" "定" "置" "为" "言" "若" "则" "否则若" "或若" "否则" "终"
-  "当" "逐" "于" "跳出" "继续" "异" "候" "法" "类" "承" "父" "协" "纳" "域" "私" "只" "静"
+  "公" "令" "定" "置" "为" "言" "若" "则" "否则若" "或若" "否则" "匹" "案" "终"
+  "当" "逐" "于" "跳出" "继续" "异" "候" "法" "类" "枚" "承" "父" "协" "纳" "域" "私" "只" "静"
   "引" "作" "归" "试" "救" "终了" "抛"
 ] @keyword
 
@@ -35,7 +35,16 @@
 (class_declaration
   (identifier) @type)
 
+(enum_declaration
+  name: (identifier) @type)
+
+(enum_variant
+  name: (identifier) @constant)
+
 (protocol_declaration
   (identifier) @type)
+
+(type_param
+  name: (identifier) @type)
 
 (named_type) @type

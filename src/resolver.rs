@@ -1,4 +1,6 @@
-use crate::ast::{Expr, ExprKind, InterpolationPart, LambdaBody, Stmt, StmtKind};
+use crate::ast::{
+    Expr, ExprKind, InterpolationPart, LambdaBody, MatchArm, MatchArmBody, Stmt, StmtKind,
+};
 use crate::source::Span;
 use std::collections::HashSet;
 use std::fmt;
@@ -48,6 +50,28 @@ impl Resolver {
         Ok(())
     }
 
+    fn resolve_match_arms(&mut self, arms: &[MatchArm]) -> Result<(), SemanticError> {
+        for arm in arms {
+            if let Some(guard) = &arm.guard {
+                self.expression(guard)?;
+            }
+            let bound: Vec<String> = arm
+                .pattern
+                .bound_names()
+                .into_iter()
+                .map(|(n, _)| n.to_owned())
+                .collect();
+            match &arm.body {
+                MatchArmBody::Expr(expr) => self.expression(expr)?,
+                MatchArmBody::Stmt(stmt) => {
+                    self.scope(std::slice::from_ref(stmt.as_ref()), &bound)?
+                }
+                MatchArmBody::Block(stmts) => self.scope(stmts, &bound)?,
+            }
+        }
+        Ok(())
+    }
+
     fn statement(&mut self, statement: &Stmt) -> Result<(), SemanticError> {
         match &statement.kind {
             StmtKind::Let { value, .. }
@@ -72,6 +96,10 @@ impl Resolver {
                     self.scope(elif_body, &[])?;
                 }
                 self.scope(else_branch, &[])
+            }
+            StmtKind::Match { subject, arms } => {
+                self.expression(subject)?;
+                self.resolve_match_arms(arms)
             }
             StmtKind::While { condition, body } => {
                 self.expression(condition)?;
@@ -174,10 +202,47 @@ impl Resolver {
                 self.class_depth -= 1;
                 result
             }
+            StmtKind::Enum {
+                name,
+                variants,
+                methods,
+                ..
+            } => {
+                let mut member_names = HashSet::new();
+                for variant in variants {
+                    if !member_names.insert(&variant.name) {
+                        return Err(self.error(
+                            format!("枚“{name}”重复声明成员“{}”", variant.name),
+                            variant.span.clone(),
+                        ));
+                    }
+                }
+                for method in methods {
+                    let StmtKind::Function {
+                        name: method_name, ..
+                    } = &method.kind
+                    else {
+                        continue;
+                    };
+                    if !member_names.insert(method_name) {
+                        return Err(self.error(
+                            format!("枚“{name}”重复声明成员“{method_name}”"),
+                            method.span.clone(),
+                        ));
+                    }
+                }
+                self.class_depth += 1;
+                self.class_has_superclass.push(false);
+                let result = methods.iter().try_for_each(|method| self.statement(method));
+                self.class_has_superclass.pop();
+                self.class_depth -= 1;
+                result
+            }
             StmtKind::Protocol {
                 name,
                 fields,
                 methods,
+                ..
             } => {
                 let mut members = HashSet::new();
                 for field in fields {
@@ -273,9 +338,13 @@ impl Resolver {
                 self.loop_depth = saved_loop_depth;
                 result
             }
+            ExprKind::Match { subject, arms } => {
+                self.expression(subject)?;
+                self.resolve_match_arms(arms)
+            }
             ExprKind::This => {
                 if self.class_depth == 0 {
-                    Err(self.error("“此”只能用于类之法内", expression.span.clone()))
+                    Err(self.error("“此”只能用于类之法内或枚举方法内", expression.span.clone()))
                 } else {
                     Ok(())
                 }
@@ -303,6 +372,7 @@ impl Resolver {
                 self.expression(right)
             }
             ExprKind::TypeTest { value, .. } => self.expression(value),
+            ExprKind::TypeApply { target, .. } => self.expression(target),
             ExprKind::Call { callee, arguments } => {
                 self.expression(callee)?;
                 arguments
@@ -340,6 +410,7 @@ fn declared_names(statement: &Stmt) -> Vec<(String, Span)> {
         StmtKind::Let { name, .. }
         | StmtKind::Function { name, .. }
         | StmtKind::Class { name, .. }
+        | StmtKind::Enum { name, .. }
         | StmtKind::Protocol { name, .. } => vec![(name.clone(), statement.span.clone())],
         StmtKind::Destructure { pattern, .. } => pattern
             .bound_names()

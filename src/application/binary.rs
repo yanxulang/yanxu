@@ -12,8 +12,9 @@ use super::{
 };
 use crate::ast::Visibility;
 use crate::bytecode::{
-    self, BYTECODE_FORMAT_VERSION, Chunk, ClassPrototype, Constant, FieldPrototype,
-    FunctionPrototype, Instruction, ParameterSpec, ProtocolPrototype,
+    self, BYTECODE_FORMAT_VERSION, Chunk, ClassPrototype, Constant, EnumPrototype,
+    EnumVariantPrototype, FieldPrototype, FunctionPrototype, Instruction, ParameterSpec,
+    ProtocolPrototype,
 };
 use crate::source::{SourceFile, Span};
 use crate::type_model::{
@@ -237,6 +238,7 @@ impl<W: Write> BinWriter<W> {
         self.write_u8(match id.kind {
             TypeDeclarationKind::Class => 0,
             TypeDeclarationKind::Protocol => 1,
+            TypeDeclarationKind::Enum => 2,
         })
     }
 
@@ -525,6 +527,57 @@ impl<W: Write> BinWriter<W> {
             Instruction::JumpIfArgPresent(target) => {
                 self.write_u8(66)?;
                 self.write_usize(*target)
+            }
+            Instruction::DeclareEnum(proto) => {
+                self.write_u8(67)?;
+                self.write_type_id(&proto.type_id)?;
+                self.write_usize(proto.variants.len())?;
+                for variant in &proto.variants {
+                    self.write_str(&variant.name)?;
+                    self.write_usize(variant.field_names.len())?;
+                    for name in &variant.field_names {
+                        self.write_opt_str(name.as_deref())?;
+                    }
+                    self.write_usize(variant.field_types.len())?;
+                    for ty in &variant.field_types {
+                        self.write_runtime_type(ty)?;
+                    }
+                }
+                self.write_usize(proto.method_indices.len())?;
+                for &idx in &proto.method_indices {
+                    self.write_usize(idx)?;
+                }
+                Ok(())
+            }
+            Instruction::TestEnumVariant {
+                enum_link,
+                variant,
+                arity,
+            } => {
+                self.write_u8(68)?;
+                match enum_link {
+                    Some(link) => {
+                        self.write_u8(1)?;
+                        self.write_type_link(link)?;
+                    }
+                    None => self.write_u8(0)?,
+                }
+                self.write_str(variant)?;
+                self.write_usize(*arity)
+            }
+            Instruction::ExtractEnumField(index) => {
+                self.write_u8(69)?;
+                self.write_usize(*index)
+            }
+            Instruction::TestLen {
+                is_tuple,
+                min,
+                exact,
+            } => {
+                self.write_u8(70)?;
+                let flags = u8::from(*is_tuple) | (u8::from(*exact) << 1);
+                self.write_u8(flags)?;
+                self.write_usize(*min)
             }
         }
     }
@@ -968,6 +1021,7 @@ impl<'a> BinReader<'a> {
         let kind = match self.read_u8()? {
             0 => TypeDeclarationKind::Class,
             1 => TypeDeclarationKind::Protocol,
+            2 => TypeDeclarationKind::Enum,
             _ => return Err(application_error("二进制归档类型种类标记非法")),
         };
         Ok(TypeId { module, name, kind })
@@ -1181,6 +1235,66 @@ impl<'a> BinReader<'a> {
                 self.read_usize(MAX_ITEMS_PER_VEC)?,
             )),
             66 => Ok(Instruction::JumpIfArgPresent(self.read_usize(usize::MAX)?)),
+            67 => {
+                let type_id = self.read_type_id()?;
+                let variant_len = self.read_usize(4096.min(self.remaining()))?;
+                let mut variants = Vec::with_capacity(variant_len);
+                for _ in 0..variant_len {
+                    let name = self.read_str()?;
+                    let field_name_len = self.read_usize(256.min(self.remaining()))?;
+                    let mut field_names = Vec::with_capacity(field_name_len);
+                    for _ in 0..field_name_len {
+                        field_names.push(self.read_opt_str()?);
+                    }
+                    let field_type_len = self.read_usize(256.min(self.remaining()))?;
+                    let mut field_types = Vec::with_capacity(field_type_len);
+                    for _ in 0..field_type_len {
+                        field_types.push(self.read_runtime_type(0)?);
+                    }
+                    variants.push(EnumVariantPrototype {
+                        name,
+                        field_names,
+                        field_types,
+                    });
+                }
+                let method_len = self.read_usize(YXB_MAX_FUNCTIONS.min(self.remaining()))?;
+                let mut method_indices = Vec::with_capacity(method_len);
+                for _ in 0..method_len {
+                    method_indices.push(self.read_usize(YXB_MAX_FUNCTIONS)?);
+                }
+                Ok(Instruction::DeclareEnum(Box::new(EnumPrototype {
+                    type_id,
+                    variants,
+                    method_indices,
+                })))
+            }
+            68 => {
+                let enum_link = match self.read_u8()? {
+                    0 => None,
+                    1 => Some(self.read_type_link()?),
+                    _ => return Err(application_error("二进制归档可选标记非法")),
+                };
+                let variant = self.read_str()?;
+                let arity = self.read_usize(256)?;
+                Ok(Instruction::TestEnumVariant {
+                    enum_link,
+                    variant,
+                    arity,
+                })
+            }
+            69 => Ok(Instruction::ExtractEnumField(self.read_usize(256)?)),
+            70 => {
+                let flags = self.read_u8()?;
+                if flags > 3 {
+                    return Err(application_error("二进制归档模式长度检查标记非法"));
+                }
+                let min = self.read_usize(MAX_ITEMS_PER_VEC)?;
+                Ok(Instruction::TestLen {
+                    is_tuple: (flags & 1) != 0,
+                    min,
+                    exact: (flags & 2) != 0,
+                })
+            }
             _ => Err(application_error("二进制归档字节码指令非法")),
         }
     }

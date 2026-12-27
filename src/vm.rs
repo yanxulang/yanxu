@@ -12,8 +12,8 @@ use crate::source::Span;
 use crate::type_model::{ModuleId, RuntimeType, TypeId, TypeLink};
 use crate::{host_events, host_handles, native_abi_v2};
 use exec::{
-    CompiledClassPrototype, EnvIc, ExecChunk, ExecFunction, ExecOp, FastMap, FastType,
-    LoopExitSpec, NO_TYPE, PropIc, PropIcTarget,
+    CompiledClassPrototype, CompiledEnumPrototype, EnvIc, ExecChunk, ExecFunction, ExecOp, FastMap,
+    FastType, LoopExitSpec, NO_TYPE, PropIc, PropIcTarget,
 };
 pub use native::VmNative;
 use native::{NativeKind, StandardNative};
@@ -46,9 +46,13 @@ pub enum VmValue {
     Map(Rc<RefCell<VmMap>>),
     Closure(Rc<VmClosure>),
     BoundMethod(Rc<VmClosure>, Rc<RefCell<VmInstance>>),
+    BoundEnumMethod(Rc<VmClosure>, Rc<VmEnumVariant>),
     Native(Rc<VmNative>),
     Class(Rc<VmClass>),
     Instance(Rc<RefCell<VmInstance>>),
+    Enum(Rc<VmEnum>),
+    EnumVariantCtor(Rc<VmEnum>, usize),
+    EnumVariant(Rc<VmEnumVariant>),
     Module(Rc<VmModule>),
     Protocol(Rc<VmProtocol>),
     Iterator(Rc<RefCell<VmIterator>>),
@@ -88,9 +92,15 @@ impl VmValue {
             Self::List(_) => "列".into(),
             Self::Tuple(_) => "元".into(),
             Self::Map(_) => "典".into(),
-            Self::Closure(_) | Self::BoundMethod(_, _) | Self::Native(_) => "法".into(),
+            Self::Closure(_)
+            | Self::BoundMethod(_, _)
+            | Self::BoundEnumMethod(_, _)
+            | Self::EnumVariantCtor(_, _)
+            | Self::Native(_) => "法".into(),
             Self::Class(_) => "类".into(),
             Self::Instance(instance) => instance.borrow().class.type_id.name.clone(),
+            Self::Enum(_) => "枚".into(),
+            Self::EnumVariant(variant) => variant.enum_def.type_id.name.clone(),
             Self::Module(_) => "模块".into(),
             Self::Protocol(_) => "协".into(),
             Self::Iterator(_) => "遍器".into(),
@@ -167,7 +177,9 @@ impl VmValue {
                 result
             }
             Self::Closure(function) => write!(formatter, "<法 {}>", function.function.name),
-            Self::BoundMethod(function, _) => write!(formatter, "<法 {}>", function.function.name),
+            Self::BoundMethod(function, _) | Self::BoundEnumMethod(function, _) => {
+                write!(formatter, "<法 {}>", function.function.name)
+            }
             Self::Native(function) => write!(formatter, "<天授之法 {}>", function.name),
             Self::Class(class) => write!(formatter, "<类 {}>", class.type_id.name),
             Self::Instance(instance) => {
@@ -176,6 +188,30 @@ impl VmValue {
                     "<{}之实例>",
                     instance.borrow().class.type_id.name
                 )
+            }
+            Self::Enum(enum_def) => write!(formatter, "<枚 {}>", enum_def.type_id.name),
+            Self::EnumVariantCtor(enum_def, idx) => {
+                let vname = enum_def.variants.get(*idx).map_or("?", |v| v.name.as_str());
+                write!(formatter, "<枚构 {}.{}>", enum_def.type_id.name, vname)
+            }
+            Self::EnumVariant(variant) => {
+                let vname = variant
+                    .enum_def
+                    .variants
+                    .get(variant.variant_index)
+                    .map_or("?", |v| v.name.as_str());
+                write!(formatter, "{}.{}", variant.enum_def.type_id.name, vname)?;
+                if !variant.fields.is_empty() {
+                    let ptr = Rc::as_ptr(variant) as usize;
+                    if active.contains(&ptr) {
+                        return formatter.write_str("（<循环引用>）");
+                    }
+                    active.push(ptr);
+                    let result = render_items(formatter, &variant.fields, '（', '）', active);
+                    active.pop();
+                    return result;
+                }
+                Ok(())
             }
             Self::Module(module) => write!(formatter, "<模块 {}>", module.name),
             Self::Protocol(protocol) => write!(formatter, "<协 {}>", protocol.type_id.name),
@@ -202,6 +238,7 @@ fn vm_debug_value(value: &VmValue) -> String {
         VmValue::Iterator(_) => "<遍器>".into(),
         VmValue::Class(class) => format!("<类 {}>", class.type_id),
         VmValue::Protocol(protocol) => format!("<协 {}>", protocol.type_id),
+        VmValue::Enum(enum_def) => format!("<枚 {}>", enum_def.type_id),
         VmValue::Instance(instance) => format!("<{}之实例>", instance.borrow().class.type_id),
         VmValue::Module(module) => format!("<模块 {}>", module.module_id),
         value => value.to_string(),
@@ -333,6 +370,11 @@ enum MapKey {
     String(String),
     Bool(bool),
     Nil,
+    EnumVariant {
+        type_id: TypeId,
+        variant_index: usize,
+        fields: Vec<MapKey>,
+    },
 }
 
 impl MapKey {
@@ -357,6 +399,17 @@ impl MapKey {
             VmValue::String(text) => Some(Self::String(text.clone())),
             VmValue::Bool(flag) => Some(Self::Bool(*flag)),
             VmValue::Nil => Some(Self::Nil),
+            VmValue::EnumVariant(variant) => {
+                let mut fields = Vec::with_capacity(variant.fields.len());
+                for field in &variant.fields {
+                    fields.push(Self::from_value(field)?);
+                }
+                Some(Self::EnumVariant {
+                    type_id: variant.enum_def.type_id.clone(),
+                    variant_index: variant.variant_index,
+                    fields,
+                })
+            }
             _ => None,
         }
     }
@@ -561,6 +614,27 @@ pub struct VmProtocol {
     type_id: TypeId,
 }
 
+pub struct VmEnumVariantDef {
+    name: String,
+    #[allow(dead_code)]
+    field_names: Vec<Option<String>>,
+    field_types: Vec<FastType>,
+}
+
+pub struct VmEnum {
+    type_id: TypeId,
+    variants: Vec<VmEnumVariantDef>,
+    variant_indices: FastMap<String, usize>,
+    methods: FastMap<String, RuntimeMethod>,
+    type_environment: EnvRef,
+}
+
+pub struct VmEnumVariant {
+    enum_def: Rc<VmEnum>,
+    variant_index: usize,
+    fields: Vec<VmValue>,
+}
+
 pub struct VmModule {
     name: String,
     module_id: ModuleId,
@@ -610,7 +684,7 @@ pub struct VmTask {
 enum VmTaskState {
     Pending {
         closure: Rc<VmClosure>,
-        instance: Option<Rc<RefCell<VmInstance>>>,
+        receiver: Option<VmValue>,
         arguments: Vec<VmValue>,
         directory: Rc<PathBuf>,
     },
@@ -2354,12 +2428,17 @@ impl Vm {
                             VmValue::BoundMethod(closure, instance)
                                 if !closure.function.is_async =>
                             {
-                                Some((closure.clone(), Some(instance.clone())))
+                                Some((closure.clone(), Some(VmValue::Instance(instance.clone()))))
+                            }
+                            VmValue::BoundEnumMethod(closure, variant)
+                                if !closure.function.is_async =>
+                            {
+                                Some((closure.clone(), Some(VmValue::EnumVariant(variant.clone()))))
                             }
                             _ => None,
                         };
 
-                        if let Some((closure, instance)) = fast_call_kind {
+                        if let Some((closure, receiver)) = fast_call_kind {
                             let func = &closure.function;
                             if !func.accepts_arity(arg_count) {
                                 Err(error(
@@ -2376,7 +2455,7 @@ impl Vm {
                             } else {
                                 let push_res = self.push_closure_frame_from_stack(
                                     &closure,
-                                    instance,
+                                    receiver,
                                     callee_idx,
                                     arg_count,
                                     &exec.spans[offset],
@@ -2979,6 +3058,62 @@ impl Vm {
                     }
                     None => Err(error(&exec.spans[offset], "协原型下标越界")),
                 },
+                ExecOp::DeclareEnum(index) => {
+                    let span = exec.spans[offset].clone();
+                    self.declare_enum(&exec, index as usize, &current_env, &span, &directory)
+                }
+                ExecOp::TestEnumVariant(index) => {
+                    let span = &exec.spans[offset];
+                    self.test_enum_variant(&exec, index as usize, &current_env, span)
+                        .map(|matched| self.stack.push(VmValue::Bool(matched)))
+                }
+                ExecOp::ExtractEnumField(field_index) => {
+                    let span = &exec.spans[offset];
+                    match self.stack.last() {
+                        Some(VmValue::EnumVariant(variant)) => {
+                            match variant.fields.get(field_index as usize) {
+                                Some(value) => {
+                                    let value = value.clone();
+                                    self.stack.push(value);
+                                    Ok(())
+                                }
+                                None => Err(error(span, "枚举变体字段下标越界")),
+                            }
+                        }
+                        Some(other) => Err(error(
+                            span,
+                            format!("{}非枚举变体值，不可提取字段", other.type_name()),
+                        )),
+                        None => Err(error(span, "值栈为空")),
+                    }
+                }
+                ExecOp::TestLen {
+                    is_tuple,
+                    min,
+                    exact,
+                } => {
+                    let min = min as usize;
+                    let span = &exec.spans[offset];
+                    match self.stack.last() {
+                        Some(VmValue::Tuple(items)) if is_tuple => {
+                            let len = items.len();
+                            let ok = if exact { len == min } else { len >= min };
+                            self.stack.push(VmValue::Bool(ok));
+                            Ok(())
+                        }
+                        Some(VmValue::List(items)) if !is_tuple => {
+                            let len = items.borrow().len();
+                            let ok = if exact { len == min } else { len >= min };
+                            self.stack.push(VmValue::Bool(ok));
+                            Ok(())
+                        }
+                        Some(_) => {
+                            self.stack.push(VmValue::Bool(false));
+                            Ok(())
+                        }
+                        None => Err(error(span, "值栈为空")),
+                    }
+                }
                 ExecOp::Import { path, alias } => {
                     {
                         let active = self.frames.last_mut().expect("active frame");
@@ -3662,7 +3797,7 @@ impl Vm {
     fn push_closure_frame_from_stack(
         &mut self,
         closure: &Rc<VmClosure>,
-        instance: Option<Rc<RefCell<VmInstance>>>,
+        receiver: Option<VmValue>,
         callee_idx: usize,
         arg_count: usize,
         call_span: &Span,
@@ -3770,11 +3905,11 @@ impl Vm {
         let mut debug_param_slots = 0u16;
         let param_count = func.param_names.len();
         let frame_env =
-            if exec_chunk.uses_fast_slots && exec_chunk.has_this_slot == instance.is_some() {
+            if exec_chunk.uses_fast_slots && exec_chunk.has_this_slot == receiver.is_some() {
                 let total_slots = exec_chunk.local_meta.len();
                 self.locals.reserve(total_slots);
-                if let Some(inst) = instance {
-                    self.locals.push(VmValue::Instance(inst));
+                if let Some(recv) = receiver {
+                    self.locals.push(recv);
                 }
                 if let Some(bound) = packed_args {
                     self.locals.extend(bound);
@@ -3796,11 +3931,11 @@ impl Vm {
                 let environment = self.child_env(closure.closure.clone());
                 {
                     let mut env_mut = environment.borrow_mut();
-                    if let Some(inst) = instance {
+                    if let Some(recv) = receiver {
                         env_mut.insert(
                             "此".into(),
                             Binding {
-                                value: VmValue::Instance(inst),
+                                value: recv,
                                 mutable: false,
                                 fast_type: None,
                                 type_environment: None,
@@ -4192,11 +4327,12 @@ impl Vm {
             let linked = match &value {
                 VmValue::Class(class) => &class.type_id,
                 VmValue::Protocol(protocol) => &protocol.type_id,
+                VmValue::Enum(enum_def) => &enum_def.type_id,
                 other => {
                     return Err(error(
                         span,
                         format!(
-                            "字节码类型引用“{link}”链接到{}而非类或协",
+                            "字节码类型引用“{link}”链接到{}而非类、协或枚",
                             other.type_name()
                         ),
                     ));
@@ -4313,6 +4449,8 @@ impl Vm {
                 value,
                 VmValue::Closure(_)
                     | VmValue::BoundMethod(_, _)
+                    | VmValue::BoundEnumMethod(_, _)
+                    | VmValue::EnumVariantCtor(_, _)
                     | VmValue::Native(_)
                     | VmValue::Class(_)
             )),
@@ -4368,7 +4506,7 @@ impl Vm {
                     ("遍器", VmValue::Iterator(_)) if arguments.len() == 1 => Ok(true),
                     ("任务", VmValue::Task(_)) if arguments.len() == 1 => Ok(true),
                     ("套接字", VmValue::Socket(_)) if arguments.is_empty() => Ok(true),
-                    _ if base.target.is_some() => {
+                    _ if !matches!(base_name, "列" | "典" | "元" | "遍器" | "任务" | "套接字") => {
                         self.matches_object_link(value, base, environment, span)
                     }
                     _ => Ok(false),
@@ -4391,11 +4529,14 @@ impl Vm {
                             value,
                             VmValue::Closure(_)
                                 | VmValue::BoundMethod(_, _)
+                                | VmValue::BoundEnumMethod(_, _)
+                                | VmValue::EnumVariantCtor(_, _)
                                 | VmValue::Native(_)
                                 | VmValue::Class(_)
                         )),
                         "类" => Some(matches!(value, VmValue::Class(_))),
                         "协" => Some(matches!(value, VmValue::Protocol(_))),
+                        "枚" => Some(matches!(value, VmValue::Enum(_))),
                         "模块" => Some(matches!(value, VmValue::Module(_))),
                         "对象" => Some(matches!(value, VmValue::Instance(_))),
                         "列" => Some(matches!(value, VmValue::List(_))),
@@ -4430,11 +4571,113 @@ impl Vm {
                 if instance.borrow().class.is_a(&class.type_id))),
             VmValue::Protocol(protocol) => Ok(matches!(value, VmValue::Instance(instance)
                 if instance.borrow().class.is_a(&protocol.type_id))),
+            VmValue::Enum(enum_def) => Ok(matches!(value, VmValue::EnumVariant(variant)
+                if variant.enum_def.type_id == enum_def.type_id)),
             other => Err(error(
                 span,
-                format!("类型路径“{link}”指向{}而非类或协", other.type_name()),
+                format!("类型路径“{link}”指向{}而非类、协或枚", other.type_name()),
             )),
         }
+    }
+
+    fn declare_enum(
+        &mut self,
+        exec: &ExecChunk,
+        index: usize,
+        environment: &EnvRef,
+        span: &Span,
+        directory: &Rc<PathBuf>,
+    ) -> Result<(), VmError> {
+        let prototype: Rc<CompiledEnumPrototype> = exec
+            .enums
+            .get(index)
+            .cloned()
+            .ok_or_else(|| error(span, "枚举原型下标越界"))?;
+        let mut variants = Vec::with_capacity(prototype.variants.len());
+        let mut variant_indices = FastMap::default();
+        for (idx, variant) in prototype.variants.iter().enumerate() {
+            variant_indices.insert(variant.name.clone(), idx);
+            variants.push(VmEnumVariantDef {
+                name: variant.name.clone(),
+                field_names: variant.field_names.clone(),
+                field_types: variant.field_types.clone(),
+            });
+        }
+        let mut methods = FastMap::default();
+        for &method_index in &prototype.method_indices {
+            let func = exec
+                .functions
+                .get(method_index)
+                .cloned()
+                .ok_or_else(|| error(span, "枚举方法原型下标越界"))?;
+            let closure = Rc::new(VmClosure {
+                function: func.clone(),
+                closure: environment.clone(),
+                directory: directory.clone(),
+            });
+            methods.insert(
+                func.name.to_string(),
+                RuntimeMethod {
+                    closure,
+                    owner: prototype.type_id.clone(),
+                },
+            );
+        }
+        let enum_def = Rc::new(VmEnum {
+            type_id: prototype.type_id.clone(),
+            variants,
+            variant_indices,
+            methods,
+            type_environment: environment.clone(),
+        });
+        environment.borrow_mut().insert(
+            prototype.type_id.name.clone(),
+            Binding {
+                value: VmValue::Enum(enum_def),
+                mutable: false,
+                fast_type: Some(FastType::Enum),
+                type_environment: Some(Rc::downgrade(environment)),
+            },
+        );
+        Ok(())
+    }
+
+    fn test_enum_variant(
+        &self,
+        exec: &ExecChunk,
+        index: usize,
+        environment: &EnvRef,
+        span: &Span,
+    ) -> Result<bool, VmError> {
+        let spec = exec
+            .enum_tests
+            .get(index)
+            .ok_or_else(|| error(span, "枚举匹配规格下标越界"))?;
+        let Some(top) = self.stack.last() else {
+            return Err(error(span, "值栈为空"));
+        };
+        let VmValue::EnumVariant(variant) = top else {
+            return Ok(false);
+        };
+        if let Some(link) = &spec.enum_link {
+            match self.resolve_type_link(environment.clone(), link, span)? {
+                VmValue::Enum(target_enum) => {
+                    if variant.enum_def.type_id != target_enum.type_id {
+                        return Ok(false);
+                    }
+                }
+                other => {
+                    return Err(error(
+                        span,
+                        format!("类型路径“{link}”指向{}而非枚", other.type_name()),
+                    ));
+                }
+            }
+        }
+        let Some(vdef) = variant.enum_def.variants.get(variant.variant_index) else {
+            return Ok(false);
+        };
+        Ok(vdef.name == spec.variant.as_ref() && variant.fields.len() == spec.arity)
     }
 
     fn define_class(
@@ -4616,11 +4859,73 @@ impl Vm {
             VmValue::Closure(closure) => {
                 self.call_closure(closure, None, arguments, span, directory)
             }
-            VmValue::BoundMethod(closure, instance) if closure.function.is_async => {
-                self.make_task(closure, Some(instance), arguments, span, directory)
-            }
-            VmValue::BoundMethod(closure, instance) => {
-                self.call_closure(closure, Some(instance), arguments, span, directory)
+            VmValue::BoundMethod(closure, instance) if closure.function.is_async => self.make_task(
+                closure,
+                Some(VmValue::Instance(instance)),
+                arguments,
+                span,
+                directory,
+            ),
+            VmValue::BoundMethod(closure, instance) => self.call_closure(
+                closure,
+                Some(VmValue::Instance(instance)),
+                arguments,
+                span,
+                directory,
+            ),
+            VmValue::BoundEnumMethod(closure, variant) if closure.function.is_async => self
+                .make_task(
+                    closure,
+                    Some(VmValue::EnumVariant(variant)),
+                    arguments,
+                    span,
+                    directory,
+                ),
+            VmValue::BoundEnumMethod(closure, variant) => self.call_closure(
+                closure,
+                Some(VmValue::EnumVariant(variant)),
+                arguments,
+                span,
+                directory,
+            ),
+            VmValue::EnumVariantCtor(enum_def, variant_index) => {
+                let Some(vdef) = enum_def.variants.get(variant_index) else {
+                    return Err(error(span, "枚举变体下标越界"));
+                };
+                if arguments.len() != vdef.field_types.len() {
+                    return Err(error(
+                        span,
+                        format!(
+                            "“{}.{}”应收 {} 个参数，实得 {} 个",
+                            enum_def.type_id.name,
+                            vdef.name,
+                            vdef.field_types.len(),
+                            arguments.len()
+                        ),
+                    ));
+                }
+                for (idx, (expected, value)) in
+                    vdef.field_types.iter().zip(arguments.iter()).enumerate()
+                {
+                    let subject = format!(
+                        "枚举变体“{}.{}”第 {} 项",
+                        enum_def.type_id.name,
+                        vdef.name,
+                        idx + 1
+                    );
+                    self.ensure_fast_type_with_subject(
+                        &subject,
+                        expected,
+                        value,
+                        &enum_def.type_environment,
+                        span,
+                    )?;
+                }
+                Ok(VmValue::EnumVariant(Rc::new(VmEnumVariant {
+                    enum_def,
+                    variant_index,
+                    fields: arguments,
+                })))
             }
             VmValue::Native(native) => {
                 if arguments.len() != native.arity {
@@ -4655,7 +4960,7 @@ impl Vm {
                     }
                     self.call_closure(
                         initializer.closure.clone(),
-                        Some(instance.clone()),
+                        Some(VmValue::Instance(instance.clone())),
                         arguments,
                         span,
                         directory,
@@ -4675,7 +4980,7 @@ impl Vm {
     fn make_task(
         &mut self,
         closure: Rc<VmClosure>,
-        instance: Option<Rc<RefCell<VmInstance>>>,
+        receiver: Option<VmValue>,
         arguments: Vec<VmValue>,
         span: &Span,
         _directory: &Path,
@@ -4695,7 +5000,7 @@ impl Vm {
         Ok(self.alloc_task(VmTask {
             state: VmTaskState::Pending {
                 closure,
-                instance,
+                receiver,
                 arguments,
                 directory,
             },
@@ -4705,13 +5010,13 @@ impl Vm {
     fn call_closure(
         &mut self,
         closure: Rc<VmClosure>,
-        instance: Option<Rc<RefCell<VmInstance>>>,
+        receiver: Option<VmValue>,
         arguments: Vec<VmValue>,
         span: &Span,
         _directory: &Path,
     ) -> Result<VmValue, VmError> {
         let target_depth = self.frames.len();
-        self.push_closure_frame(closure, instance, arguments, span)?;
+        self.push_closure_frame(closure, receiver, arguments, span)?;
         let prev_yield = self.fiber_yield_allowed;
         self.fiber_yield_allowed = false;
         let result = self.run_frames_until(target_depth);
@@ -4722,7 +5027,7 @@ impl Vm {
     fn push_closure_frame(
         &mut self,
         closure: Rc<VmClosure>,
-        instance: Option<Rc<RefCell<VmInstance>>>,
+        receiver: Option<VmValue>,
         mut arguments: Vec<VmValue>,
         span: &Span,
     ) -> Result<(), VmError> {
@@ -4822,11 +5127,11 @@ impl Vm {
         #[cfg(feature = "full-toolchain")]
         let mut debug_param_slots = 0u16;
         let frame_env =
-            if exec_chunk.uses_fast_slots && exec_chunk.has_this_slot == instance.is_some() {
+            if exec_chunk.uses_fast_slots && exec_chunk.has_this_slot == receiver.is_some() {
                 let total_slots = exec_chunk.local_meta.len();
                 self.locals.reserve(total_slots);
-                if let Some(inst) = instance {
-                    self.locals.push(VmValue::Instance(inst));
+                if let Some(recv) = receiver {
+                    self.locals.push(recv);
                 }
                 let param_count = bound_args.len();
                 self.locals.extend(bound_args);
@@ -4844,11 +5149,11 @@ impl Vm {
                 let environment = self.child_env(closure.closure.clone());
                 {
                     let mut env_mut = environment.borrow_mut();
-                    if let Some(inst) = instance {
+                    if let Some(recv) = receiver {
                         env_mut.insert(
                             "此".into(),
                             Binding {
-                                value: VmValue::Instance(inst),
+                                value: recv,
                                 mutable: false,
                                 fast_type: None,
                                 type_environment: None,
@@ -5049,6 +5354,53 @@ impl Vm {
                 )?;
                 Ok(VmValue::Closure(method.closure.clone()))
             }
+            VmValue::Enum(enum_def) => {
+                if let Some(&variant_index) = enum_def.variant_indices.get(name) {
+                    if enum_def.variants[variant_index].field_types.is_empty() {
+                        return Ok(VmValue::EnumVariant(Rc::new(VmEnumVariant {
+                            enum_def,
+                            variant_index,
+                            fields: Vec::new(),
+                        })));
+                    }
+                    return Ok(VmValue::EnumVariantCtor(enum_def, variant_index));
+                }
+                let method = enum_def
+                    .methods
+                    .get(name)
+                    .filter(|method| method.closure.function.is_static)
+                    .ok_or_else(|| {
+                        error(
+                            span,
+                            format!("枚“{}”无变体或静法“{name}”", enum_def.type_id.name),
+                        )
+                    })?;
+                self.check_access(
+                    method.closure.function.visibility,
+                    &method.owner,
+                    name,
+                    span,
+                )?;
+                Ok(VmValue::Closure(method.closure.clone()))
+            }
+            VmValue::EnumVariant(variant) => {
+                let method = variant.enum_def.methods.get(name).ok_or_else(|| {
+                    error(
+                        span,
+                        format!("枚“{}”无成员法“{name}”", variant.enum_def.type_id.name),
+                    )
+                })?;
+                if method.closure.function.is_static {
+                    return Err(error(span, format!("“{name}”乃静法")));
+                }
+                self.check_access(
+                    method.closure.function.visibility,
+                    &method.owner,
+                    name,
+                    span,
+                )?;
+                Ok(VmValue::BoundEnumMethod(method.closure.clone(), variant))
+            }
             VmValue::Module(module) => {
                 if !module.exports.contains(name) {
                     return Err(error(span, format!("模块“{}”未导出“{name}”", module.name)));
@@ -5146,7 +5498,11 @@ impl Vm {
     fn ensure_value_budget_fast(&self, value: &VmValue, span: &Span) -> Result<(), VmError> {
         if matches!(
             value,
-            VmValue::List(_) | VmValue::Tuple(_) | VmValue::Map(_) | VmValue::Bytes(_)
+            VmValue::List(_)
+                | VmValue::Tuple(_)
+                | VmValue::Map(_)
+                | VmValue::Bytes(_)
+                | VmValue::EnumVariant(_)
         ) {
             self.ensure_value_budget(value, span)
         } else {
@@ -5186,6 +5542,14 @@ impl Vm {
                     .map_err(|message| error(span, message))?;
                 for item in items.iter() {
                     self.ensure_value_budget_inner(item, span, visited)?;
+                }
+            }
+            VmValue::EnumVariant(variant) => {
+                if !visited.insert(Rc::as_ptr(variant) as usize) {
+                    return Ok(());
+                }
+                for field in &variant.fields {
+                    self.ensure_value_budget_inner(field, span, visited)?;
                 }
             }
             VmValue::Map(map) => {
@@ -5461,7 +5825,7 @@ impl Vm {
                 if let Some(start) = start {
                     let started = self.call_closure(
                         start,
-                        Some(instance.clone()),
+                        Some(VmValue::Instance(instance.clone())),
                         Vec::new(),
                         span,
                         directory,
@@ -5538,8 +5902,13 @@ impl Vm {
                     .method("遍次")
                     .map(|method| method.closure.clone())
                     .ok_or_else(|| error(span, "对象未实现“遍次”"))?;
-                let value =
-                    self.call_closure(method, Some(instance.clone()), Vec::new(), span, directory)?;
+                let value = self.call_closure(
+                    method,
+                    Some(VmValue::Instance(instance.clone())),
+                    Vec::new(),
+                    span,
+                    directory,
+                )?;
                 parse_iterator_result(value, span)
             }
             VmIterator::Mapped { source, mapper } => self
@@ -5828,10 +6197,10 @@ impl Vm {
         match state {
             VmTaskState::Pending {
                 closure,
-                instance,
+                receiver,
                 arguments,
                 directory,
-            } => match self.call_closure(closure, instance, arguments, span, &directory) {
+            } => match self.call_closure(closure, receiver, arguments, span, &directory) {
                 Ok(value) => {
                     task.borrow_mut().state = VmTaskState::Completed(value.clone());
                     Ok(value)
@@ -6099,7 +6468,7 @@ impl Vm {
             match state {
                 VmTaskState::Pending {
                     closure,
-                    instance,
+                    receiver,
                     arguments,
                     ..
                 } => {
@@ -6108,7 +6477,7 @@ impl Vm {
                     self.handlers.clear();
                     self.finally_completions.clear();
                     self.frames.clear();
-                    match self.push_closure_frame(closure, instance, arguments, span) {
+                    match self.push_closure_frame(closure, receiver, arguments, span) {
                         Ok(()) => {
                             fibers.push(Fiber {
                                 task: task.clone(),
@@ -8698,7 +9067,11 @@ impl Vm {
                     })
                     .collect::<Result<Vec<_>, VmError>>()?,
             ),
-            VmValue::Closure(_) | VmValue::BoundMethod(_, _) | VmValue::Native(_) => {
+            VmValue::Closure(_)
+            | VmValue::BoundMethod(_, _)
+            | VmValue::BoundEnumMethod(_, _)
+            | VmValue::EnumVariantCtor(_, _)
+            | VmValue::Native(_) => {
                 let callback = self
                     .host_state
                     .callbacks
@@ -9909,6 +10282,11 @@ impl Vm {
                     self.track_value_tree_inner(item, visited);
                 }
             }
+            VmValue::EnumVariant(variant) => {
+                for field in &variant.fields {
+                    self.track_value_tree_inner(field, visited);
+                }
+            }
             _ => {}
         }
     }
@@ -10415,9 +10793,26 @@ fn values_equal(left: &VmValue, right: &VmValue) -> bool {
         (VmValue::BoundMethod(lf, li), VmValue::BoundMethod(rf, ri)) => {
             Rc::ptr_eq(lf, rf) && Rc::ptr_eq(li, ri)
         }
+        (VmValue::BoundEnumMethod(lf, lv), VmValue::BoundEnumMethod(rf, rv)) => {
+            Rc::ptr_eq(lf, rf) && Rc::ptr_eq(lv, rv)
+        }
         (VmValue::Native(left), VmValue::Native(right)) => Rc::ptr_eq(left, right),
         (VmValue::Class(left), VmValue::Class(right)) => Rc::ptr_eq(left, right),
         (VmValue::Protocol(left), VmValue::Protocol(right)) => Rc::ptr_eq(left, right),
+        (VmValue::Enum(left), VmValue::Enum(right)) => Rc::ptr_eq(left, right),
+        (VmValue::EnumVariantCtor(le, li), VmValue::EnumVariantCtor(re, ri)) => {
+            Rc::ptr_eq(le, re) && li == ri
+        }
+        (VmValue::EnumVariant(left), VmValue::EnumVariant(right)) => {
+            left.enum_def.type_id == right.enum_def.type_id
+                && left.variant_index == right.variant_index
+                && left.fields.len() == right.fields.len()
+                && left
+                    .fields
+                    .iter()
+                    .zip(right.fields.iter())
+                    .all(|(l, r)| values_equal(l, r))
+        }
         (VmValue::Instance(left), VmValue::Instance(right)) => Rc::ptr_eq(left, right),
         (VmValue::Module(left), VmValue::Module(right)) => Rc::ptr_eq(left, right),
         (VmValue::Iterator(left), VmValue::Iterator(right)) => Rc::ptr_eq(left, right),
@@ -10713,12 +11108,21 @@ fn bounds(
     Ok((start, end))
 }
 
+fn is_valid_map_key(value: &VmValue) -> bool {
+    match value {
+        VmValue::Int(_)
+        | VmValue::Number(_)
+        | VmValue::String(_)
+        | VmValue::Bool(_)
+        | VmValue::Nil => true,
+        VmValue::EnumVariant(variant) => variant.fields.iter().all(is_valid_map_key),
+        _ => false,
+    }
+}
+
 fn map_insert(map: &mut VmMap, key: VmValue, value: VmValue, span: &Span) -> Result<(), VmError> {
-    if !matches!(
-        key,
-        VmValue::Int(_) | VmValue::Number(_) | VmValue::String(_) | VmValue::Bool(_) | VmValue::Nil
-    ) {
-        return Err(error(span, "典键须为数、文、理或空"));
+    if !is_valid_map_key(&key) {
+        return Err(error(span, "典键须为数、文、理、空或可哈希枚举值"));
     }
     map.insert_checked(key, value);
     Ok(())
@@ -10730,6 +11134,11 @@ fn deep_clone(value: &VmValue) -> VmValue {
             items.borrow().iter().map(deep_clone).collect(),
         ))),
         VmValue::Tuple(items) => VmValue::Tuple(Rc::new(items.iter().map(deep_clone).collect())),
+        VmValue::EnumVariant(variant) => VmValue::EnumVariant(Rc::new(VmEnumVariant {
+            enum_def: variant.enum_def.clone(),
+            variant_index: variant.variant_index,
+            fields: variant.fields.iter().map(deep_clone).collect(),
+        })),
         VmValue::Map(map) => VmValue::Map(Rc::new(RefCell::new(VmMap::from_entries(
             map.borrow()
                 .entries
@@ -11158,7 +11567,12 @@ fn vm_string_table(
 fn ensure_callable(value: &VmValue, span: &Span) -> Result<(), VmError> {
     if matches!(
         value,
-        VmValue::Closure(_) | VmValue::BoundMethod(_, _) | VmValue::Native(_) | VmValue::Class(_)
+        VmValue::Closure(_)
+            | VmValue::BoundMethod(_, _)
+            | VmValue::BoundEnumMethod(_, _)
+            | VmValue::EnumVariantCtor(_, _)
+            | VmValue::Native(_)
+            | VmValue::Class(_)
     ) {
         Ok(())
     } else {
@@ -11333,6 +11747,28 @@ fn mark_instance(instance: &Rc<RefCell<VmInstance>>, marked: &mut HashSet<usize>
     }
 }
 
+fn mark_enum(enum_def: &Rc<VmEnum>, marked: &mut HashSet<usize>) {
+    let id = Rc::as_ptr(enum_def) as usize;
+    if !marked.insert(id) {
+        return;
+    }
+    mark_environment(&enum_def.type_environment, marked);
+    for method in enum_def.methods.values() {
+        mark_environment(&method.closure.closure, marked);
+    }
+}
+
+fn mark_enum_variant(variant: &Rc<VmEnumVariant>, marked: &mut HashSet<usize>) {
+    let id = Rc::as_ptr(variant) as usize;
+    if !marked.insert(id) {
+        return;
+    }
+    mark_enum(&variant.enum_def, marked);
+    for field in &variant.fields {
+        mark_value(field, marked);
+    }
+}
+
 fn mark_value(value: &VmValue, marked: &mut HashSet<usize>) {
     match value {
         VmValue::Closure(closure) => {
@@ -11341,6 +11777,10 @@ fn mark_value(value: &VmValue, marked: &mut HashSet<usize>) {
         VmValue::BoundMethod(closure, instance) => {
             mark_environment(&closure.closure, marked);
             mark_instance(instance, marked);
+        }
+        VmValue::BoundEnumMethod(closure, variant) => {
+            mark_environment(&closure.closure, marked);
+            mark_enum_variant(variant, marked);
         }
         VmValue::List(items) => {
             let id = Rc::as_ptr(items) as usize;
@@ -11372,6 +11812,10 @@ fn mark_value(value: &VmValue, marked: &mut HashSet<usize>) {
         }
         VmValue::Class(class) => mark_class(class, marked),
         VmValue::Instance(instance) => mark_instance(instance, marked),
+        VmValue::Enum(enum_def) | VmValue::EnumVariantCtor(enum_def, _) => {
+            mark_enum(enum_def, marked);
+        }
+        VmValue::EnumVariant(variant) => mark_enum_variant(variant, marked),
         VmValue::Module(module) => mark_environment(&module.environment, marked),
         VmValue::Iterator(iterator) => {
             let id = Rc::as_ptr(iterator) as usize;
@@ -11407,13 +11851,13 @@ fn mark_value(value: &VmValue, marked: &mut HashSet<usize>) {
                 match &guard.state {
                     VmTaskState::Pending {
                         closure,
-                        instance,
+                        receiver,
                         arguments,
                         ..
                     } => {
                         mark_environment(&closure.closure, marked);
-                        if let Some(instance) = instance {
-                            mark_instance(instance, marked);
+                        if let Some(receiver) = receiver {
+                            mark_value(receiver, marked);
                         }
                         for value in arguments {
                             mark_value(value, marked);

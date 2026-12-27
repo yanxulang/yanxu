@@ -4,8 +4,8 @@
 //! 仅在必要处保留全角括号。
 
 use crate::ast::{
-    Expr, ExprKind, FieldDecl, InterpolationPart, LambdaBody, Literal, Parameter, Pattern,
-    PatternKind, Stmt, StmtKind, TypeRef, Visibility,
+    EnumVariantDecl, Expr, ExprKind, FieldDecl, InterpolationPart, LambdaBody, Literal, MatchArm,
+    MatchArmBody, Parameter, Pattern, PatternKind, Stmt, StmtKind, TypeParam, TypeRef, Visibility,
 };
 use crate::source::Span;
 use crate::token::{Token, TokenKind};
@@ -353,7 +353,9 @@ impl SourceTrivia {
                 | TokenKind::While
                 | TokenKind::For
                 | TokenKind::Try
+                | TokenKind::Match
                 | TokenKind::Class
+                | TokenKind::Enum
                 | TokenKind::Protocol => {
                     depth += 1;
                 }
@@ -375,7 +377,7 @@ impl SourceTrivia {
     /// 判断 `TokenKind::Function` 是带 `则...终` 的函数体还是协中仅以 `；` 结束的签名，
     /// 或是类型注解里的函数类型 `法（...）：...`。
     fn function_token_has_body(&self, fn_idx: usize, limit: (usize, usize)) -> bool {
-        // 函数类型注解总是直接接 `（`（无函数名），而函数声明接标识符再接 `（`。
+        // 函数类型注解总是直接接 `（`（无函数名），而函数声明接标识符（及可选泛型参数 `<...>`）再接 `（`。
         let Some(next) = self.tokens.get(fn_idx + 1) else {
             return false;
         };
@@ -383,6 +385,31 @@ impl SourceTrivia {
             return false;
         }
         let mut idx = fn_idx + 2;
+        if self
+            .tokens
+            .get(idx)
+            .is_some_and(|t| t.kind == TokenKind::Less)
+        {
+            let mut angle_depth = 0usize;
+            while idx < self.tokens.len() {
+                let token = &self.tokens[idx];
+                if span_start(&token.span) >= limit || token.kind == TokenKind::Eof {
+                    return false;
+                }
+                match token.kind {
+                    TokenKind::Less => angle_depth += 1,
+                    TokenKind::Greater => {
+                        angle_depth = angle_depth.saturating_sub(1);
+                        if angle_depth == 0 {
+                            idx += 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                idx += 1;
+            }
+        }
         if self
             .tokens
             .get(idx)
@@ -493,7 +520,8 @@ fn expr_precedence(expression: &Expr) -> Precedence {
         | ExprKind::Super { .. }
         | ExprKind::List(_)
         | ExprKind::Tuple(_)
-        | ExprKind::Map(_) => Precedence::Primary,
+        | ExprKind::Map(_)
+        | ExprKind::Match { .. } => Precedence::Primary,
         ExprKind::Lambda { body, .. } => match body {
             LambdaBody::Expr(_) => Precedence::Lowest,
             LambdaBody::Block(_) => Precedence::Primary,
@@ -501,7 +529,8 @@ fn expr_precedence(expression: &Expr) -> Precedence {
         ExprKind::Call { .. }
         | ExprKind::Get { .. }
         | ExprKind::Index { .. }
-        | ExprKind::Slice { .. } => Precedence::Postfix,
+        | ExprKind::Slice { .. }
+        | ExprKind::TypeApply { .. } => Precedence::Postfix,
         ExprKind::Unary { .. } | ExprKind::Await { .. } => Precedence::Unary,
         ExprKind::TypeTest { .. } => Precedence::TypeTest,
         ExprKind::Binary { operator, .. } => binary_precedence(operator),
@@ -511,12 +540,16 @@ fn expr_precedence(expression: &Expr) -> Precedence {
 fn is_top_level_block_decl(statement: &Stmt) -> bool {
     matches!(
         statement.kind,
-        StmtKind::Function { .. } | StmtKind::Class { .. } | StmtKind::Protocol { .. }
+        StmtKind::Function { .. }
+            | StmtKind::Class { .. }
+            | StmtKind::Enum { .. }
+            | StmtKind::Protocol { .. }
     )
 }
 
 enum ClassMember<'a> {
     Field(&'a FieldDecl),
+    Variant(&'a EnumVariantDecl),
     Method(&'a Stmt),
 }
 
@@ -524,6 +557,7 @@ impl ClassMember<'_> {
     fn span(&self) -> &Span {
         match self {
             Self::Field(field) => &field.span,
+            Self::Variant(variant) => &variant.span,
             Self::Method(method) => &method.span,
         }
     }
@@ -1047,8 +1081,21 @@ impl Formatter {
                 self.emit_trailing_inline_comment_at(stmt_end);
                 self.output.push('\n');
             }
+            StmtKind::Match { subject, arms } => {
+                self.indent(depth);
+                self.format_match(
+                    subject,
+                    arms,
+                    &statement.span,
+                    depth,
+                    before_len,
+                    hoist_mark,
+                );
+                self.output.push('\n');
+            }
             StmtKind::Function {
                 name,
+                type_params,
                 params,
                 return_type,
                 body,
@@ -1061,6 +1108,7 @@ impl Formatter {
                 self.function_parts(
                     &statement.span,
                     name,
+                    type_params,
                     params,
                     return_type.as_ref(),
                     body,
@@ -1072,15 +1120,22 @@ impl Formatter {
             }
             StmtKind::Class {
                 name,
+                type_params,
                 superclass,
+                superclass_args,
                 protocols,
+                protocol_args,
                 fields,
                 methods,
             } => {
-                let header_after = protocols
+                let header_after = protocol_args
                     .last()
-                    .map(|path| span_end(&path.span))
+                    .and_then(|args| args.last())
+                    .map(|ty| span_end(&ty.span))
+                    .or_else(|| protocols.last().map(|path| span_end(&path.span)))
+                    .or_else(|| superclass_args.last().map(|ty| span_end(&ty.span)))
                     .or_else(|| superclass.as_ref().map(|path| span_end(&path.span)))
+                    .or_else(|| type_params.last().map(|tp| span_end(&tp.span)))
                     .unwrap_or_else(|| span_start(&statement.span));
                 let then_span = self.trivia.as_ref().and_then(|trivia| {
                     trivia
@@ -1098,19 +1153,23 @@ impl Formatter {
                 }
                 self.output.push_str("类 ");
                 self.output.push_str(name);
+                self.type_params(type_params);
                 if let Some(superclass) = superclass {
                     self.output.push_str(" 承 ");
                     self.output.push_str(&superclass.to_string());
+                    self.type_args(superclass_args);
                 }
                 if !protocols.is_empty() {
                     self.output.push_str(" 纳 ");
-                    self.output.push_str(
-                        &protocols
-                            .iter()
-                            .map(ToString::to_string)
-                            .collect::<Vec<_>>()
-                            .join("，"),
-                    );
+                    for (idx, protocol) in protocols.iter().enumerate() {
+                        if idx > 0 {
+                            self.output.push('，');
+                        }
+                        self.output.push_str(&protocol.to_string());
+                        if let Some(args) = protocol_args.get(idx) {
+                            self.type_args(args);
+                        }
+                    }
                 }
                 self.output.push_str(" 则");
                 if let Some(then_span) = &then_span {
@@ -1140,14 +1199,74 @@ impl Formatter {
                 self.emit_trailing_inline_comment_at(stmt_end);
                 self.output.push('\n');
             }
+            StmtKind::Enum {
+                name,
+                type_params,
+                variants,
+                methods,
+            } => {
+                let header_after = type_params
+                    .last()
+                    .map(|tp| span_end(&tp.span))
+                    .unwrap_or_else(|| span_start(&statement.span));
+                let then_span = self.trivia.as_ref().and_then(|trivia| {
+                    trivia
+                        .find_first_keyword(header_after, stmt_end, &TokenKind::Then)
+                        .cloned()
+                });
+                let end_span = self
+                    .trivia
+                    .as_ref()
+                    .and_then(|trivia| trivia.find_closing_end(&statement.span).cloned());
+
+                self.indent(depth);
+                if statement.public {
+                    self.output.push_str("公 ");
+                }
+                self.output.push_str("枚 ");
+                self.output.push_str(name);
+                self.type_params(type_params);
+                self.output.push_str(" 则");
+                if let Some(then_span) = &then_span {
+                    self.hoist_comments_before(span_end(then_span));
+                    self.emit_trailing_inline_comment_at(span_end(then_span));
+                }
+                self.output.push('\n');
+                self.finish_with_hoisted(before_len, depth, hoist_mark);
+
+                let mut members: Vec<ClassMember<'_>> = variants
+                    .iter()
+                    .map(ClassMember::Variant)
+                    .chain(methods.iter().map(ClassMember::Method))
+                    .collect();
+                if self.trivia.is_some() {
+                    members.sort_by_key(|member| self.effective_start(member.span()));
+                }
+                self.class_members(
+                    &members,
+                    depth + 1,
+                    end_span.as_ref().map(span_start),
+                    false,
+                );
+
+                self.indent(depth);
+                self.output.push('终');
+                self.emit_trailing_inline_comment_at(stmt_end);
+                self.output.push('\n');
+            }
             StmtKind::Protocol {
                 name,
+                type_params,
                 fields,
                 methods,
             } => {
+                let header_after = type_params
+                    .last()
+                    .map(|tp| span_end(&tp.span))
+                    .unwrap_or_else(|| span_start(&statement.span));
                 let then_span = self.trivia.as_ref().and_then(|trivia| {
                     trivia
-                        .find_first_keyword(span_start(&statement.span), stmt_end, &TokenKind::Then)
+                        .find_first_keyword(header_after, stmt_end, &TokenKind::Then)
                         .cloned()
                 });
                 let end_span = self
@@ -1161,6 +1280,7 @@ impl Formatter {
                 }
                 self.output.push_str("协 ");
                 self.output.push_str(name);
+                self.type_params(type_params);
                 self.output.push_str(" 则");
                 if let Some(then_span) = &then_span {
                     self.hoist_comments_before(span_end(then_span));
@@ -1305,6 +1425,7 @@ impl Formatter {
         &mut self,
         stmt_span: &Span,
         name: &str,
+        type_params: &[TypeParam],
         params: &[Parameter],
         return_type: Option<&TypeRef>,
         body: &[Stmt],
@@ -1317,6 +1438,7 @@ impl Formatter {
         let header_after = return_type
             .map(|ty| span_end(&ty.span))
             .or_else(|| params.last().map(|param| span_end(&param.span)))
+            .or_else(|| type_params.last().map(|tp| span_end(&tp.span)))
             .unwrap_or_else(|| span_start(stmt_span));
         let then_span = self.trivia.as_ref().and_then(|trivia| {
             trivia
@@ -1333,6 +1455,7 @@ impl Formatter {
         }
         self.output.push_str("法 ");
         self.output.push_str(name);
+        self.type_params(type_params);
         self.parameters(params, depth);
         self.type_ref(return_type);
         self.output.push_str(" 则");
@@ -1349,6 +1472,219 @@ impl Formatter {
         self.output.push('终');
         self.emit_trailing_inline_comment_at(stmt_end);
         self.output.push('\n');
+    }
+
+    fn type_params(&mut self, type_params: &[TypeParam]) {
+        if type_params.is_empty() {
+            return;
+        }
+        self.output.push('<');
+        for (idx, param) in type_params.iter().enumerate() {
+            if idx > 0 {
+                self.output.push('，');
+            }
+            self.output.push_str(&param.name);
+            if !param.bounds.is_empty() {
+                self.output.push('：');
+                for (bidx, bound) in param.bounds.iter().enumerate() {
+                    if bidx > 0 {
+                        self.output.push_str(" + ");
+                    }
+                    self.output.push_str(&bound.to_string());
+                }
+            }
+        }
+        self.output.push('>');
+    }
+
+    fn type_args(&mut self, type_args: &[TypeRef]) {
+        if type_args.is_empty() {
+            return;
+        }
+        self.output.push('<');
+        for (idx, arg) in type_args.iter().enumerate() {
+            if idx > 0 {
+                self.output.push('，');
+            }
+            self.output.push_str(&arg.name);
+        }
+        self.output.push('>');
+    }
+
+    fn enum_variant(&mut self, variant: &EnumVariantDecl, depth: usize) {
+        let before_len = self.output.len();
+        let hoist_mark = self.hoisted_comments.len();
+        let variant_end = span_end(&variant.span);
+        self.indent(depth);
+        self.output.push_str(&variant.name);
+        if !variant.fields.is_empty() {
+            self.output.push('（');
+            for (idx, field) in variant.fields.iter().enumerate() {
+                if idx > 0 {
+                    self.output.push('，');
+                }
+                if let Some(fname) = &field.name {
+                    self.output.push_str(fname);
+                    self.output.push('：');
+                }
+                self.output.push_str(&field.type_ref.name);
+            }
+            self.output.push('）');
+        }
+        self.output.push('；');
+        self.hoist_comments_before(variant_end);
+        self.emit_trailing_inline_comment_at(variant_end);
+        self.output.push('\n');
+        self.finish_with_hoisted(before_len, depth, hoist_mark);
+    }
+
+    fn format_match(
+        &mut self,
+        subject: &Expr,
+        arms: &[MatchArm],
+        match_span: &Span,
+        depth: usize,
+        before_len: usize,
+        hoist_mark: usize,
+    ) {
+        self.format_match_inner(
+            subject, arms, match_span, depth, true, before_len, hoist_mark,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn format_match_inner(
+        &mut self,
+        subject: &Expr,
+        arms: &[MatchArm],
+        match_span: &Span,
+        depth: usize,
+        is_stmt: bool,
+        before_len: usize,
+        hoist_mark: usize,
+    ) {
+        let match_end = span_end(match_span);
+        let then_span = self.trivia.as_ref().and_then(|trivia| {
+            trivia
+                .find_first_keyword(span_end(&subject.span), match_end, &TokenKind::Then)
+                .cloned()
+        });
+        let end_span = self
+            .trivia
+            .as_ref()
+            .and_then(|trivia| trivia.find_closing_end(match_span).cloned());
+
+        self.output.push_str("匹 ");
+        self.expression(subject, depth);
+        self.output.push_str(" 则");
+        if let Some(then_span) = &then_span {
+            self.hoist_comments_before(span_end(then_span));
+            self.emit_trailing_inline_comment_at(span_end(then_span));
+        }
+        self.output.push('\n');
+        if is_stmt {
+            self.finish_with_hoisted(before_len, depth, hoist_mark);
+        }
+
+        let mut prev_line: Option<usize> = None;
+        for arm in arms {
+            let arm_start = span_start(&arm.span);
+            let arm_end = span_end(&arm.span);
+            self.emit_leading_comments(arm_start, depth + 1, &mut prev_line);
+            if let Some(prev) = prev_line
+                && self.has_blank_between(prev, arm_start.0)
+            {
+                self.output.push('\n');
+            }
+            let arm_before = self.output.len();
+            let arm_hoist = self.hoisted_comments.len();
+            self.indent(depth + 1);
+            self.output.push_str("案 ");
+            self.pattern(&arm.pattern);
+            if let Some(guard) = &arm.guard {
+                self.output.push_str(" 若 ");
+                self.expression(guard, depth + 1);
+            }
+            match &arm.body {
+                MatchArmBody::Expr(expr) => {
+                    self.output.push_str(" => ");
+                    self.expression(expr, depth + 1);
+                    self.output.push('；');
+                    self.hoist_comments_before(arm_end);
+                    self.emit_trailing_inline_comment_at(arm_end);
+                    self.output.push('\n');
+                    self.finish_with_hoisted(arm_before, depth + 1, arm_hoist);
+                }
+                MatchArmBody::Stmt(stmt) => {
+                    self.output.push_str(" => ");
+                    let stmt_insert_pos = self.output.len();
+                    self.statement(stmt, depth + 1);
+                    let leading_indent = "    ".repeat(depth + 1);
+                    if self.output[stmt_insert_pos..].starts_with(&leading_indent) {
+                        self.output.replace_range(
+                            stmt_insert_pos..stmt_insert_pos + leading_indent.len(),
+                            "",
+                        );
+                    }
+                    self.finish_with_hoisted(arm_before, depth + 1, arm_hoist);
+                }
+                MatchArmBody::Block(stmts) => {
+                    let body_after = arm
+                        .guard
+                        .as_ref()
+                        .map(|g| span_end(&g.span))
+                        .unwrap_or_else(|| span_end(&arm.pattern.span));
+                    let arm_then = self.trivia.as_ref().and_then(|trivia| {
+                        trivia
+                            .find_first_keyword(body_after, arm_end, &TokenKind::Then)
+                            .cloned()
+                    });
+                    let arm_close = self
+                        .trivia
+                        .as_ref()
+                        .and_then(|trivia| trivia.find_closing_end(&arm.span).cloned());
+                    self.output.push_str(" 则");
+                    if let Some(arm_then) = &arm_then {
+                        self.hoist_comments_before(span_end(arm_then));
+                        self.emit_trailing_inline_comment_at(span_end(arm_then));
+                    }
+                    self.output.push('\n');
+                    self.finish_with_hoisted(arm_before, depth + 1, arm_hoist);
+                    self.block(stmts, depth + 2, arm_close.as_ref().map(span_start));
+                    self.indent(depth + 1);
+                    self.output.push('终');
+                    self.emit_trailing_inline_comment_at(arm_end);
+                    self.output.push('\n');
+                }
+            }
+            prev_line = Some(arm.span.end_line);
+        }
+        if let Some(end_span) = &end_span {
+            self.emit_leading_comments(span_start(end_span), depth + 1, &mut prev_line);
+        }
+        self.indent(depth);
+        self.output.push('终');
+        if is_stmt {
+            self.emit_trailing_inline_comment_at(match_end);
+        }
+    }
+
+    fn literal(&mut self, literal: &Literal) {
+        match literal {
+            Literal::Int(number) => self.output.push_str(&number.to_string()),
+            Literal::Number(number) if number.fract() == 0.0 => {
+                self.output.push_str(&format!("{number:.1}"));
+            }
+            Literal::Number(number) => self.output.push_str(&number.to_string()),
+            Literal::String(text) => {
+                self.output.push('「');
+                self.output.push_str(&escape(text));
+                self.output.push('」');
+            }
+            Literal::Bool(true) => self.output.push('真'),
+            Literal::Bool(false) => self.output.push('假'),
+            Literal::Nil => self.output.push('空'),
+        }
     }
 
     fn block(&mut self, statements: &[Stmt], depth: usize, end_limit: Option<(usize, usize)>) {
@@ -1401,6 +1737,7 @@ impl Formatter {
             }
             match member {
                 ClassMember::Field(field) => self.field(field, depth),
+                ClassMember::Variant(variant) => self.enum_variant(variant, depth),
                 ClassMember::Method(method) if is_protocol => self.protocol_method(method, depth),
                 ClassMember::Method(method) => self.class_method(method, depth),
             }
@@ -1457,6 +1794,7 @@ impl Formatter {
         }
         let StmtKind::Function {
             name,
+            type_params,
             params,
             return_type,
             body,
@@ -1468,6 +1806,7 @@ impl Formatter {
         self.function_parts(
             &method.span,
             name,
+            type_params,
             params,
             return_type.as_ref(),
             body,
@@ -1485,6 +1824,7 @@ impl Formatter {
         self.indent(depth);
         let StmtKind::Function {
             name,
+            type_params,
             params,
             return_type,
             is_async,
@@ -1498,6 +1838,7 @@ impl Formatter {
         }
         self.output.push_str("法 ");
         self.output.push_str(name);
+        self.type_params(type_params);
         self.parameters(params, depth);
         self.type_ref(return_type.as_ref());
         self.output.push('；');
@@ -1529,6 +1870,11 @@ impl Formatter {
     fn pattern(&mut self, pattern: &Pattern) {
         match &pattern.kind {
             PatternKind::Wildcard => self.output.push('_'),
+            PatternKind::WildcardTyped(type_ref) => {
+                self.output.push('_');
+                self.type_ref(Some(type_ref));
+            }
+            PatternKind::Literal(lit) => self.literal(lit),
             PatternKind::Identifier { name, type_ref } => {
                 self.output.push_str(name);
                 self.type_ref(type_ref.as_ref());
@@ -1577,6 +1923,37 @@ impl Formatter {
                 }
                 self.output.push('】');
             }
+            PatternKind::Variant {
+                enum_path,
+                variant,
+                args,
+            } => {
+                if let Some(path) = enum_path {
+                    self.output.push_str(&path.to_string());
+                    self.output.push('.');
+                } else {
+                    self.output.push('.');
+                }
+                self.output.push_str(variant);
+                if !args.is_empty() {
+                    self.output.push('（');
+                    for (index, arg) in args.iter().enumerate() {
+                        if index > 0 {
+                            self.output.push('，');
+                        }
+                        self.pattern(arg);
+                    }
+                    self.output.push('）');
+                }
+            }
+            PatternKind::Or(alternatives) => {
+                for (index, alt) in alternatives.iter().enumerate() {
+                    if index > 0 {
+                        self.output.push_str(" | ");
+                    }
+                    self.pattern(alt);
+                }
+            }
         }
     }
 
@@ -1591,21 +1968,7 @@ impl Formatter {
             self.output.push('（');
         }
         match &expression.kind {
-            ExprKind::Literal(literal) => match literal {
-                Literal::Int(number) => self.output.push_str(&number.to_string()),
-                Literal::Number(number) if number.fract() == 0.0 => {
-                    self.output.push_str(&format!("{number:.1}"));
-                }
-                Literal::Number(number) => self.output.push_str(&number.to_string()),
-                Literal::String(text) => {
-                    self.output.push('「');
-                    self.output.push_str(&escape(text));
-                    self.output.push('」');
-                }
-                Literal::Bool(true) => self.output.push('真'),
-                Literal::Bool(false) => self.output.push('假'),
-                Literal::Nil => self.output.push('空'),
-            },
+            ExprKind::Literal(literal) => self.literal(literal),
             ExprKind::StringInterpolation(parts) => {
                 self.output.push_str("插「");
                 for part in parts {
@@ -1648,6 +2011,19 @@ impl Formatter {
                         self.output.push('终');
                     }
                 }
+            }
+            ExprKind::Match { subject, arms } => {
+                let hoist_mark = self.hoisted_comments.len();
+                let before_len = self.output.len();
+                self.format_match_inner(
+                    subject,
+                    arms,
+                    &expression.span,
+                    depth,
+                    false,
+                    before_len,
+                    hoist_mark,
+                );
             }
             ExprKind::Variable(name) => self.output.push_str(name),
             ExprKind::This => self.output.push('此'),
@@ -1699,6 +2075,10 @@ impl Formatter {
                 self.expression_with_prec(value, Precedence::TypeTest, depth);
                 self.output.push_str(" 是 ");
                 self.output.push_str(&type_ref.name);
+            }
+            ExprKind::TypeApply { target, type_args } => {
+                self.expression_with_prec(target, Precedence::Postfix, depth);
+                self.type_args(type_args);
             }
             ExprKind::Call { callee, arguments } => {
                 self.expression_with_prec(callee, Precedence::Postfix, depth);
@@ -2038,6 +2418,9 @@ mod tests {
                     LambdaBody::Block(s) => format!("Block({})", s.len()),
                 }
             ),
+            ExprKind::Match { subject, arms } => {
+                format!("Match({},{})", strip_expr_spans(subject), arms.len())
+            }
             ExprKind::Variable(name) => format!("Var({name})"),
             ExprKind::This => "This".into(),
             ExprKind::Super { method } => format!("Super({method})"),
@@ -2081,6 +2464,15 @@ mod tests {
             ExprKind::TypeTest { value, type_ref } => {
                 format!("Is({},{})", strip_expr_spans(value), type_ref.name)
             }
+            ExprKind::TypeApply { target, type_args } => format!(
+                "TypeApply({},[{}])",
+                strip_expr_spans(target),
+                type_args
+                    .iter()
+                    .map(|ty| ty.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
             ExprKind::Call { callee, arguments } => format!(
                 "Call({},[{}])",
                 strip_expr_spans(callee),

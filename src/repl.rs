@@ -30,7 +30,11 @@ pub fn needs_more_input(source: &str) -> bool {
             TokenKind::RightParen | TokenKind::RightBracket | TokenKind::RightBrace => {
                 delimiters -= 1;
             }
-            TokenKind::If | TokenKind::While | TokenKind::For | TokenKind::Try => blocks += 1,
+            TokenKind::If
+            | TokenKind::While
+            | TokenKind::For
+            | TokenKind::Try
+            | TokenKind::Match => blocks += 1,
             TokenKind::Protocol if !previous_was_colon => {
                 blocks += 1;
                 protocol_depth += 1;
@@ -38,7 +42,7 @@ pub fn needs_more_input(source: &str) -> bool {
             TokenKind::Function if !previous_was_colon && protocol_depth == 0 => {
                 blocks += 1;
             }
-            TokenKind::Class if !previous_was_colon => {
+            TokenKind::Class | TokenKind::Enum if !previous_was_colon => {
                 blocks += 1;
             }
             TokenKind::End => {
@@ -107,6 +111,8 @@ pub fn completions(prefix: &str, history: &[String]) -> Vec<String> {
         "否则若",
         "或若",
         "否则",
+        "匹",
+        "案",
         "终",
         "当",
         "逐",
@@ -117,6 +123,7 @@ pub fn completions(prefix: &str, history: &[String]) -> Vec<String> {
         "候",
         "法",
         "类",
+        "枚",
         "承",
         "父",
         "此",

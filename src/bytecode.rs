@@ -4,8 +4,9 @@
 //! 控制流、异常处理和迭代使用可定位的跳转指令。
 
 use crate::ast::{
-    Expr, ExprKind, FieldDecl, InterpolationPart, LambdaBody, Literal, Parameter, Pattern,
-    PatternKind, Stmt, StmtKind, TypeKind, TypePath, TypeRef, Visibility,
+    Expr, ExprKind, FieldDecl, InterpolationPart, LambdaBody, Literal, MatchArm, MatchArmBody,
+    Parameter, Pattern, PatternKind, Stmt, StmtKind, TypeKind, TypeParam, TypePath, TypeRef,
+    Visibility,
 };
 use crate::source::Span;
 use crate::token::TokenKind;
@@ -13,7 +14,7 @@ use crate::type_model::{
     ModuleId, RuntimeType, RuntimeTypePath, TypeDeclarationKind, TypeId, TypeLink,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::rc::Rc;
 
@@ -77,6 +78,20 @@ pub struct ProtocolPrototype {
     pub type_id: TypeId,
     pub fields: Vec<(String, RuntimeType)>,
     pub methods: Vec<(String, Vec<ParameterSpec>, Option<RuntimeType>)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnumVariantPrototype {
+    pub name: String,
+    pub field_names: Vec<Option<String>>,
+    pub field_types: Vec<RuntimeType>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EnumPrototype {
+    pub type_id: TypeId,
+    pub variants: Vec<EnumVariantPrototype>,
+    pub method_indices: Vec<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -157,6 +172,18 @@ pub enum Instruction {
     IteratorNext(usize),
     DefineClass(usize),
     DefineProtocol(usize),
+    DeclareEnum(Box<EnumPrototype>),
+    TestEnumVariant {
+        enum_link: Option<TypeLink>,
+        variant: String,
+        arity: usize,
+    },
+    ExtractEnumField(usize),
+    TestLen {
+        is_tuple: bool,
+        min: usize,
+        exact: bool,
+    },
     Import {
         path: String,
         alias: String,
@@ -297,17 +324,53 @@ fn validate_chunk(chunk: &Chunk, parent_module: Option<&ModuleId>) -> Result<(),
             parent_module.expect("parent module checked above")
         )));
     }
+    let mut enum_method_owners: BTreeMap<usize, TypeId> = BTreeMap::new();
     for instruction in &chunk.code {
         match instruction {
             Instruction::Define {
                 type_ref: Some(ty), ..
             }
             | Instruction::IsType(ty) => validate_runtime_type(ty)?,
+            Instruction::DeclareEnum(proto) => {
+                validate_type_id(&proto.type_id, TypeDeclarationKind::Enum, &chunk.module_id)?;
+                for variant in &proto.variants {
+                    if variant.field_names.len() != variant.field_types.len() {
+                        return Err(archive_error(format!(
+                            "枚举变体“{}.{}”字段名与类型数量不一致",
+                            proto.type_id.name, variant.name
+                        )));
+                    }
+                    for ty in &variant.field_types {
+                        validate_runtime_type(ty)?;
+                    }
+                }
+                for &method_index in &proto.method_indices {
+                    if method_index >= chunk.functions.len() {
+                        return Err(archive_error(format!(
+                            "枚举“{}”的方法原型下标越界",
+                            proto.type_id.name
+                        )));
+                    }
+                    if enum_method_owners
+                        .insert(method_index, proto.type_id.clone())
+                        .is_some()
+                    {
+                        return Err(archive_error(format!(
+                            "枚举“{}”重复引用方法原型下标 {method_index}",
+                            proto.type_id.name
+                        )));
+                    }
+                }
+            }
+            Instruction::TestEnumVariant {
+                enum_link: Some(link),
+                ..
+            } => validate_type_link(link, Some(TypeDeclarationKind::Enum))?,
             _ => {}
         }
     }
-    for function in &chunk.functions {
-        validate_function(function, &chunk.module_id, None)?;
+    for (index, function) in chunk.functions.iter().enumerate() {
+        validate_function(function, &chunk.module_id, enum_method_owners.get(&index))?;
     }
     for class in &chunk.classes {
         validate_type_id(&class.type_id, TypeDeclarationKind::Class, &chunk.module_id)?;
@@ -480,6 +543,7 @@ struct LoopContext {
 struct Compiler {
     chunk: Chunk,
     local_types: Rc<BTreeMap<String, TypeId>>,
+    type_params: BTreeSet<String>,
     import_counter: usize,
     lambda_counter: usize,
     env_depth: usize,
@@ -490,9 +554,18 @@ struct Compiler {
 
 impl Compiler {
     fn new(module_id: ModuleId, local_types: Rc<BTreeMap<String, TypeId>>) -> Self {
+        Self::with_type_params(module_id, local_types, BTreeSet::new())
+    }
+
+    fn with_type_params(
+        module_id: ModuleId,
+        local_types: Rc<BTreeMap<String, TypeId>>,
+        type_params: BTreeSet<String>,
+    ) -> Self {
         Self {
             chunk: Chunk::empty(module_id),
             local_types,
+            type_params,
             import_counter: 0,
             lambda_counter: 0,
             env_depth: 0,
@@ -500,6 +573,14 @@ impl Compiler {
             finally_depth: 0,
             loops: Vec::new(),
         }
+    }
+
+    fn extend_type_params(&self, extra: &[TypeParam]) -> BTreeSet<String> {
+        let mut merged = self.type_params.clone();
+        for param in extra {
+            merged.insert(param.name.clone());
+        }
+        merged
     }
 
     fn emit_enter_scope(&mut self, span: Span) {
@@ -513,7 +594,7 @@ impl Compiler {
     }
 
     fn runtime_type(&self, type_ref: &TypeRef) -> RuntimeType {
-        runtime_type(&type_ref.kind, &self.local_types)
+        runtime_type(&type_ref.kind, &self.local_types, &self.type_params)
     }
 
     fn type_link(&self, path: &TypePath) -> TypeLink {
@@ -549,6 +630,7 @@ impl Compiler {
     ) -> Result<FunctionPrototype, CompileError> {
         let StmtKind::Function {
             name,
+            type_params,
             params,
             return_type,
             body,
@@ -557,7 +639,12 @@ impl Compiler {
         else {
             unreachable!("only function statements are compiled as functions")
         };
-        let mut compiler = Compiler::new(self.chunk.module_id.clone(), self.local_types.clone());
+        let fn_type_params = self.extend_type_params(type_params);
+        let mut compiler = Compiler::with_type_params(
+            self.chunk.module_id.clone(),
+            self.local_types.clone(),
+            fn_type_params.clone(),
+        );
         compiler.emit_default_param_prologue(params)?;
         for child in body {
             compiler.statement(child)?;
@@ -567,8 +654,10 @@ impl Compiler {
         compiler.emit(Instruction::Return, statement.span.clone());
         Ok(FunctionPrototype {
             name: name.clone(),
-            parameters: parameter_specs(params, &self.local_types),
-            return_type: return_type.as_ref().map(|ty| self.runtime_type(ty)),
+            parameters: parameter_specs(params, &self.local_types, &fn_type_params),
+            return_type: return_type
+                .as_ref()
+                .map(|ty| runtime_type(&ty.kind, &self.local_types, &fn_type_params)),
             chunk: compiler.chunk,
             span: statement.span.clone(),
             owner_class,
@@ -588,7 +677,11 @@ impl Compiler {
     ) -> Result<FunctionPrototype, CompileError> {
         self.lambda_counter += 1;
         let name = format!("<匿名法#{}>", self.lambda_counter);
-        let mut compiler = Compiler::new(self.chunk.module_id.clone(), self.local_types.clone());
+        let mut compiler = Compiler::with_type_params(
+            self.chunk.module_id.clone(),
+            self.local_types.clone(),
+            self.type_params.clone(),
+        );
         compiler.emit_default_param_prologue(params)?;
         match body {
             LambdaBody::Expr(expr) => {
@@ -606,7 +699,7 @@ impl Compiler {
         }
         Ok(FunctionPrototype {
             name,
-            parameters: parameter_specs(params, &self.local_types),
+            parameters: parameter_specs(params, &self.local_types, &self.type_params),
             return_type: return_type.map(|ty| self.runtime_type(ty)),
             chunk: compiler.chunk,
             span: span.clone(),
@@ -691,8 +784,333 @@ impl Compiler {
                 }
                 self.emit(Instruction::Pop, pattern.span.clone());
             }
+            PatternKind::WildcardTyped(_)
+            | PatternKind::Literal(_)
+            | PatternKind::Variant { .. }
+            | PatternKind::Or(_) => {
+                return Err(CompileError {
+                    message: "解构声明不支持可失败模式，请使用“匹 / 案”".into(),
+                    span: pattern.span.clone(),
+                });
+            }
         }
         Ok(())
+    }
+
+    /// Consumes a boolean value on top of stack: falls through if truthy, or jumps to a
+    /// newly appended fail jump if falsy. Stack depth drops by 1 on both paths.
+    fn emit_branch_if_false(&mut self, span: &Span, fail_jumps: &mut Vec<usize>) {
+        let ok_jump = self.emit_jump(true, span.clone());
+        self.emit(Instruction::Pop, span.clone());
+        fail_jumps.push(self.emit_jump_always(span.clone()));
+        self.patch(ok_jump);
+        self.emit(Instruction::Pop, span.clone());
+    }
+
+    /// Compiles a refutable or irrefutable match pattern against the value on top of stack.
+    /// Invariant: consumes the tested value on BOTH the fall-through (match) path and every
+    /// jump pushed into `fail_jumps` (mismatch) path.
+    fn compile_match_pattern(
+        &mut self,
+        pattern: &Pattern,
+        fail_jumps: &mut Vec<usize>,
+    ) -> Result<(), CompileError> {
+        let span = &pattern.span;
+        match &pattern.kind {
+            PatternKind::Wildcard => {
+                self.emit(Instruction::Pop, span.clone());
+            }
+            PatternKind::WildcardTyped(type_ref) => {
+                self.emit(
+                    Instruction::IsType(self.runtime_type(type_ref)),
+                    span.clone(),
+                );
+                self.emit_branch_if_false(span, fail_jumps);
+            }
+            PatternKind::Literal(literal) => {
+                let const_idx = self.constant(Self::literal_constant(literal));
+                self.emit(Instruction::Constant(const_idx), span.clone());
+                self.emit(Instruction::Equal, span.clone());
+                self.emit_branch_if_false(span, fail_jumps);
+            }
+            PatternKind::Identifier { name, type_ref } => {
+                if let Some(ty) = type_ref {
+                    let rt = self.runtime_type(ty);
+                    self.emit(Instruction::Dup, span.clone());
+                    self.emit(Instruction::IsType(rt.clone()), span.clone());
+                    let ok_jump = self.emit_jump(true, span.clone());
+                    self.emit(Instruction::Pop, span.clone());
+                    self.emit(Instruction::Pop, span.clone());
+                    fail_jumps.push(self.emit_jump_always(span.clone()));
+                    self.patch(ok_jump);
+                    self.emit(Instruction::Pop, span.clone());
+                    self.emit(
+                        Instruction::Define {
+                            name: name.clone(),
+                            mutable: false,
+                            type_ref: Some(rt),
+                        },
+                        span.clone(),
+                    );
+                } else {
+                    self.emit(
+                        Instruction::Define {
+                            name: name.clone(),
+                            mutable: false,
+                            type_ref: None,
+                        },
+                        span.clone(),
+                    );
+                }
+            }
+            PatternKind::Variant {
+                enum_path,
+                variant,
+                args,
+            } => {
+                let enum_link = enum_path.as_ref().map(|path| self.type_link(path));
+                self.emit(
+                    Instruction::TestEnumVariant {
+                        enum_link,
+                        variant: variant.clone(),
+                        arity: args.len(),
+                    },
+                    span.clone(),
+                );
+                let ok_jump = self.emit_jump(true, span.clone());
+                self.emit(Instruction::Pop, span.clone());
+                self.emit(Instruction::Pop, span.clone());
+                fail_jumps.push(self.emit_jump_always(span.clone()));
+                self.patch(ok_jump);
+                self.emit(Instruction::Pop, span.clone());
+
+                let mut sub_fails = Vec::new();
+                for (idx, arg) in args.iter().enumerate() {
+                    self.emit(Instruction::ExtractEnumField(idx), arg.span.clone());
+                    self.compile_match_pattern(arg, &mut sub_fails)?;
+                }
+                self.emit(Instruction::Pop, span.clone());
+                if !sub_fails.is_empty() {
+                    let done_jump = self.emit_jump_always(span.clone());
+                    for fail in sub_fails {
+                        self.patch(fail);
+                    }
+                    self.emit(Instruction::Pop, span.clone());
+                    fail_jumps.push(self.emit_jump_always(span.clone()));
+                    self.patch(done_jump);
+                }
+            }
+            PatternKind::Tuple(items) => {
+                self.emit(
+                    Instruction::TestLen {
+                        is_tuple: true,
+                        min: items.len(),
+                        exact: true,
+                    },
+                    span.clone(),
+                );
+                let ok_jump = self.emit_jump(true, span.clone());
+                self.emit(Instruction::Pop, span.clone());
+                self.emit(Instruction::Pop, span.clone());
+                fail_jumps.push(self.emit_jump_always(span.clone()));
+                self.patch(ok_jump);
+                self.emit(Instruction::Pop, span.clone());
+
+                let mut sub_fails = Vec::new();
+                for (idx, item) in items.iter().enumerate() {
+                    self.emit(Instruction::Dup, item.span.clone());
+                    let const_idx = self.constant(Constant::Int(idx as i64));
+                    self.emit(Instruction::Constant(const_idx), item.span.clone());
+                    self.emit(Instruction::Index, item.span.clone());
+                    self.compile_match_pattern(item, &mut sub_fails)?;
+                }
+                self.emit(Instruction::Pop, span.clone());
+                if !sub_fails.is_empty() {
+                    let done_jump = self.emit_jump_always(span.clone());
+                    for fail in sub_fails {
+                        self.patch(fail);
+                    }
+                    self.emit(Instruction::Pop, span.clone());
+                    fail_jumps.push(self.emit_jump_always(span.clone()));
+                    self.patch(done_jump);
+                }
+            }
+            PatternKind::List {
+                prefix,
+                rest,
+                suffix,
+            } => {
+                self.emit(
+                    Instruction::TestLen {
+                        is_tuple: false,
+                        min: prefix.len() + suffix.len(),
+                        exact: rest.is_none(),
+                    },
+                    span.clone(),
+                );
+                let ok_jump = self.emit_jump(true, span.clone());
+                self.emit(Instruction::Pop, span.clone());
+                self.emit(Instruction::Pop, span.clone());
+                fail_jumps.push(self.emit_jump_always(span.clone()));
+                self.patch(ok_jump);
+                self.emit(Instruction::Pop, span.clone());
+
+                let mut sub_fails = Vec::new();
+                for (idx, item) in prefix.iter().enumerate() {
+                    self.emit(Instruction::Dup, item.span.clone());
+                    let const_idx = self.constant(Constant::Int(idx as i64));
+                    self.emit(Instruction::Constant(const_idx), item.span.clone());
+                    self.emit(Instruction::Index, item.span.clone());
+                    self.compile_match_pattern(item, &mut sub_fails)?;
+                }
+                if let Some(rest_pat) = rest
+                    && !matches!(rest_pat.kind, PatternKind::Wildcard)
+                {
+                    self.emit(Instruction::Dup, rest_pat.span.clone());
+                    self.emit(
+                        Instruction::SliceRest {
+                            prefix: prefix.len(),
+                            suffix: suffix.len(),
+                        },
+                        rest_pat.span.clone(),
+                    );
+                    self.compile_match_pattern(rest_pat, &mut sub_fails)?;
+                }
+                for (offset, item) in suffix.iter().enumerate() {
+                    let from_end = suffix.len() - offset;
+                    self.emit(Instruction::Dup, item.span.clone());
+                    self.emit(Instruction::IndexFromEnd(from_end), item.span.clone());
+                    self.compile_match_pattern(item, &mut sub_fails)?;
+                }
+                self.emit(Instruction::Pop, span.clone());
+                if !sub_fails.is_empty() {
+                    let done_jump = self.emit_jump_always(span.clone());
+                    for fail in sub_fails {
+                        self.patch(fail);
+                    }
+                    self.emit(Instruction::Pop, span.clone());
+                    fail_jumps.push(self.emit_jump_always(span.clone()));
+                    self.patch(done_jump);
+                }
+            }
+            PatternKind::Or(alternatives) => {
+                let mut ok_jumps = Vec::new();
+                for (idx, alt) in alternatives.iter().enumerate() {
+                    if idx + 1 < alternatives.len() {
+                        self.emit(Instruction::Dup, alt.span.clone());
+                        let mut alt_fails = Vec::new();
+                        self.compile_match_pattern(alt, &mut alt_fails)?;
+                        self.emit(Instruction::Pop, alt.span.clone());
+                        ok_jumps.push(self.emit_jump_always(alt.span.clone()));
+                        for fail in alt_fails {
+                            self.patch(fail);
+                        }
+                    } else {
+                        self.compile_match_pattern(alt, fail_jumps)?;
+                    }
+                }
+                for ok in ok_jumps {
+                    self.patch(ok);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn compile_match(
+        &mut self,
+        subject: &Expr,
+        arms: &[MatchArm],
+        is_expr: bool,
+        span: &Span,
+    ) -> Result<(), CompileError> {
+        self.expression(subject)?;
+        let mut end_jumps = Vec::with_capacity(arms.len());
+        for arm in arms {
+            self.emit_enter_scope(arm.span.clone());
+            self.emit(Instruction::Dup, arm.pattern.span.clone());
+            let mut arm_fails = Vec::new();
+            self.compile_match_pattern(&arm.pattern, &mut arm_fails)?;
+            if let Some(guard) = &arm.guard {
+                self.expression(guard)?;
+                self.emit_branch_if_false(&guard.span, &mut arm_fails);
+            }
+            // Pop subject before running arm body so break/continue/return leave no subject on stack.
+            self.emit(Instruction::Pop, arm.span.clone());
+            match &arm.body {
+                MatchArmBody::Expr(expr) => {
+                    self.expression(expr)?;
+                    if !is_expr {
+                        self.emit(Instruction::Pop, expr.span.clone());
+                    }
+                }
+                MatchArmBody::Stmt(stmt) => {
+                    if is_expr {
+                        if let StmtKind::Expression(expr) = &stmt.kind {
+                            self.expression(expr)?;
+                        } else {
+                            self.statement(stmt)?;
+                            self.nil(arm.span.clone());
+                        }
+                    } else {
+                        self.statement(stmt)?;
+                    }
+                }
+                MatchArmBody::Block(stmts) => {
+                    if is_expr {
+                        if let Some((last, init)) = stmts.split_last() {
+                            for child in init {
+                                self.statement(child)?;
+                            }
+                            if let StmtKind::Expression(expr) = &last.kind {
+                                self.expression(expr)?;
+                            } else {
+                                self.statement(last)?;
+                                self.nil(arm.span.clone());
+                            }
+                        } else {
+                            self.nil(arm.span.clone());
+                        }
+                    } else {
+                        for child in stmts {
+                            self.statement(child)?;
+                        }
+                    }
+                }
+            }
+            self.emit_exit_scope(arm.span.clone());
+            end_jumps.push(self.emit_jump_always(arm.span.clone()));
+            if !arm_fails.is_empty() {
+                // Fail path jumped from inside this arm's scope; close it before trying the next arm.
+                self.env_depth += 1;
+                for fail in arm_fails {
+                    self.patch(fail);
+                }
+                self.emit_exit_scope(arm.span.clone());
+            }
+        }
+        self.emit(Instruction::Pop, span.clone());
+        if is_expr {
+            let msg_idx = self.constant(Constant::String(
+                "[MATCH_EXHAUSTED] 模式匹配未命中任何分支".into(),
+            ));
+            self.emit(Instruction::Constant(msg_idx), span.clone());
+            self.emit(Instruction::Throw, span.clone());
+        }
+        for end_jump in end_jumps {
+            self.patch(end_jump);
+        }
+        Ok(())
+    }
+
+    fn literal_constant(literal: &Literal) -> Constant {
+        match literal {
+            Literal::Int(value) => Constant::Int(*value),
+            Literal::Number(value) => Constant::Number(*value),
+            Literal::String(value) => Constant::String(value.clone()),
+            Literal::Bool(value) => Constant::Bool(*value),
+            Literal::Nil => Constant::Nil,
+        }
     }
 
     fn binary_instruction(operator: &TokenKind) -> Instruction {
@@ -840,6 +1258,9 @@ impl Compiler {
                     self.patch(end_jump);
                 }
             }
+            StmtKind::Match { subject, arms } => {
+                self.compile_match(subject, arms, false, &statement.span)?;
+            }
             StmtKind::While { condition, body } => {
                 let loop_start = self.chunk.code.len();
                 self.expression(condition)?;
@@ -968,16 +1389,20 @@ impl Compiler {
             }
             StmtKind::Class {
                 name,
+                type_params,
                 superclass,
                 protocols,
                 fields,
                 methods,
+                ..
             } => {
                 let type_id = self
                     .local_types
                     .get(name)
                     .cloned()
                     .expect("local class identity was precomputed");
+                let next_type_params = self.extend_type_params(type_params);
+                let prev_type_params = std::mem::replace(&mut self.type_params, next_type_params);
                 let mut initial_slot = 0;
                 let field_prototypes = fields
                     .iter()
@@ -987,18 +1412,29 @@ impl Compiler {
                             initial_slot += 1;
                             slot
                         });
-                        field_prototype(field, slot, &self.local_types)
+                        field_prototype(field, slot, &self.local_types, &self.type_params)
                     })
                     .collect::<Vec<_>>();
+                let mut compile_res = Ok(());
                 for field in fields {
-                    if let Some(initial) = &field.initial {
-                        self.expression(initial)?;
+                    if let Some(initial) = &field.initial
+                        && let Err(err) = self.expression(initial)
+                    {
+                        compile_res = Err(err);
+                        break;
                     }
                 }
-                let method_prototypes = methods
-                    .iter()
-                    .map(|method| self.compile_function(method, Some(type_id.clone())))
-                    .collect::<Result<Vec<_>, _>>()?;
+                let method_prototypes = if compile_res.is_ok() {
+                    methods
+                        .iter()
+                        .map(|method| self.compile_function(method, Some(type_id.clone())))
+                        .collect::<Result<Vec<_>, _>>()
+                } else {
+                    Ok(Vec::new())
+                };
+                self.type_params = prev_type_params;
+                compile_res?;
+                let method_prototypes = method_prototypes?;
                 let index = self.chunk.classes.len();
                 self.chunk.classes.push(ClassPrototype {
                     type_id,
@@ -1009,8 +1445,55 @@ impl Compiler {
                 });
                 self.emit(Instruction::DefineClass(index), statement.span.clone());
             }
+            StmtKind::Enum {
+                name,
+                type_params,
+                variants,
+                methods,
+            } => {
+                let type_id = self
+                    .local_types
+                    .get(name)
+                    .cloned()
+                    .expect("local enum identity was precomputed");
+                let next_type_params = self.extend_type_params(type_params);
+                let prev_type_params = std::mem::replace(&mut self.type_params, next_type_params);
+                let variant_prototypes = variants
+                    .iter()
+                    .map(|variant| EnumVariantPrototype {
+                        name: variant.name.clone(),
+                        field_names: variant.fields.iter().map(|f| f.name.clone()).collect(),
+                        field_types: variant
+                            .fields
+                            .iter()
+                            .map(|f| self.runtime_type(&f.type_ref))
+                            .collect(),
+                    })
+                    .collect();
+                let method_prototypes = methods
+                    .iter()
+                    .map(|method| self.compile_function(method, Some(type_id.clone())))
+                    .collect::<Result<Vec<_>, _>>();
+                self.type_params = prev_type_params;
+                let method_prototypes = method_prototypes?;
+                let mut method_indices = Vec::with_capacity(method_prototypes.len());
+                for method_proto in method_prototypes {
+                    let index = self.chunk.functions.len();
+                    self.chunk.functions.push(method_proto);
+                    method_indices.push(index);
+                }
+                self.emit(
+                    Instruction::DeclareEnum(Box::new(EnumPrototype {
+                        type_id,
+                        variants: variant_prototypes,
+                        method_indices,
+                    })),
+                    statement.span.clone(),
+                );
+            }
             StmtKind::Protocol {
                 name,
+                type_params,
                 fields,
                 methods,
             } => {
@@ -1019,11 +1502,13 @@ impl Compiler {
                     .get(name)
                     .cloned()
                     .expect("local protocol identity was precomputed");
+                let proto_type_params = self.extend_type_params(type_params);
                 let methods = methods
                     .iter()
                     .map(|method| {
                         let StmtKind::Function {
                             name,
+                            type_params: method_type_params,
                             params,
                             return_type,
                             ..
@@ -1031,10 +1516,16 @@ impl Compiler {
                         else {
                             unreachable!("protocol contains function signatures")
                         };
+                        let mut merged_params = proto_type_params.clone();
+                        for tp in method_type_params {
+                            merged_params.insert(tp.name.clone());
+                        }
                         (
                             name.clone(),
-                            parameter_specs(params, &self.local_types),
-                            return_type.as_ref().map(|ty| self.runtime_type(ty)),
+                            parameter_specs(params, &self.local_types, &merged_params),
+                            return_type.as_ref().map(|ty| {
+                                runtime_type(&ty.kind, &self.local_types, &merged_params)
+                            }),
                         )
                     })
                     .collect();
@@ -1043,7 +1534,16 @@ impl Compiler {
                     type_id,
                     fields: fields
                         .iter()
-                        .map(|field| (field.name.clone(), self.runtime_type(&field.type_ref)))
+                        .map(|field| {
+                            (
+                                field.name.clone(),
+                                runtime_type(
+                                    &field.type_ref.kind,
+                                    &self.local_types,
+                                    &proto_type_params,
+                                ),
+                            )
+                        })
                         .collect(),
                     methods,
                 });
@@ -1219,6 +1719,9 @@ impl Compiler {
                 self.chunk.functions.push(prototype);
                 self.emit(Instruction::MakeClosure(index), expression.span.clone());
             }
+            ExprKind::Match { subject, arms } => {
+                self.compile_match(subject, arms, true, &expression.span)?;
+            }
             ExprKind::Variable(name) => {
                 self.emit(Instruction::Load(name.clone()), expression.span.clone());
             }
@@ -1287,6 +1790,10 @@ impl Compiler {
                     Instruction::IsType(self.runtime_type(type_ref)),
                     expression.span.clone(),
                 );
+            }
+            ExprKind::TypeApply { target, .. } => {
+                // Generics are statically checked and erased at runtime.
+                self.expression(target)?;
             }
             ExprKind::Call { callee, arguments } => {
                 self.expression(callee)?;
@@ -1382,6 +1889,7 @@ impl Compiler {
 fn parameter_specs(
     params: &[Parameter],
     local_types: &BTreeMap<String, TypeId>,
+    type_params: &BTreeSet<String>,
 ) -> Vec<ParameterSpec> {
     params
         .iter()
@@ -1390,7 +1898,7 @@ fn parameter_specs(
             type_ref: parameter
                 .type_ref
                 .as_ref()
-                .map(|ty| runtime_type(&ty.kind, local_types)),
+                .map(|ty| runtime_type(&ty.kind, local_types, type_params)),
             has_default: parameter.default.is_some(),
             variadic: parameter.variadic,
         })
@@ -1401,10 +1909,11 @@ fn field_prototype(
     field: &FieldDecl,
     initial_slot: Option<usize>,
     local_types: &BTreeMap<String, TypeId>,
+    type_params: &BTreeSet<String>,
 ) -> FieldPrototype {
     FieldPrototype {
         name: field.name.clone(),
-        type_ref: runtime_type(&field.type_ref.kind, local_types),
+        type_ref: runtime_type(&field.type_ref.kind, local_types, type_params),
         visibility: field.visibility,
         readonly: field.readonly,
         is_static: field.is_static,
@@ -1428,38 +1937,64 @@ fn local_type_ids(statements: &[Stmt], module_id: &ModuleId) -> BTreeMap<String,
                     TypeDeclarationKind::Protocol,
                 ),
             )),
+            StmtKind::Enum { name, .. } => Some((
+                name.clone(),
+                TypeId::new(module_id.clone(), name.clone(), TypeDeclarationKind::Enum),
+            )),
             _ => None,
         })
         .collect()
 }
 
-fn runtime_type(kind: &TypeKind, local_types: &BTreeMap<String, TypeId>) -> RuntimeType {
+fn runtime_type(
+    kind: &TypeKind,
+    local_types: &BTreeMap<String, TypeId>,
+    type_params: &BTreeSet<String>,
+) -> RuntimeType {
     match kind {
-        TypeKind::Named(path) => RuntimeType::Named {
-            link: type_link(path, local_types),
-        },
+        TypeKind::Named(path) => {
+            if path
+                .single_name()
+                .is_some_and(|name| type_params.contains(name))
+            {
+                RuntimeType::named("任意")
+            } else {
+                RuntimeType::Named {
+                    link: type_link(path, local_types),
+                }
+            }
+        }
         TypeKind::Union(types) => RuntimeType::Union {
             variants: types
                 .iter()
-                .map(|ty| runtime_type(ty, local_types))
+                .map(|ty| runtime_type(ty, local_types, type_params))
                 .collect(),
         },
         TypeKind::Nullable(inner) => RuntimeType::Nullable {
-            inner: Box::new(runtime_type(inner, local_types)),
+            inner: Box::new(runtime_type(inner, local_types, type_params)),
         },
-        TypeKind::Generic { base, arguments } => RuntimeType::Generic {
-            base: type_link(base, local_types),
-            arguments: arguments
-                .iter()
-                .map(|ty| runtime_type(ty, local_types))
-                .collect(),
-        },
+        TypeKind::Generic { base, arguments } => {
+            if base
+                .single_name()
+                .is_some_and(|name| type_params.contains(name))
+            {
+                RuntimeType::named("任意")
+            } else {
+                RuntimeType::Generic {
+                    base: type_link(base, local_types),
+                    arguments: arguments
+                        .iter()
+                        .map(|ty| runtime_type(ty, local_types, type_params))
+                        .collect(),
+                }
+            }
+        }
         TypeKind::Function { parameters, result } => RuntimeType::Function {
             parameters: parameters
                 .iter()
-                .map(|ty| runtime_type(ty, local_types))
+                .map(|ty| runtime_type(ty, local_types, type_params))
                 .collect(),
-            result: Box::new(runtime_type(result, local_types)),
+            result: Box::new(runtime_type(result, local_types, type_params)),
         },
     }
 }
@@ -1481,6 +2016,7 @@ fn declared_name(statement: &Stmt) -> Option<&str> {
         StmtKind::Let { name, .. }
         | StmtKind::Function { name, .. }
         | StmtKind::Class { name, .. }
+        | StmtKind::Enum { name, .. }
         | StmtKind::Protocol { name, .. } => Some(name),
         _ => None,
     }

@@ -1,6 +1,8 @@
 //! 非破坏性默认静态 Lint（仅产出警告，不影响既有代码编译与退出码）。
 
-use crate::ast::{Expr, ExprKind, InterpolationPart, LambdaBody, Stmt, StmtKind};
+use crate::ast::{
+    Expr, ExprKind, InterpolationPart, LambdaBody, MatchArm, MatchArmBody, Stmt, StmtKind,
+};
 use crate::source::Span;
 use std::collections::{HashMap, HashSet};
 
@@ -55,6 +57,25 @@ struct LintAnalyzer {
 }
 
 impl LintAnalyzer {
+    fn visit_match_arms(&mut self, arms: &[MatchArm], in_function: bool) {
+        for arm in arms {
+            let mut arm_scope = HashMap::new();
+            for (name, _) in arm.pattern.bound_names() {
+                arm_scope.insert(name.to_owned(), ScopeSlot::Shadowed);
+            }
+            self.scopes.push(arm_scope);
+            if let Some(guard) = &arm.guard {
+                self.visit_expr(guard);
+            }
+            match &arm.body {
+                MatchArmBody::Expr(expr) => self.visit_expr(expr),
+                MatchArmBody::Stmt(stmt) => self.visit_statement(stmt, in_function),
+                MatchArmBody::Block(stmts) => self.visit_block(stmts, in_function),
+            }
+            self.scopes.pop();
+        }
+    }
+
     fn check_duplicate_imports(&mut self, statements: &[Stmt]) {
         let mut seen = HashSet::new();
         for statement in statements {
@@ -229,6 +250,10 @@ impl LintAnalyzer {
                     self.visit_block(else_branch, in_function);
                 }
             }
+            StmtKind::Match { subject, arms } => {
+                self.visit_expr(subject);
+                self.visit_match_arms(arms, in_function);
+            }
             StmtKind::While { condition, body } => {
                 self.visit_expr(condition);
                 self.visit_block(body, in_function);
@@ -273,6 +298,11 @@ impl LintAnalyzer {
                         self.visit_expr(initial);
                     }
                 }
+                for method in methods {
+                    self.visit_statement(method, false);
+                }
+            }
+            StmtKind::Enum { methods, .. } => {
                 for method in methods {
                     self.visit_statement(method, false);
                 }
@@ -356,6 +386,10 @@ impl LintAnalyzer {
                 self.scopes.pop();
                 self.emit_function_binding_warnings(start_bindings);
             }
+            ExprKind::Match { subject, arms } => {
+                self.visit_expr(subject);
+                self.visit_match_arms(arms, true);
+            }
             ExprKind::Variable(name) => self.mark_used(name),
             ExprKind::List(items) | ExprKind::Tuple(items) => {
                 for item in items {
@@ -374,6 +408,7 @@ impl LintAnalyzer {
                 self.visit_expr(right);
             }
             ExprKind::TypeTest { value, .. } => self.visit_expr(value),
+            ExprKind::TypeApply { target, .. } => self.visit_expr(target),
             ExprKind::Call { callee, arguments } => {
                 if let ExprKind::Variable(name) = &callee.kind
                     && matches!(name.as_str(), "追加" | "插入" | "弹出" | "删除")
