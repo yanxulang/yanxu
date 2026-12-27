@@ -137,15 +137,6 @@ impl TypeSet {
         }
     }
 
-    fn accepts(&self, actual: &Self) -> bool {
-        self.variants.iter().any(|ty| matches!(ty, StaticType::Any))
-            || actual.variants.iter().all(|actual| {
-                self.variants
-                    .iter()
-                    .any(|expected| accepts_one(expected, actual))
-            })
-    }
-
     fn contains(&self, name: &str) -> bool {
         self.variants.iter().any(|ty| match ty {
             StaticType::Any | StaticType::TypeVar(_) => true,
@@ -253,56 +244,6 @@ impl fmt::Display for TypeSet {
                 .collect::<Vec<_>>()
                 .join("|")
         )
-    }
-}
-
-fn accepts_one(expected: &StaticType, actual: &StaticType) -> bool {
-    match (expected, actual) {
-        (StaticType::Any, _) | (_, StaticType::Any) => true,
-        (StaticType::TypeVar(expected), StaticType::TypeVar(actual)) => expected == actual,
-        (StaticType::TypeVar(_), _) | (_, StaticType::TypeVar(_)) => true,
-        (StaticType::Named(expected), StaticType::Named(actual)) => expected == actual,
-        (StaticType::Named(NamedType::Builtin(name)), StaticType::List(_))
-        | (StaticType::List(_), StaticType::Named(NamedType::Builtin(name))) => name == "列",
-        (StaticType::Named(NamedType::Builtin(name)), StaticType::Tuple(_))
-        | (StaticType::Tuple(_), StaticType::Named(NamedType::Builtin(name))) => name == "元",
-        (StaticType::Named(NamedType::Builtin(name)), StaticType::Map(_, _))
-        | (StaticType::Map(_, _), StaticType::Named(NamedType::Builtin(name))) => name == "典",
-        (StaticType::Named(NamedType::Builtin(name)), StaticType::Iterator(_))
-        | (StaticType::Iterator(_), StaticType::Named(NamedType::Builtin(name))) => name == "遍器",
-        (StaticType::Named(NamedType::Builtin(name)), StaticType::Function(_, _))
-        | (StaticType::Function(_, _), StaticType::Named(NamedType::Builtin(name))) => name == "法",
-        (StaticType::Named(NamedType::Builtin(name)), StaticType::Task(_))
-        | (StaticType::Task(_), StaticType::Named(NamedType::Builtin(name))) => name == "任务",
-        (StaticType::List(expected), StaticType::List(actual)) => expected.accepts(actual),
-        (StaticType::Iterator(expected), StaticType::Iterator(actual)) => expected.accepts(actual),
-        (StaticType::Iterable(expected), actual) => {
-            iterable_element_one(actual).is_some_and(|element| expected.accepts(&element))
-        }
-        (
-            StaticType::Map(expected_key, expected_value),
-            StaticType::Map(actual_key, actual_value),
-        ) => expected_key.accepts(actual_key) && expected_value.accepts(actual_value),
-        (StaticType::Tuple(expected), StaticType::Tuple(actual)) => {
-            expected.len() == actual.len()
-                && expected
-                    .iter()
-                    .zip(actual)
-                    .all(|(expected, actual)| expected.accepts(actual))
-        }
-        (
-            StaticType::Function(expected_params, expected_result),
-            StaticType::Function(actual_params, actual_result),
-        ) => {
-            expected_params.len() == actual_params.len()
-                && expected_params
-                    .iter()
-                    .zip(actual_params)
-                    .all(|(expected, actual)| actual.accepts(expected))
-                && expected_result.accepts(actual_result)
-        }
-        (StaticType::Task(expected), StaticType::Task(actual)) => expected.accepts(actual),
-        _ => false,
     }
 }
 
@@ -714,6 +655,44 @@ impl Checker {
                         self.resolve_declared_type(superclass, Some(TypeDeclarationKind::Class))
                 {
                     self.class_parents.insert(type_id, parent);
+                }
+            }
+        }
+        for statement in statements {
+            if let StmtKind::Class {
+                name,
+                fields,
+                methods,
+                ..
+            } = &statement.kind
+                && fields.is_empty()
+                && let Some(type_id) = self.local_type_id(name)
+            {
+                let mut implicit_fields = Vec::new();
+                for method in methods {
+                    if method.is_static {
+                        continue;
+                    }
+                    if let StmtKind::Function { body, .. } = &method.kind {
+                        collect_implicit_this_fields(body, &mut implicit_fields);
+                    }
+                }
+                for field_name in implicit_fields {
+                    if self.member(&type_id, &field_name).is_none()
+                        && let Some(shape) = self.classes.get_mut(&type_id)
+                    {
+                        shape.fields.insert(
+                            field_name,
+                            MemberType {
+                                ty: TypeSet::any(),
+                                function: None,
+                                is_static: false,
+                                readonly: false,
+                                visibility: Visibility::Public,
+                                owner: type_id.clone(),
+                            },
+                        );
+                    }
                 }
             }
         }
@@ -1612,6 +1591,16 @@ impl Checker {
                 right,
             } => {
                 let left_type = self.expression(left, scope);
+                if matches!(operator, TokenKind::And | TokenKind::Or) {
+                    let mut right_scope = scope.clone();
+                    self.narrow_condition(
+                        left,
+                        &mut right_scope,
+                        matches!(operator, TokenKind::And),
+                    );
+                    let right_type = self.expression(right, &right_scope);
+                    return TypeSet::union(vec![left_type, right_type]);
+                }
                 let right_type = self.expression(right, scope);
                 match operator {
                     TokenKind::Plus => {
@@ -1633,7 +1622,15 @@ impl Checker {
                         self.require(&number, &right_type, &right.span, "算术右值".into());
                         number
                     }
-                    TokenKind::And | TokenKind::Or => TypeSet::union(vec![left_type, right_type]),
+                    TokenKind::Greater
+                    | TokenKind::GreaterEqual
+                    | TokenKind::Less
+                    | TokenKind::LessEqual => {
+                        let number = TypeSet::named("数");
+                        self.require(&number, &left_type, &left.span, "比较左值".into());
+                        self.require(&number, &right_type, &right.span, "比较右值".into());
+                        TypeSet::named("理")
+                    }
                     _ => TypeSet::named("理"),
                 }
             }
@@ -1719,31 +1716,10 @@ impl Checker {
                 let object_type = self.expression(object, scope);
                 let static_class = self.class_id_for_expr(object, scope);
                 let mut results = Vec::new();
-                let class_ids = if let Some(class_id) = &static_class {
-                    vec![class_id.clone()]
-                } else {
-                    object_type
-                        .variants
-                        .iter()
-                        .filter_map(|ty| match ty {
-                            StaticType::Named(NamedType::Declared(type_id)) => {
-                                Some(type_id.clone())
-                            }
-                            _ => None,
-                        })
-                        .collect()
-                };
-                for class_id in class_ids {
-                    if let Some(member) = self.member(&class_id, name).cloned() {
-                        let wants_static = static_class.is_some();
-                        if member.is_static != wants_static {
-                            self.error(
-                                format!(
-                                    "成员“{name}”{}静成员",
-                                    if wants_static { "不是" } else { "乃" }
-                                ),
-                                expression.span.clone(),
-                            );
+                if let Some(class_id) = &static_class {
+                    if let Some(member) = self.member(class_id, name).cloned() {
+                        if !member.is_static {
+                            self.error(format!("成员“{name}”不是静成员"), expression.span.clone());
                         }
                         if member.visibility == Visibility::Private
                             && self.current_class.as_ref() != Some(&member.owner)
@@ -1754,6 +1730,56 @@ impl Checker {
                             );
                         }
                         results.push(member_type(&member));
+                    } else if self.classes.contains_key(class_id) {
+                        self.error(
+                            format!("类“{}”无成员“{name}”", class_id.name),
+                            expression.span.clone(),
+                        );
+                    }
+                } else {
+                    let has_any = object_type
+                        .variants
+                        .iter()
+                        .any(|ty| matches!(ty, StaticType::Any));
+                    for ty in &object_type.variants {
+                        let StaticType::Named(NamedType::Declared(type_id)) = ty else {
+                            continue;
+                        };
+                        if let Some(member) = self.member(type_id, name).cloned() {
+                            if member.is_static {
+                                self.error(
+                                    format!("成员“{name}”乃静成员"),
+                                    expression.span.clone(),
+                                );
+                            }
+                            if member.visibility == Visibility::Private
+                                && self.current_class.as_ref() != Some(&member.owner)
+                            {
+                                self.error(
+                                    format!("私成员“{name}”不可从类外访问"),
+                                    expression.span.clone(),
+                                );
+                            }
+                            results.push(member_type(&member));
+                        } else if let Some(protocol) = self.protocols.get(type_id).cloned() {
+                            if let Some(member) = protocol
+                                .fields
+                                .get(name)
+                                .or_else(|| protocol.methods.get(name))
+                            {
+                                results.push(member_type(member));
+                            } else if !has_any {
+                                self.error(
+                                    format!("协“{}”无成员“{name}”", type_id.name),
+                                    expression.span.clone(),
+                                );
+                            }
+                        } else if !has_any && self.classes.contains_key(type_id) {
+                            self.error(
+                                format!("类“{}”无成员“{name}”", type_id.name),
+                                expression.span.clone(),
+                            );
+                        }
                     }
                 }
                 if results.is_empty() {
@@ -1764,12 +1790,24 @@ impl Checker {
             }
             ExprKind::Index { object, index } => {
                 let object_type = self.expression(object, scope);
-                self.expression(index, scope);
+                let index_type = self.expression(index, scope);
                 let mut results = Vec::new();
+                let mut expected_indices = Vec::new();
+                let mut has_any_object = false;
+                let mut has_non_indexable = false;
                 for ty in &object_type.variants {
                     match ty {
-                        StaticType::List(element) => results.push(element.as_ref().clone()),
+                        StaticType::Any => {
+                            has_any_object = true;
+                            results.push(TypeSet::any());
+                            expected_indices.push(TypeSet::any());
+                        }
+                        StaticType::List(element) => {
+                            results.push(element.as_ref().clone());
+                            expected_indices.push(TypeSet::named("数"));
+                        }
                         StaticType::Tuple(items) => {
+                            expected_indices.push(TypeSet::named("数"));
                             if let ExprKind::Literal(Literal::Number(number)) = &index.kind
                                 && *number >= 0.0
                                 && number.fract() == 0.0
@@ -1781,22 +1819,69 @@ impl Checker {
                                 results.extend(items.iter().cloned());
                             }
                         }
-                        StaticType::Map(_, value) => results.push(value.as_ref().clone()),
+                        StaticType::Map(key_ty, value) => {
+                            expected_indices.push(key_ty.as_ref().clone());
+                            results.push(value.as_ref().clone());
+                        }
                         StaticType::Named(NamedType::Builtin(name)) if name == "文" => {
+                            expected_indices.push(TypeSet::named("数"));
                             results.push(TypeSet::named("文"));
                         }
-                        _ => results.push(TypeSet::any()),
+                        StaticType::Named(NamedType::Builtin(name))
+                            if name == "列" || name == "元" =>
+                        {
+                            expected_indices.push(TypeSet::named("数"));
+                            results.push(TypeSet::any());
+                        }
+                        StaticType::Named(NamedType::Builtin(name)) if name == "典" => {
+                            expected_indices.push(TypeSet::any());
+                            results.push(TypeSet::any());
+                        }
+                        _ => {
+                            has_non_indexable = true;
+                            results.push(TypeSet::any());
+                        }
                     }
                 }
-                TypeSet::union(results)
+                if !has_any_object {
+                    if expected_indices.is_empty() && has_non_indexable {
+                        self.error(
+                            format!("不可对 {object_type} 使用下标"),
+                            expression.span.clone(),
+                        );
+                    } else if !expected_indices.is_empty() {
+                        let expected_index = TypeSet::union(expected_indices);
+                        self.require(&expected_index, &index_type, &index.span, "下标".into());
+                    }
+                }
+                if results.is_empty() {
+                    TypeSet::any()
+                } else {
+                    TypeSet::union(results)
+                }
             }
             ExprKind::Slice { object, start, end } => {
                 let ty = self.expression(object, scope);
+                let number = TypeSet::named("数");
                 if let Some(start) = start {
-                    self.expression(start, scope);
+                    let start_ty = self.expression(start, scope);
+                    self.require(&number, &start_ty, &start.span, "切片起点".into());
                 }
                 if let Some(end) = end {
-                    self.expression(end, scope);
+                    let end_ty = self.expression(end, scope);
+                    self.require(&number, &end_ty, &end.span, "切片终点".into());
+                }
+                let has_any = ty.variants.iter().any(|v| matches!(v, StaticType::Any));
+                let has_sliceable = ty.variants.iter().any(|v| {
+                    matches!(v, StaticType::List(_) | StaticType::Tuple(_))
+                        || matches!(
+                            v,
+                            StaticType::Named(NamedType::Builtin(name))
+                                if matches!(name.as_str(), "文" | "列" | "元")
+                        )
+                });
+                if !has_any && !has_sliceable && !ty.variants.is_empty() {
+                    self.error(format!("不可对 {ty} 切片"), expression.span.clone());
                 }
                 ty
             }
@@ -2254,9 +2339,21 @@ impl Checker {
                     );
                     continue;
                 };
-                let type_matches = required.ty.accepts(&actual.ty)
-                    && actual.ty.accepts(&required.ty)
-                    && required.function == actual.function;
+                let type_matches =
+                    match (&required.function, &actual.function) {
+                        (Some(req_fn), Some(act_fn)) => {
+                            req_fn.params.len() == act_fn.params.len()
+                                && req_fn.params.iter().zip(&act_fn.params).all(
+                                    |(expected, actual)| self.type_set_accepts(actual, expected),
+                                )
+                                && self.type_set_accepts(&req_fn.result, &act_fn.result)
+                        }
+                        (None, None) => {
+                            self.type_set_accepts(&required.ty, &actual.ty)
+                                && self.type_set_accepts(&actual.ty, &required.ty)
+                        }
+                        _ => false,
+                    };
                 if !type_matches || actual.is_static || actual.visibility == Visibility::Private {
                     self.error(
                         format!(
@@ -3633,6 +3730,43 @@ fn binding(ty: TypeSet, mutable: bool) -> Binding {
         class_id: None,
         declared_ty: None,
         module: None,
+    }
+}
+
+fn collect_implicit_this_fields(statements: &[Stmt], out: &mut Vec<String>) {
+    for statement in statements {
+        match &statement.kind {
+            StmtKind::Set { target, .. } => {
+                if let ExprKind::Get { object, name } = &target.kind
+                    && matches!(object.kind, ExprKind::This)
+                    && !out.contains(name)
+                {
+                    out.push(name.clone());
+                }
+            }
+            StmtKind::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                collect_implicit_this_fields(then_branch, out);
+                collect_implicit_this_fields(else_branch, out);
+            }
+            StmtKind::While { body, .. }
+            | StmtKind::For { body, .. }
+            | StmtKind::Function { body, .. } => {
+                collect_implicit_this_fields(body, out);
+            }
+            StmtKind::Try {
+                try_branch,
+                catch_branch,
+                ..
+            } => {
+                collect_implicit_this_fields(try_branch, out);
+                collect_implicit_this_fields(catch_branch, out);
+            }
+            _ => {}
+        }
     }
 }
 

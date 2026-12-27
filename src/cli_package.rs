@@ -154,13 +154,33 @@ pub(crate) fn package_run(path: &str, arguments: &[String]) -> ExitCode {
 }
 
 pub(crate) fn package_protocol_command(arguments: &[String]) -> ExitCode {
-    let Some(request) = arguments.first() else {
-        return fail("用法：yanxu package protocol '<JSON请求>'");
+    let Some(first) = arguments.first() else {
+        return fail("用法：yanxu package protocol '<JSON请求>' 或 yanxu package protocol --stdin");
     };
     if arguments.len() != 1 {
-        return fail("工程协议只接收一个 JSON 请求参数");
+        return fail("工程协议只接收一个 JSON 请求参数或 --stdin");
     }
-    let request: serde_json::Value = match serde_json::from_str(request) {
+    let raw_request = if first == "--stdin" || first == "--标准输入" {
+        use std::io::Read as _;
+        let mut bytes = Vec::new();
+        let limit = yanxu::stdlib::PROCESS_MAX_OUTPUT_BYTES as u64 + 1;
+        if let Err(error) = std::io::stdin().lock().take(limit).read_to_end(&mut bytes) {
+            return fail(format!("读取工程协议标准输入失败：{error}"));
+        }
+        if bytes.len() > yanxu::stdlib::PROCESS_MAX_OUTPUT_BYTES {
+            return fail(format!(
+                "工程协议标准输入不得超过 {} 字节",
+                yanxu::stdlib::PROCESS_MAX_OUTPUT_BYTES
+            ));
+        }
+        match String::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(_) => return fail("工程协议标准输入不是有效 UTF-8 文字"),
+        }
+    } else {
+        first.clone()
+    };
+    let request: serde_json::Value = match serde_json::from_str(&raw_request) {
         Ok(request) => request,
         Err(error) => return fail(format!("工程协议 JSON 无效：{error}")),
     };
