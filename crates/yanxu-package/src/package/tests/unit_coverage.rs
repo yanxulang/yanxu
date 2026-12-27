@@ -539,3 +539,190 @@ fn manifest_parser_rejects_malformed_sections_and_invalid_constraints() {
 
     fs::remove_dir_all(&root).ok();
 }
+
+#[test]
+fn snapshot_discovery_pack_and_capability_paths() {
+    let root = temp("snap-disc-pack");
+    let pkg = root.join("demo");
+    let dep = root.join("dep");
+    write(
+        &dep.join(MANIFEST_NAME),
+        "[包]\n格式 = 2\n名称 = \"辅助\"\n版本 = \"1.0.0\"\n入口 = \"src/主.yx\"\n",
+    );
+    write(&dep.join("src/主.yx"), "公 定 值：数 为 7；\n");
+    write(
+        &pkg.join(MANIFEST_NAME),
+        "[包]\n格式 = 2\n名称 = \"主包\"\n版本 = \"1.0.0\"\n入口 = \"src/主.yx\"\n\n[依赖]\n辅助 = { 路径 = \"../dep\", 版 = \"^1.0\" }\n\n[导出]\n默认 = \"src/主.yx\"\n\n[资源]\n目录 = [\"assets\"]\n",
+    );
+    write(&pkg.join("src/主.yx"), "言 7；\n");
+    write(&pkg.join("assets/hello.txt"), "hello-asset");
+    let bad_utf8 = pkg.join("assets/bad.bin");
+    fs::write(&bad_utf8, [0xffu8, 0xfe, 0xfd]).unwrap();
+
+    // Snapshot APIs: relative rejection, valid read, size limit, non-UTF8 rejection, *_in variants
+    assert!(read_module_source_snapshot(Path::new("relative.yx")).is_err());
+    let main_abs = fs::canonicalize(pkg.join("src/主.yx")).unwrap();
+    let asset_abs = fs::canonicalize(pkg.join("assets/hello.txt")).unwrap();
+    let mut snap_roots = TrustedPackageRoots::default();
+    snap_roots.insert(&pkg).unwrap();
+    let pkg_abs = fs::canonicalize(&pkg).unwrap();
+    let loaded = load_manifest_from_roots(&snap_roots, &pkg_abs).unwrap();
+    assert_eq!(loaded.name, "主包");
+    let resolved_manifest = snap_roots
+        .resolve_existing_file(
+            &pkg_abs.join(MANIFEST_NAME),
+            PackagePathPurpose::ManifestReference,
+        )
+        .unwrap()
+        .unwrap();
+    let loaded_from_file = load_manifest_from_resolved_file(resolved_manifest, &pkg_abs).unwrap();
+    assert_eq!(loaded_from_file.name, "主包");
+    let dep_roots = TrustedPackageRoots::default();
+
+    assert_eq!(read_module_source_snapshot(&main_abs).unwrap(), "言 7；\n");
+    assert_eq!(
+        read_module_source_snapshot_in(&snap_roots, &main_abs).unwrap(),
+        "言 7；\n"
+    );
+    assert!(read_module_source_snapshot(&fs::canonicalize(&bad_utf8).unwrap()).is_err());
+    assert_eq!(
+        read_module_source_snapshot_in(&dep_roots, &main_abs).unwrap(),
+        "言 7；\n"
+    );
+
+    assert_eq!(
+        read_stable_regular_file_snapshot(&asset_abs, 1024).unwrap(),
+        b"hello-asset"
+    );
+    assert!(read_stable_regular_file_snapshot(&asset_abs, 3).is_err());
+    assert!(read_stable_regular_file_snapshot(Path::new("rel.txt"), 1024).is_err());
+    assert_eq!(
+        read_stable_regular_file_snapshot_in(&snap_roots, &asset_abs, 1024).unwrap(),
+        b"hello-asset"
+    );
+    assert_eq!(
+        read_stable_regular_file_snapshot_in(&dep_roots, &asset_abs, 1024).unwrap(),
+        b"hello-asset"
+    );
+
+    assert!(validate_module_source_size(&main_abs, 100).is_ok());
+    let size_err = validate_module_source_size(&main_abs, MODULE_SOURCE_MAX_BYTES + 1).unwrap_err();
+    assert_eq!(size_err.code(), PACKAGE_MODULE_SOURCE_LIMIT_CODE);
+
+    // ResolvedImportFile external path open & snapshot
+    let ext = ResolvedImportFile::external(main_abs.clone());
+    assert_eq!(ext.path(), main_abs.as_path());
+    let opened = ext.open().unwrap();
+    assert_eq!(
+        read_resolved_module_source_snapshot(opened).unwrap(),
+        "言 7；\n"
+    );
+
+    let ext_bin = ResolvedImportFile::external(asset_abs.clone());
+    let opened_bin = ext_bin.open().unwrap();
+    assert_eq!(
+        read_resolved_regular_file_snapshot(opened_bin, 1024, "资产").unwrap(),
+        b"hello-asset"
+    );
+
+    // Discovery + capability-scoped resolution
+    let (graph, caps) = resolve_graph_with_capabilities(&loaded, true).unwrap();
+    assert!(graph.root_dependencies.contains_key("辅助"));
+    let mut dest_roots = TrustedPackageRoots::default();
+    caps.extend(&mut dest_roots).unwrap();
+    assert!(!caps.roots().is_empty());
+
+    let scoped = resolve_dependency_scoped(Some(&pkg), &pkg, "辅助").unwrap();
+    assert_eq!(scoped.locked.name, "辅助");
+    let (scoped2, caps2) =
+        resolve_dependency_scoped_with_capabilities(Some(&pkg), &pkg, "辅助").unwrap();
+    assert_eq!(scoped2.locked.name, "辅助");
+    assert!(!caps2.roots().is_empty());
+
+    let locked_count = with_locked_resolution_capabilities(&loaded, true, |g, c| {
+        assert!(!c.roots().is_empty());
+        Ok::<_, ManifestError>(g.packages.len())
+    })
+    .unwrap();
+    assert_eq!(locked_count, 1);
+
+    // Checksums & file collection helpers
+    let sum = tree_checksum(&dep).unwrap();
+    assert!(tree_checksum_matches(&dep, &sum).unwrap());
+    assert!(
+        !tree_checksum_matches(
+            &dep,
+            "0000000000000000000000000000000000000000000000000000000000000000"
+        )
+        .unwrap()
+    );
+    let leg = legacy_tree_checksum(&dep, "\\").unwrap();
+    assert_eq!(leg.len(), 64);
+    assert!(tree_checksum_matches(&dep, &leg).unwrap());
+    let mut collected = Vec::new();
+    collect_files(&dep, &dep, &mut collected).unwrap();
+    assert!(!collected.is_empty());
+    assert_eq!(file_checksum(&asset_abs).unwrap().len(), 64);
+
+    // Pack validation error paths: missing entry, missing export, missing resource, output conflict
+    let broken = root.join("broken");
+    write(
+        &broken.join(MANIFEST_NAME),
+        "[包]\n格式 = 2\n名称 = \"残缺包\"\n版本 = \"1.0.0\"\n入口 = \"src/不存在.yx\"\n",
+    );
+    let broken_m = load(broken.join(MANIFEST_NAME)).unwrap();
+    assert!(pack_package(&broken_m, root.join("broken.yxp")).is_err());
+
+    let bad_export = root.join("bad_export");
+    write(
+        &bad_export.join(MANIFEST_NAME),
+        "[包]\n格式 = 2\n名称 = \"坏导出\"\n版本 = \"1.0.0\"\n入口 = \"src/主.yx\"\n\n[导出]\n坏项 = \"src/无.yx\"\n",
+    );
+    write(&bad_export.join("src/主.yx"), "言 1；\n");
+    let bad_export_m = load(bad_export.join(MANIFEST_NAME)).unwrap();
+    assert!(pack_package(&bad_export_m, root.join("bad_export.yxp")).is_err());
+
+    let bad_res = root.join("bad_res");
+    write(
+        &bad_res.join(MANIFEST_NAME),
+        "[包]\n格式 = 2\n名称 = \"坏资源\"\n版本 = \"1.0.0\"\n入口 = \"src/主.yx\"\n\n[资源]\n目录 = [\"不存在目录\"]\n",
+    );
+    write(&bad_res.join("src/主.yx"), "言 1；\n");
+    let bad_res_m = load(bad_res.join(MANIFEST_NAME)).unwrap();
+    assert!(pack_package(&bad_res_m, root.join("bad_res.yxp")).is_err());
+
+    // Normalize pack relative path & absolute_normalized helpers
+    assert_eq!(
+        normalize_pack_relative_path(Path::new("./src/主.yx")),
+        Some(PathBuf::from("src/主.yx"))
+    );
+    assert_eq!(normalize_pack_relative_path(Path::new("../escape")), None);
+    assert_eq!(normalize_pack_relative_path(Path::new("/abs/path")), None);
+    assert_eq!(
+        normalize_pack_relative_path(Path::new("")),
+        Some(PathBuf::new())
+    );
+    assert!(
+        absolute_normalized(Path::new("a/./b/../c"))
+            .unwrap()
+            .ends_with("a/c")
+    );
+
+    // Pack valid package with resources and exports succeeds
+    let clean_pkg = root.join("clean");
+    write(
+        &clean_pkg.join(MANIFEST_NAME),
+        "[包]\n格式 = 2\n名称 = \"完整包\"\n版本 = \"1.0.0\"\n入口 = \"src/主.yx\"\n\n[导出]\n默认 = \"src/主.yx\"\n\n[资源]\n目录 = [\"assets\"]\n",
+    );
+    write(&clean_pkg.join("src/主.yx"), "公 定 标：数 为 1；\n");
+    write(&clean_pkg.join("assets/info.txt"), "ok");
+    let clean_m = load(clean_pkg.join(MANIFEST_NAME)).unwrap();
+    let packed = pack_package(&clean_m, root.join("clean-1.0.0.yxp")).unwrap();
+    assert!(packed.entries >= 3);
+    // Reject packing over an existing source file inside the package
+    assert!(pack_package(&clean_m, clean_pkg.join("src/主.yx")).is_err());
+    // Reject empty output path
+    assert!(pack_package(&clean_m, Path::new("")).is_err());
+
+    fs::remove_dir_all(&root).ok();
+}
