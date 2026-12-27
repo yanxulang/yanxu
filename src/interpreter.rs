@@ -122,6 +122,13 @@ impl fmt::Debug for Value {
 
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut active = Vec::new();
+        self.fmt_with_visited(f, &mut active)
+    }
+}
+
+impl Value {
+    fn fmt_with_visited(&self, f: &mut fmt::Formatter<'_>, active: &mut Vec<usize>) -> fmt::Result {
         match self {
             Self::Number(number) if number.fract() == 0.0 => write!(f, "{number:.0}"),
             Self::Number(number) => write!(f, "{number}"),
@@ -137,31 +144,52 @@ impl fmt::Display for Value {
             Self::Instance(instance) => write!(f, "<{}之实例>", instance.borrow().class.name),
             Self::Module(module) => write!(f, "<模块 {}>", module.module_id),
             Self::List(items) => {
-                let rendered = items
-                    .borrow()
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join("，");
-                write!(f, "【{rendered}】")
+                let ptr = Rc::as_ptr(items) as usize;
+                if active.contains(&ptr) {
+                    return f.write_str("【<循环引用>】");
+                }
+                active.push(ptr);
+                f.write_str("【")?;
+                let borrow = items.borrow();
+                for (index, item) in borrow.iter().enumerate() {
+                    if index > 0 {
+                        f.write_str("，")?;
+                    }
+                    item.fmt_with_visited(f, active)?;
+                }
+                drop(borrow);
+                active.pop();
+                f.write_str("】")
             }
             Self::Tuple(items) => {
-                let rendered = items
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join("，");
-                write!(f, "（{rendered}）")
+                f.write_str("（")?;
+                for (index, item) in items.iter().enumerate() {
+                    if index > 0 {
+                        f.write_str("，")?;
+                    }
+                    item.fmt_with_visited(f, active)?;
+                }
+                f.write_str("）")
             }
             Self::Map(map) => {
-                let rendered = map
-                    .borrow()
-                    .entries
-                    .iter()
-                    .map(|(key, value)| format!("{key}：{value}"))
-                    .collect::<Vec<_>>()
-                    .join("，");
-                write!(f, "{{{rendered}}}")
+                let ptr = Rc::as_ptr(map) as usize;
+                if active.contains(&ptr) {
+                    return f.write_str("{<循环引用>}");
+                }
+                active.push(ptr);
+                f.write_str("{")?;
+                let borrow = map.borrow();
+                for (index, (key, value)) in borrow.entries.iter().enumerate() {
+                    if index > 0 {
+                        f.write_str("，")?;
+                    }
+                    key.fmt_with_visited(f, active)?;
+                    f.write_str("：")?;
+                    value.fmt_with_visited(f, active)?;
+                }
+                drop(borrow);
+                active.pop();
+                f.write_str("}")
             }
             Self::Iterator(_) => write!(f, "<遍器>"),
             Self::Error(error) => write!(f, "<误 {}>", error.message),
