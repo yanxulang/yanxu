@@ -93,6 +93,7 @@ fn project_status_matches_implemented_contracts() {
     let rust_msrv = metadata["rust_msrv"].as_str().unwrap();
     for manifest in [
         "crates/yanxu-package/Cargo.toml",
+        "crates/yanxu-native-sdk/Cargo.toml",
         "examples/native-extension-rust/Cargo.toml",
         "examples/native-extension-v2-rust/Cargo.toml",
         "examples/embedding/rust-host/Cargo.toml",

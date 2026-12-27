@@ -2424,7 +2424,7 @@ impl Interpreter {
             }
             GuardedNative::FileCreateDirExclusive => {
                 let path = string_argument(arguments, 0, "文件.创建单目录")?;
-                crate::stdlib_v15::file_create_dir_exclusive(path, &self.current_dir, &self.permissions)
+                crate::stdlib_v15::file_create_dir_exclusive(path, &self.permissions)
                     .map(|()| Value::Nil)
                     .map_err(RuntimeError::new)
             }
@@ -2432,7 +2432,7 @@ impl Interpreter {
                 let path = string_argument(arguments, 0, "文件.打开")?;
                 let mode = string_argument(arguments, 1, "文件.打开")?;
                 self.file_streams
-                    .open(path, mode, &self.current_dir, &self.permissions)
+                    .open(path, mode, &self.permissions)
                     .map(|id| Value::Number(id as f64))
                     .map_err(RuntimeError::new)
             }
@@ -2517,7 +2517,6 @@ impl Interpreter {
                     body,
                     dest,
                     timeout,
-                    &self.current_dir,
                     &self.permissions,
                 )
                 .map_err(RuntimeError::network)?;
@@ -2543,7 +2542,6 @@ impl Interpreter {
                     address,
                     cert_path,
                     key_path,
-                    &self.current_dir,
                     &self.permissions,
                     &self.socket_quota,
                 )
@@ -2788,8 +2786,8 @@ impl Interpreter {
                         }
                     }
                 }
-                let mut err = first_error
-                    .unwrap_or_else(|| RuntimeError::new("“任务.竞候”所有任务均失败"));
+                let mut err =
+                    first_error.unwrap_or_else(|| RuntimeError::new("“任务.竞候”所有任务均失败"));
                 err.frames.push("结构化竞候".into());
                 Err(err)
             }

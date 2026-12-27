@@ -13,6 +13,14 @@ fn run_vm(source: &str) -> Vec<String> {
     vm.output().to_vec()
 }
 
+fn run_interpreter(source: &str) -> Vec<String> {
+    let statements = yanxu::parse(source).expect("parse ok");
+    yanxu::type_checker::check(&statements).expect("typecheck ok");
+    let mut interpreter = yanxu::interpreter::Interpreter::silent();
+    interpreter.execute(&statements).expect("interpreter ok");
+    interpreter.output().to_vec()
+}
+
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "yanxu-v15-{tag}-{}-{}",
@@ -67,40 +75,89 @@ fn vm_cooperative_fibers_handle_yield_and_try_catch_on_background_errors() {
 "#;
     let out = run_vm(source);
     assert_eq!(out, vec!["甲1,乙1,甲2,乙2", "甲乙"]);
+    // Interpreter executes sequentially and supports the same 标准:任务 APIs cleanly.
+    let interp_source = r#"
+引「标准:任务」为 任务；
+异 法 小任务（值：文）：文 则
+    任务.让出（）；
+    任务.休眠（1）；
+    归 值；
+终
+言 任务.竞候（【小任务（「一」），小任务（「二」）】）；
+"#;
+    assert_eq!(run_interpreter(interp_source), vec!["一"]);
 }
 
 #[test]
 fn bitwise_int64_math_rem_and_long_chains_work() {
-    let chain = format!(
-        "定 长和：数 为 {}1；言 长和；",
-        "1 加 ".repeat(100)
-    );
+    let chain = format!("定 长和：数 为 {}1；言 长和；", "1 加 ".repeat(100));
     let source = format!(
         r#"
 引「标准:位运算」为 位；
 引「标准:整64」为 整64；
 引「标准:数学」为 数学；
+言 位.按位与（240，170）；
+言 位.按位或（240，15）；
 言 位.按位异或（255，170）；
+言 位.按位非（0）；
+言 位.左移（1，5）；
+言 位.右移（-16，2）；
+言 位.无符号右移（64，2）；
 言 位.循环左移（1，4）；
+言 位.循环右移（16，4）；
 言 数学.取模（17，5）；
 定 大甲：文 为 整64.解析（「9007199254740993」）；
 定 大乙：文 为 整64.相加（大甲，「10」）；
 言 大乙；
+言 整64.相减（大乙，「3」）；
+言 整64.相乘（整64.从数（1000000），「1000000」）；
+言 整64.相除（「100」，「7」）；
+言 整64.取模（「100」，「7」）；
 言 整64.比较（大乙，大甲）；
+言 整64.按位与（「240」，「170」）；
+言 整64.按位或（「240」，「15」）；
+言 整64.按位异或（「255」，「170」）；
+言 整64.左移（「1」，40）；
+言 整64.右移（「1024」，3）；
 {chain}
 "#
     );
-    let out = run_vm(&source);
-    assert_eq!(out, vec!["85", "16", "2", "9007199254741003", "1", "101"]);
+    let expected = vec![
+        "160",
+        "255",
+        "85",
+        "4294967295",
+        "32",
+        "-4",
+        "16",
+        "16",
+        "1",
+        "2",
+        "9007199254741003",
+        "9007199254741000",
+        "1000000000000",
+        "14",
+        "2",
+        "1",
+        "160",
+        "255",
+        "85",
+        "1099511627776",
+        "128",
+        "101",
+    ];
+    assert_eq!(run_vm(&source), expected);
+    assert_eq!(run_interpreter(&source), expected);
 }
 
 #[test]
 fn streaming_file_io_and_exclusive_mkdir_work() {
-    let dir = temp_dir("file-stream");
-    let file_path = dir.join("stream.bin");
-    let lock_dir = dir.join("exclusive-lock");
-    let source = format!(
-        r#"
+    for (engine_tag, is_vm) in [("vm", true), ("interp", false)] {
+        let dir = temp_dir(&format!("file-stream-{engine_tag}"));
+        let file_path = dir.join("stream.bin");
+        let lock_dir = dir.join("exclusive-lock");
+        let source = format!(
+            r#"
 引「标准:文件」为 文件；
 引「标准:字节」为 字节；
 文件.创建单目录（「{lock}」）；
@@ -121,50 +178,61 @@ fn streaming_file_io_and_exclusive_mkdir_work() {
 言 写数；
 言 字节.转文字（字节.拼接（块一，块二））；
 "#,
-        lock = lock_dir.to_string_lossy().replace('\\', "\\\\"),
-        file = file_path.to_string_lossy().replace('\\', "\\\\"),
-    );
-    let out = run_vm(&source);
-    assert_eq!(out, vec!["真", "24", "言序流式读写测试"]);
-    let _ = std::fs::remove_dir_all(&dir);
+            lock = lock_dir.to_string_lossy().replace('\\', "\\\\"),
+            file = file_path.to_string_lossy().replace('\\', "\\\\"),
+        );
+        let out = if is_vm {
+            run_vm(&source)
+        } else {
+            run_interpreter(&source)
+        };
+        assert_eq!(out, vec!["真", "24", "言序流式读写测试"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[test]
 fn streaming_http_download_to_file_and_os_polled_accept_work() {
-    let dir = temp_dir("http-dl");
-    let dest = dir.join("payload.txt");
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let payload = "Yanxu 1.5 streaming download payload! ".repeat(512);
-    let expected = payload.clone();
+    for (engine_tag, is_vm) in [("vm", true), ("interp", false)] {
+        let dir = temp_dir(&format!("http-dl-{engine_tag}"));
+        let dest = dir.join("payload.txt");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload = "Yanxu 1.5 streaming download payload! ".repeat(512);
+        let expected = payload.clone();
 
-    let server = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let mut req_buf = [0u8; 1024];
-        let _ = stream.read(&mut req_buf);
-        let resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            payload.len(),
-            payload
-        );
-        stream.write_all(resp.as_bytes()).unwrap();
-        stream.flush().unwrap();
-    });
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = stream.read(&mut req_buf);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                payload.len(),
+                payload
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        });
 
-    let source = format!(
-        r#"
+        let source = format!(
+            r#"
 引「标准:网络」为 网络；
 定 结果：典 为 网络.下载到文件（「GET」，「http://{addr}/data」，{{}}，空，「{dest}」，5000）；
 言 结果【「状态」】；
 言 结果【「字节数」】；
 "#,
-        dest = dest.to_string_lossy().replace('\\', "\\\\"),
-    );
-    let out = run_vm(&source);
-    server.join().unwrap();
-    assert_eq!(out, vec!["200", &expected.len().to_string()]);
-    assert_eq!(std::fs::read_to_string(&dest).unwrap(), expected);
-    let _ = std::fs::remove_dir_all(&dir);
+            dest = dest.to_string_lossy().replace('\\', "\\\\"),
+        );
+        let out = if is_vm {
+            run_vm(&source)
+        } else {
+            run_interpreter(&source)
+        };
+        server.join().unwrap();
+        assert_eq!(out, vec!["200", &expected.len().to_string()]);
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), expected);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 const TEST_CA_CERT_PEM: &str = "\
@@ -240,9 +308,8 @@ fn native_tls_server_socket_completes_encrypted_handshake_and_roundtrip() {
         thread::sleep(Duration::from_millis(10));
     };
 
-    let ca_cert =
-        rustls_pki_types::CertificateDer::from_pem_slice(TEST_CA_CERT_PEM.as_bytes())
-            .expect("parse ca cert");
+    let ca_cert = rustls_pki_types::CertificateDer::from_pem_slice(TEST_CA_CERT_PEM.as_bytes())
+        .expect("parse ca cert");
     let mut roots = rustls::RootCertStore::empty();
     roots.add(ca_cert).expect("add root");
     #[allow(deprecated)]
@@ -269,3 +336,25 @@ fn native_tls_server_socket_completes_encrypted_handshake_and_roundtrip() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
+#[test]
+fn vm_fibers_run_process_with_stdin_in_parallel() {
+    let source = r#"
+引「标准:进程」为 进程；
+异 法 回显任务（文本：文）：文 则
+    定 结果：典 为 进程.执行带输入（「/bin/sh」，【「-c」，「sleep 0.12 && cat」】，空，文本，5000）；
+    归 结果【「标准输出」】；
+终
+定 全部 为 并候（【回显任务（「甲」），回显任务（「乙」），回显任务（「丙」）】）；
+言 全部【0】 加 全部【1】 加 全部【2】；
+"#;
+    let start = Instant::now();
+    let out = run_vm(source);
+    let elapsed = start.elapsed();
+    assert_eq!(out, vec!["甲乙丙"]);
+    // 3 x 120ms subprocesses in parallel should finish well below 360ms serial time.
+    assert!(
+        elapsed < Duration::from_millis(320),
+        "expected parallel process_run_with_stdin (<320ms), took {elapsed:?}"
+    );
+}

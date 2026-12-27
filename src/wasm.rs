@@ -236,6 +236,7 @@ pub fn run_json(request_json: &str) -> String {
     serde_json::to_string(&response).unwrap_or_else(|_| "{\"ok\":false}".into())
 }
 
+/// 在 WASM 线性内存中分配指定字节长度的缓冲区供宿主写入 UTF-8 JSON 请求。
 #[cfg(target_family = "wasm")]
 #[unsafe(no_mangle)]
 pub extern "C" fn yanxu_wasm_alloc(len: usize) -> *mut u8 {
@@ -245,6 +246,11 @@ pub extern "C" fn yanxu_wasm_alloc(len: usize) -> *mut u8 {
     ptr
 }
 
+/// 释放由 [`yanxu_wasm_alloc`] 或 [`yanxu_wasm_eval_json`] 返回的线性内存缓冲区。
+///
+/// # Safety
+///
+/// `ptr` 必须是由 [`yanxu_wasm_alloc`] 分配且尚未释放的有效指针，且 `len` 须与分配长度一致。
 #[cfg(target_family = "wasm")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn yanxu_wasm_dealloc(ptr: *mut u8, len: usize) {
@@ -253,6 +259,11 @@ pub unsafe extern "C" fn yanxu_wasm_dealloc(ptr: *mut u8, len: usize) {
     }
 }
 
+/// 从 WASM 线性内存读取 UTF-8 JSON 请求，执行后返回 `(out_ptr << 32) | out_len`。
+///
+/// # Safety
+///
+/// 若 `ptr` 非空且 `len > 0`，调用方须保证 `[ptr, ptr + len)` 为可读的有效线性内存区域。
 #[cfg(target_family = "wasm")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn yanxu_wasm_eval_json(ptr: *const u8, len: usize) -> u64 {
@@ -308,10 +319,9 @@ mod tests {
         assert_eq!(checked["ok"], false);
         assert!(!checked["errors"].as_array().unwrap().is_empty());
 
-        let formatted: serde_json::Value = serde_json::from_str(&run_json(
-            r#"{"action":"format","source":"言 1 加 2；"}"#,
-        ))
-        .unwrap();
+        let formatted: serde_json::Value =
+            serde_json::from_str(&run_json(r#"{"action":"format","source":"言 1 加 2；"}"#))
+                .unwrap();
         assert_eq!(formatted["ok"], true);
         assert!(formatted["formatted"].as_str().unwrap().contains("言"));
     }

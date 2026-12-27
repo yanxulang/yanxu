@@ -4942,7 +4942,11 @@ impl Vm {
         }
     }
 
-    fn suspend_fiber(&mut self, suspension: FiberSuspension, span: &Span) -> Result<VmValue, VmError> {
+    fn suspend_fiber(
+        &mut self,
+        suspension: FiberSuspension,
+        span: &Span,
+    ) -> Result<VmValue, VmError> {
         self.pending_suspension = Some(suspension);
         Err(error(span, "__FIBER_YIELD__"))
     }
@@ -5003,7 +5007,10 @@ impl Vm {
                         VmValue::String("状态".into()),
                         VmValue::Number(f64::from(response.status)),
                     ),
-                    (VmValue::String("地址".into()), VmValue::String(response.url)),
+                    (
+                        VmValue::String("地址".into()),
+                        VmValue::String(response.url),
+                    ),
                     (VmValue::String("首部".into()), headers),
                     (
                         VmValue::String("正文".into()),
@@ -5132,6 +5139,7 @@ impl Vm {
     ) -> Result<VmValue, VmError> {
         enum FiberState {
             Ready,
+            #[cfg_attr(target_family = "wasm", allow(dead_code))]
             ReadyError(VmError),
             Suspended(FiberSuspension),
             Done(Result<VmValue, VmError>),
@@ -5277,7 +5285,10 @@ impl Vm {
                                     }
                                 }
                                 let mut t = other.task.borrow_mut();
-                                if matches!(t.state, VmTaskState::Pending { .. } | VmTaskState::Running) {
+                                if matches!(
+                                    t.state,
+                                    VmTaskState::Pending { .. } | VmTaskState::Running
+                                ) {
                                     t.state = VmTaskState::Cancelled;
                                 }
                             }
@@ -5356,10 +5367,7 @@ impl Vm {
                                 }
                                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                                     any_ready = true;
-                                    FiberState::ReadyError(error(
-                                        &span,
-                                        "并发工作线程意外中断",
-                                    ))
+                                    FiberState::ReadyError(error(&span, "并发工作线程意外中断"))
                                 }
                             }
                         }
@@ -5376,15 +5384,15 @@ impl Vm {
                 // 2. Run every ready fiber in round-robin order until it yields or finishes.
                 let mut made_progress = false;
                 for idx in 0..fibers.len() {
-                    let run_mode = match std::mem::replace(&mut fibers[idx].state, FiberState::Ready)
-                    {
-                        FiberState::Ready => Some(None),
-                        FiberState::ReadyError(err) => Some(Some(err)),
-                        other => {
-                            fibers[idx].state = other;
-                            None
-                        }
-                    };
+                    let run_mode =
+                        match std::mem::replace(&mut fibers[idx].state, FiberState::Ready) {
+                            FiberState::Ready => Some(None),
+                            FiberState::ReadyError(err) => Some(Some(err)),
+                            other => {
+                                fibers[idx].state = other;
+                                None
+                            }
+                        };
                     let Some(resume_err) = run_mode else {
                         continue;
                     };
@@ -5463,13 +5471,17 @@ impl Vm {
                 }
 
                 // 3. Check termination.
-                if fibers.iter().all(|f| matches!(f.state, FiberState::Done(_))) {
+                if fibers
+                    .iter()
+                    .all(|f| matches!(f.state, FiberState::Done(_)))
+                {
                     if race {
                         let first_err = fibers.into_iter().find_map(|f| match f.state {
                             FiberState::Done(Err(e)) => Some(e),
                             _ => None,
                         });
-                        let mut err = first_err.unwrap_or_else(|| error(span, "“任务.竞候”所有任务均失败"));
+                        let mut err =
+                            first_err.unwrap_or_else(|| error(span, "“任务.竞候”所有任务均失败"));
                         err.frames.push("结构化竞候".into());
                         break 'scheduler Err(err);
                     }
@@ -5490,7 +5502,8 @@ impl Vm {
                         let guard = lock.lock().expect("fiber wake mutex");
                         if *guard == seq_before_poll {
                             if let Some(deadline) = earliest_deadline {
-                                let wait_for = deadline.saturating_duration_since(std::time::Instant::now());
+                                let wait_for =
+                                    deadline.saturating_duration_since(std::time::Instant::now());
                                 if !wait_for.is_zero() {
                                     drop(cvar.wait_timeout(guard, wait_for));
                                 }
@@ -5501,7 +5514,8 @@ impl Vm {
                     }
                     #[cfg(target_family = "wasm")]
                     if let Some(deadline) = earliest_deadline {
-                        let wait_for = deadline.saturating_duration_since(std::time::Instant::now());
+                        let wait_for =
+                            deadline.saturating_duration_since(std::time::Instant::now());
                         if !wait_for.is_zero() {
                             std::thread::sleep(wait_for);
                         }
@@ -6615,6 +6629,21 @@ impl Vm {
                 };
                 let stdin_input = vm_string(&arguments[3], "进程.执行带输入", span)?;
                 let timeout = vm_nonnegative_safe_u64(&arguments[4], "进程.执行带输入", span)?;
+                #[cfg(not(target_family = "wasm"))]
+                if self.fiber_yield_allowed {
+                    let program = program.to_owned();
+                    let directory = directory.map(str::to_owned);
+                    let stdin_input = stdin_input.to_owned();
+                    return self.spawn_fiber_background(span, move || {
+                        BackgroundOpResult::Process(crate::stdlib::process_run_with_stdin(
+                            &program,
+                            &process_arguments,
+                            directory.as_deref(),
+                            &stdin_input,
+                            timeout,
+                        ))
+                    });
+                }
                 let output = crate::stdlib::process_run_with_stdin(
                     program,
                     &process_arguments,
@@ -7139,7 +7168,7 @@ impl Vm {
             }
             Std::FileCreateDirExclusive => {
                 let path = vm_string(&arguments[0], "文件.创建单目录", span)?;
-                crate::stdlib_v15::file_create_dir_exclusive(path, directory, &self.permissions)
+                crate::stdlib_v15::file_create_dir_exclusive(path, &self.permissions)
                     .map(|()| VmValue::Nil)
                     .map_err(|message| error(span, message))
             }
@@ -7147,7 +7176,7 @@ impl Vm {
                 let path = vm_string(&arguments[0], "文件.打开", span)?;
                 let mode = vm_string(&arguments[1], "文件.打开", span)?;
                 self.file_streams
-                    .open(path, mode, directory, &self.permissions)
+                    .open(path, mode, &self.permissions)
                     .map(|id| VmValue::Number(id as f64))
                     .map_err(|message| error(span, message))
             }
@@ -7235,7 +7264,6 @@ impl Vm {
                     let url = url.to_owned();
                     let body = body.map(|b| b.as_ref().clone());
                     let dest = dest.to_owned();
-                    let base_dir = directory.to_path_buf();
                     let permissions = self.permissions.clone();
                     return self.spawn_fiber_background(span, move || {
                         BackgroundOpResult::HttpDownload(
@@ -7246,7 +7274,6 @@ impl Vm {
                                 body.as_deref(),
                                 &dest,
                                 timeout,
-                                &base_dir,
                                 &permissions,
                             ),
                         )
@@ -7259,7 +7286,6 @@ impl Vm {
                     body.as_deref().map(Vec::as_slice),
                     dest,
                     timeout,
-                    directory,
                     &self.permissions,
                 )
                 .map_err(|source| network_error(span, source))?;
@@ -7285,7 +7311,6 @@ impl Vm {
                     address,
                     cert_path,
                     key_path,
-                    directory,
                     &self.permissions,
                     &self.socket_quota,
                 )
@@ -8781,7 +8806,11 @@ impl Vm {
                 ("比较", 2, NativeKind::Standard(StandardNative::Int64Cmp)),
                 ("按位与", 2, NativeKind::Standard(StandardNative::Int64And)),
                 ("按位或", 2, NativeKind::Standard(StandardNative::Int64Or)),
-                ("按位异或", 2, NativeKind::Standard(StandardNative::Int64Xor)),
+                (
+                    "按位异或",
+                    2,
+                    NativeKind::Standard(StandardNative::Int64Xor),
+                ),
                 ("左移", 2, NativeKind::Standard(StandardNative::Int64Shl)),
                 ("右移", 2, NativeKind::Standard(StandardNative::Int64Shr)),
             ],

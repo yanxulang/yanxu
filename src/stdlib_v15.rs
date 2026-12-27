@@ -72,7 +72,10 @@ pub(crate) fn bit_rotr(a: f64, shift: f64) -> Result<f64, String> {
 
 fn parse_i64_str(text: &str) -> Result<i64, String> {
     let trimmed = text.trim();
-    if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
         return i64::from_str_radix(hex, 16)
             .map_err(|_| format!("INT64_PARSE：无法将“{text}”解析为 64 位整数"));
     }
@@ -171,25 +174,28 @@ pub(crate) fn int64_xor(a: &str, b: &str) -> Result<String, String> {
 }
 
 pub(crate) fn int64_shl(a: &str, shift: f64) -> Result<String, String> {
-    Ok(parse_i64_str(a)?.wrapping_shl(parse_i64_shift(shift)?).to_string())
+    Ok(parse_i64_str(a)?
+        .wrapping_shl(parse_i64_shift(shift)?)
+        .to_string())
 }
 
 pub(crate) fn int64_shr(a: &str, shift: f64) -> Result<String, String> {
-    Ok(parse_i64_str(a)?.wrapping_shr(parse_i64_shift(shift)?).to_string())
+    Ok(parse_i64_str(a)?
+        .wrapping_shr(parse_i64_shift(shift)?)
+        .to_string())
 }
 
 // ---------- 原子独占目录创建 & 流式文件句柄表 ----------
 
 pub(crate) fn file_create_dir_exclusive(
     path: &str,
-    base_dir: &Path,
     permissions: &PermissionSet,
 ) -> Result<(), String> {
-    let resolved = base_dir.join(path);
+    let resolved = Path::new(path);
     permissions
-        .check_file(&resolved)
+        .check_file(resolved)
         .map_err(|err| err.to_string())?;
-    std::fs::create_dir(&resolved).map_err(|error| {
+    std::fs::create_dir(resolved).map_err(|error| {
         if error.kind() == std::io::ErrorKind::AlreadyExists {
             format!("FILE_EXISTS：目录“{path}”已存在")
         } else {
@@ -217,7 +223,6 @@ impl FileStreamTable {
         &mut self,
         path: &str,
         mode: &str,
-        base_dir: &Path,
         permissions: &PermissionSet,
     ) -> Result<u64, String> {
         if self.handles.len() >= MAX_OPEN_FILE_HANDLES {
@@ -225,9 +230,9 @@ impl FileStreamTable {
                 "FILE_LIMIT：同时打开的流式文件句柄不得超过 {MAX_OPEN_FILE_HANDLES} 个"
             ));
         }
-        let resolved = base_dir.join(path);
+        let resolved = Path::new(path);
         permissions
-            .check_file(&resolved)
+            .check_file(resolved)
             .map_err(|err| err.to_string())?;
         let mut opts = OpenOptions::new();
         match mode.trim() {
@@ -250,7 +255,7 @@ impl FileStreamTable {
             }
         }
         let file = opts
-            .open(&resolved)
+            .open(resolved)
             .map_err(|error| format!("FILE_IO：打开文件“{path}”失败：{error}"))?;
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);
@@ -282,7 +287,12 @@ impl FileStreamTable {
         Ok(bytes.len() as u64)
     }
 
-    pub(crate) fn seek(&mut self, handle_id: u64, offset: i64, whence: &str) -> Result<u64, String> {
+    pub(crate) fn seek(
+        &mut self,
+        handle_id: u64,
+        offset: i64,
+        whence: &str,
+    ) -> Result<u64, String> {
         let file = self
             .handles
             .get_mut(&handle_id)

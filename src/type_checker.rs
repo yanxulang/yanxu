@@ -3859,7 +3859,16 @@ fn standard_module_shape(name: &str) -> Option<ObjectShape> {
                 vec![TypeSet::named("数")],
                 TypeSet::named("文"),
             );
-            for function in ["相加", "相减", "相乘", "相除", "取模", "按位与", "按位或", "按位异或"] {
+            for function in [
+                "相加",
+                "相减",
+                "相乘",
+                "相除",
+                "取模",
+                "按位与",
+                "按位或",
+                "按位异或",
+            ] {
                 insert_std_function(
                     &mut shape,
                     function,

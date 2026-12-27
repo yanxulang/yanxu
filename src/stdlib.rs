@@ -2018,7 +2018,6 @@ pub(crate) fn socket_tls_listen_guarded(
     address: &str,
     cert_path: &str,
     key_path: &str,
-    base_dir: &Path,
     permissions: &crate::permissions::PermissionSet,
     quota: &SocketQuota,
 ) -> Result<SocketHandle, SocketError> {
@@ -2027,17 +2026,17 @@ pub(crate) fn socket_tls_listen_guarded(
     permissions
         .check_tcp_listen(address)
         .map_err(socket_permission_error)?;
-    let cert_resolved = base_dir.join(cert_path);
-    let key_resolved = base_dir.join(key_path);
+    let cert_resolved = Path::new(cert_path);
+    let key_resolved = Path::new(key_path);
     permissions
-        .check_file(&cert_resolved)
+        .check_file(cert_resolved)
         .map_err(|err| SocketError::new("SOCKET_PERMISSION", err.to_string()))?;
     permissions
-        .check_file(&key_resolved)
+        .check_file(key_resolved)
         .map_err(|err| SocketError::new("SOCKET_PERMISSION", err.to_string()))?;
 
     let certs: Vec<rustls_pki_types::CertificateDer<'static>> =
-        rustls_pki_types::CertificateDer::pem_file_iter(&cert_resolved)
+        rustls_pki_types::CertificateDer::pem_file_iter(cert_resolved)
             .map_err(|error| {
                 SocketError::new(
                     "SOCKET_TLS",
@@ -2046,10 +2045,7 @@ pub(crate) fn socket_tls_listen_guarded(
             })?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| {
-                SocketError::new(
-                    "SOCKET_TLS",
-                    format!("解析 TLS 证书 PEM 失败：{error}"),
-                )
+                SocketError::new("SOCKET_TLS", format!("解析 TLS 证书 PEM 失败：{error}"))
             })?;
     if certs.is_empty() {
         return Err(SocketError::new(
@@ -2057,7 +2053,7 @@ pub(crate) fn socket_tls_listen_guarded(
             format!("TLS 证书文件“{cert_path}”未包含有效证书"),
         ));
     }
-    let key = rustls_pki_types::PrivateKeyDer::from_pem_file(&key_resolved).map_err(|error| {
+    let key = rustls_pki_types::PrivateKeyDer::from_pem_file(key_resolved).map_err(|error| {
         SocketError::new(
             "SOCKET_TLS",
             format!("读取 TLS 私钥文件“{key_path}”失败：{error}"),
@@ -2067,10 +2063,14 @@ pub(crate) fn socket_tls_listen_guarded(
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let server_config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        .map_err(|error| SocketError::new("SOCKET_TLS", format!("初始化 TLS 协议版本失败：{error}")))?
+        .map_err(|error| {
+            SocketError::new("SOCKET_TLS", format!("初始化 TLS 协议版本失败：{error}"))
+        })?
         .with_no_client_auth()
         .with_single_cert(certs, key)
-        .map_err(|error| SocketError::new("SOCKET_TLS", format!("配置 TLS 证书与私钥失败：{error}")))?;
+        .map_err(|error| {
+            SocketError::new("SOCKET_TLS", format!("配置 TLS 证书与私钥失败：{error}"))
+        })?;
 
     let mut handle = socket_tcp_listen_guarded(address, permissions, quota)?;
     if let SocketHandle::TcpListener(ref mut listener_handle) = handle {
@@ -2098,7 +2098,6 @@ pub(crate) fn socket_tls_listen_guarded(
     _address: &str,
     _cert_path: &str,
     _key_path: &str,
-    _base_dir: &Path,
     _permissions: &crate::permissions::PermissionSet,
     _quota: &SocketQuota,
 ) -> Result<SocketHandle, SocketError> {
@@ -2193,9 +2192,13 @@ pub fn socket_accept(
                     socket_io_error("SOCKET_ACCEPT", "配置已接受 TCP 流", error)
                 })?;
                 let tls = if let Some(tls_config) = &listener_handle.tls_config {
-                    let mut conn = rustls::ServerConnection::new(tls_config.clone()).map_err(
-                        |error| SocketError::new("SOCKET_TLS", format!("初始化 TLS 服务端连接失败：{error}")),
-                    )?;
+                    let mut conn =
+                        rustls::ServerConnection::new(tls_config.clone()).map_err(|error| {
+                            SocketError::new(
+                                "SOCKET_TLS",
+                                format!("初始化 TLS 服务端连接失败：{error}"),
+                            )
+                        })?;
                     while conn.is_handshaking() {
                         let remaining = deadline.saturating_duration_since(Instant::now());
                         if remaining.is_zero() {
@@ -2204,12 +2207,12 @@ pub fn socket_accept(
                                 "TLS 服务端握手已超过超时上限",
                             ));
                         }
-                        stream
-                            .set_read_timeout(Some(remaining))
-                            .map_err(|error| socket_io_error("SOCKET_TLS", "配置 TLS 握手读超时", error))?;
-                        stream
-                            .set_write_timeout(Some(remaining))
-                            .map_err(|error| socket_io_error("SOCKET_TLS", "配置 TLS 握手写超时", error))?;
+                        stream.set_read_timeout(Some(remaining)).map_err(|error| {
+                            socket_io_error("SOCKET_TLS", "配置 TLS 握手读超时", error)
+                        })?;
+                        stream.set_write_timeout(Some(remaining)).map_err(|error| {
+                            socket_io_error("SOCKET_TLS", "配置 TLS 握手写超时", error)
+                        })?;
                         conn.complete_io(&mut stream).map_err(|error| {
                             SocketError::new("SOCKET_TLS", format!("TLS 服务端握手失败：{error}"))
                         })?;
@@ -3242,7 +3245,6 @@ pub(crate) fn http_download_to_file_guarded(
     body: Option<&[u8]>,
     dest_path: &str,
     timeout_millis: u64,
-    base_dir: &Path,
     permissions: &crate::permissions::PermissionSet,
 ) -> Result<HttpDownloadResult, NetworkError> {
     use ureq::ResponseExt as _;
@@ -3253,9 +3255,9 @@ pub(crate) fn http_download_to_file_guarded(
     if timeout_millis == 0 {
         return Err(NetworkError::new("NET_URL", "网络超时须大于零毫秒"));
     }
-    let resolved_dest = base_dir.join(dest_path);
+    let resolved_dest = Path::new(dest_path);
     permissions
-        .check_file(&resolved_dest)
+        .check_file(resolved_dest)
         .map_err(network_permission_error)?;
     let mut method = ureq::http::Method::from_bytes(method.as_bytes())
         .map_err(|error| NetworkError::new("NET_PROTOCOL", format!("HTTP 方法无效：{error}")))?;
@@ -3367,7 +3369,7 @@ pub(crate) fn http_download_to_file_guarded(
                 NetworkError::new("NET_IO", format!("创建下载父目录失败：{error}"))
             })?;
         }
-        let mut out_file = std::fs::File::create(&resolved_dest).map_err(|error| {
+        let mut out_file = std::fs::File::create(resolved_dest).map_err(|error| {
             NetworkError::new("NET_IO", format!("创建下载文件“{dest_path}”失败：{error}"))
         })?;
         let mut reader = response.body_mut().as_reader();
@@ -3385,9 +3387,9 @@ pub(crate) fn http_download_to_file_guarded(
             })?;
             total_bytes += n as u64;
         }
-        out_file.flush().map_err(|error| {
-            NetworkError::new("NET_IO", format!("刷新下载文件失败：{error}"))
-        })?;
+        out_file
+            .flush()
+            .map_err(|error| NetworkError::new("NET_IO", format!("刷新下载文件失败：{error}")))?;
         return Ok(HttpDownloadResult {
             status,
             url: final_url,
@@ -3407,10 +3409,12 @@ pub(crate) fn http_download_to_file_guarded(
     _body: Option<&[u8]>,
     _dest_path: &str,
     _timeout_millis: u64,
-    _base_dir: &Path,
     _permissions: &crate::permissions::PermissionSet,
 ) -> Result<HttpDownloadResult, NetworkError> {
-    Err(NetworkError::new("NET_UNSUPPORTED", "当前目标平台不支持网络访问"))
+    Err(NetworkError::new(
+        "NET_UNSUPPORTED",
+        "当前目标平台不支持网络访问",
+    ))
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -4416,7 +4420,7 @@ mod tests {
         let manifest = api_manifest().unwrap();
         assert_eq!(manifest["schema_version"], API_MANIFEST_SCHEMA_VERSION);
         let modules = manifest["modules"].as_array().unwrap();
-        assert_eq!(modules.len(), 25);
+        assert_eq!(modules.len(), 28);
         let socket_module = modules
             .iter()
             .find(|module| module["name"] == "套接字")

@@ -311,11 +311,7 @@ impl SdkValue {
     }
 
     pub fn from_string_map(map: BTreeMap<String, SdkValue>) -> Self {
-        Self::Map(
-            map.into_iter()
-                .map(|(k, v)| (Self::String(k), v))
-                .collect(),
-        )
+        Self::Map(map.into_iter().map(|(k, v)| (Self::String(k), v)).collect())
     }
 
     /// 转为 ABI v2 原始值（由 `free_raw_value` 释放）。
@@ -368,8 +364,11 @@ impl SdkValue {
                 }
             }
             Self::Array(items) => {
-                let raw_items: Box<[RawValue]> =
-                    items.into_iter().map(Self::into_raw).collect::<Vec<_>>().into_boxed_slice();
+                let raw_items: Box<[RawValue]> = items
+                    .into_iter()
+                    .map(Self::into_raw)
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice();
                 let length = raw_items.len() as u64;
                 let pointer = if length == 0 {
                     ptr::null()
@@ -528,10 +527,9 @@ unsafe fn decode_raw(raw: &RawValue, depth: usize) -> SdkResult<SdkValue> {
             };
             let mut entries = Vec::with_capacity(pairs);
             for pair in items.as_chunks::<2>().0 {
-                entries.push((
-                    unsafe { decode_raw(&pair[0], depth + 1) }?,
-                    unsafe { decode_raw(&pair[1], depth + 1) }?,
-                ));
+                entries.push((unsafe { decode_raw(&pair[0], depth + 1) }?, unsafe {
+                    decode_raw(&pair[1], depth + 1)
+                }?));
             }
             SdkValue::Map(entries)
         }
@@ -539,7 +537,9 @@ unsafe fn decode_raw(raw: &RawValue, depth: usize) -> SdkResult<SdkValue> {
             if raw.flags & FLAG_RESOURCE_HANDLE != 0 {
                 SdkValue::ResourceHandle(unsafe { raw.data.handle })
             } else {
-                return Err(SdkError::invalid_argument("非借用资源描述符不可作为参数传入"));
+                return Err(SdkError::invalid_argument(
+                    "非借用资源描述符不可作为参数传入",
+                ));
             }
         }
         KIND_CALLBACK => SdkValue::Callback(unsafe { raw.data.handle }),
@@ -601,8 +601,7 @@ pub unsafe extern "C" fn free_raw_value(value: *mut RawValue) {
             if !ptr.is_null()
                 && let Ok(len) = usize::try_from(raw.length)
             {
-                let mut boxed =
-                    unsafe { Box::from_raw(ptr::slice_from_raw_parts_mut(ptr, len)) };
+                let mut boxed = unsafe { Box::from_raw(ptr::slice_from_raw_parts_mut(ptr, len)) };
                 for item in boxed.iter_mut() {
                     unsafe { free_raw_value(item) };
                 }
@@ -614,8 +613,7 @@ pub unsafe extern "C" fn free_raw_value(value: *mut RawValue) {
                 && let Ok(pairs) = usize::try_from(raw.length)
                 && let Some(len) = pairs.checked_mul(2)
             {
-                let mut boxed =
-                    unsafe { Box::from_raw(ptr::slice_from_raw_parts_mut(ptr, len)) };
+                let mut boxed = unsafe { Box::from_raw(ptr::slice_from_raw_parts_mut(ptr, len)) };
                 for item in boxed.iter_mut() {
                     unsafe { free_raw_value(item) };
                 }
@@ -714,7 +712,11 @@ impl<'a> Host<'a> {
         if status == STATUS_OK {
             Ok(())
         } else {
-            Err(read_raw_error(&raw_error, "NATIVE_CALLBACK", "投递回调失败"))
+            Err(read_raw_error(
+                &raw_error,
+                "NATIVE_CALLBACK",
+                "投递回调失败",
+            ))
         }
     }
 
@@ -815,7 +817,10 @@ where
     F: FnOnce(&[SdkValue], Host<'_>) -> SdkResult<SdkValue>,
 {
     if output.is_null() || (count > 0 && arguments.is_null()) {
-        return write_error(error, SdkError::invalid_argument("ABI v2 输出或参数指针为空"));
+        return write_error(
+            error,
+            SdkError::invalid_argument("ABI v2 输出或参数指针为空"),
+        );
     }
     let result = catch_unwind(AssertUnwindSafe(|| {
         let raw_slice = if count == 0 {
@@ -1013,10 +1018,16 @@ mod tests {
     #[test]
     fn roundtrips_all_value_types_and_frees_without_leaks() {
         let value = SdkValue::Map(vec![
-            (SdkValue::String("int".into()), SdkValue::Integer(9_007_199_254_740_993)),
+            (
+                SdkValue::String("int".into()),
+                SdkValue::Integer(9_007_199_254_740_993),
+            ),
             (SdkValue::String("float".into()), SdkValue::Number(3.5)),
             (SdkValue::String("bool".into()), SdkValue::Bool(true)),
-            (SdkValue::String("bytes".into()), SdkValue::Bytes(vec![0, 128, 255])),
+            (
+                SdkValue::String("bytes".into()),
+                SdkValue::Bytes(vec![0, 128, 255]),
+            ),
             (
                 SdkValue::String("list".into()),
                 SdkValue::Array(vec![SdkValue::Null, SdkValue::String("言序".into())]),
@@ -1036,7 +1047,10 @@ mod tests {
         assert_eq!(entries.len(), 6);
         assert_eq!(entries[0].1.as_i64().unwrap(), 9_007_199_254_740_993);
         assert_eq!(entries[3].1.as_bytes().unwrap(), &[0, 128, 255]);
-        assert_eq!(entries[4].1.as_array().unwrap()[1].as_str().unwrap(), "言序");
+        assert_eq!(
+            entries[4].1.as_array().unwrap()[1].as_str().unwrap(),
+            "言序"
+        );
         unsafe { free_raw_value(&mut raw) };
         assert_eq!(raw.kind, KIND_NULL);
     }
