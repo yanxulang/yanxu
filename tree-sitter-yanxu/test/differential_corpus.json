@@ -31,6 +31,10 @@
     {
       "name": "v2_m8_d2_native_int64_and_floor_div",
       "source": "定 极小：整 为 -9223372036854775808；\n定 极巨：整 为 9223372036854775807；\n定 商：整 为 极巨 整除 2；\n定 率：浮 为 转浮（商） 除 2.0；\n言 转整（率）；\n"
+    },
+    {
+      "name": "v2_m8_d3a_lambda_interpolation_defaults_variadic_and_destructuring",
+      "source": "法 问候（名：文，前缀：文 为 「你好」，...标记：文）：文 则\n    归 插「{前缀}，{名}（{{标记={长度（标记）}}}）」；\n终\n定 增倍：法（整）：整 为 法（甲）=> 甲 乘 2；\n定 （首，_，末） 为 （1，2，3）；\n定 【头，...余，尾】 为 【10，20，30，40】；\n言 问候（「言序」）；\n"
     }
   ],
   "reject": [
@@ -81,6 +85,10 @@
     {
       "name": "assignment_missing_be_keyword",
       "source": "置 甲 1；\n"
+    },
+    {
+      "name": "empty_interpolation_placeholder",
+      "source": "定 文值：文 为 插「空 {}」；\n"
     }
   ]
 }

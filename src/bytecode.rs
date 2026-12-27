@@ -4,8 +4,8 @@
 //! 控制流、异常处理和迭代使用可定位的跳转指令。
 
 use crate::ast::{
-    Expr, ExprKind, FieldDecl, Literal, Parameter, Stmt, StmtKind, TypeKind, TypePath, TypeRef,
-    Visibility,
+    Expr, ExprKind, FieldDecl, InterpolationPart, LambdaBody, Literal, Parameter, Pattern,
+    PatternKind, Stmt, StmtKind, TypeKind, TypePath, TypeRef, Visibility,
 };
 use crate::source::Span;
 use crate::token::TokenKind;
@@ -34,6 +34,10 @@ pub enum Constant {
 pub struct ParameterSpec {
     pub name: String,
     pub type_ref: Option<RuntimeType>,
+    #[serde(default)]
+    pub has_default: bool,
+    #[serde(default)]
+    pub variadic: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -116,6 +120,17 @@ pub enum Instruction {
     BuildList(usize),
     BuildTuple(usize),
     BuildMap(usize),
+    FormatString(usize),
+    CheckLen {
+        is_tuple: bool,
+        min: usize,
+        exact: bool,
+    },
+    SliceRest {
+        prefix: usize,
+        suffix: usize,
+    },
+    IndexFromEnd(usize),
     Index,
     Slice,
     SetIndex,
@@ -125,6 +140,7 @@ pub enum Instruction {
     IsType(RuntimeType),
     JumpIfFalse(usize),
     JumpIfTrue(usize),
+    JumpIfArgPresent(usize),
     Jump(usize),
     LoopExit {
         target: usize,
@@ -431,6 +447,11 @@ pub fn compile_with_module_id(
                         compiler.chunk.exports.push(member.alias.clone());
                     }
                 }
+                StmtKind::Destructure { pattern, .. } => {
+                    for (name, _) in pattern.bound_names() {
+                        compiler.chunk.exports.push(name.to_owned());
+                    }
+                }
                 _ => {
                     if let Some(name) = declared_name(statement) {
                         compiler.chunk.exports.push(name.into());
@@ -460,6 +481,7 @@ struct Compiler {
     chunk: Chunk,
     local_types: Rc<BTreeMap<String, TypeId>>,
     import_counter: usize,
+    lambda_counter: usize,
     env_depth: usize,
     handler_depth: usize,
     finally_depth: usize,
@@ -472,6 +494,7 @@ impl Compiler {
             chunk: Chunk::empty(module_id),
             local_types,
             import_counter: 0,
+            lambda_counter: 0,
             env_depth: 0,
             handler_depth: 0,
             finally_depth: 0,
@@ -497,6 +520,28 @@ impl Compiler {
         type_link(path, &self.local_types)
     }
 
+    fn emit_default_param_prologue(&mut self, params: &[Parameter]) -> Result<(), CompileError> {
+        for parameter in params {
+            if let Some(default_expr) = &parameter.default {
+                self.emit(
+                    Instruction::Load(parameter.name.clone()),
+                    parameter.span.clone(),
+                );
+                let present_jump = self.emit(
+                    Instruction::JumpIfArgPresent(usize::MAX),
+                    parameter.span.clone(),
+                );
+                self.expression(default_expr)?;
+                self.emit(
+                    Instruction::Store(parameter.name.clone()),
+                    parameter.span.clone(),
+                );
+                self.patch(present_jump);
+            }
+        }
+        Ok(())
+    }
+
     fn compile_function(
         &self,
         statement: &Stmt,
@@ -513,6 +558,7 @@ impl Compiler {
             unreachable!("only function statements are compiled as functions")
         };
         let mut compiler = Compiler::new(self.chunk.module_id.clone(), self.local_types.clone());
+        compiler.emit_default_param_prologue(params)?;
         for child in body {
             compiler.statement(child)?;
         }
@@ -530,6 +576,123 @@ impl Compiler {
             is_async: *is_async,
             visibility: statement.member_visibility,
         })
+    }
+
+    fn compile_lambda(
+        &mut self,
+        params: &[Parameter],
+        return_type: Option<&TypeRef>,
+        body: &LambdaBody,
+        is_async: bool,
+        span: &Span,
+    ) -> Result<FunctionPrototype, CompileError> {
+        self.lambda_counter += 1;
+        let name = format!("<匿名法#{}>", self.lambda_counter);
+        let mut compiler = Compiler::new(self.chunk.module_id.clone(), self.local_types.clone());
+        compiler.emit_default_param_prologue(params)?;
+        match body {
+            LambdaBody::Expr(expr) => {
+                compiler.expression(expr)?;
+                compiler.emit(Instruction::Return, expr.span.clone());
+            }
+            LambdaBody::Block(statements) => {
+                for child in statements {
+                    compiler.statement(child)?;
+                }
+                let index = compiler.constant(Constant::Nil);
+                compiler.emit(Instruction::Constant(index), span.clone());
+                compiler.emit(Instruction::Return, span.clone());
+            }
+        }
+        Ok(FunctionPrototype {
+            name,
+            parameters: parameter_specs(params, &self.local_types),
+            return_type: return_type.map(|ty| self.runtime_type(ty)),
+            chunk: compiler.chunk,
+            span: span.clone(),
+            owner_class: None,
+            is_static: false,
+            is_async,
+            visibility: Visibility::Public,
+        })
+    }
+
+    fn compile_pattern(&mut self, pattern: &Pattern, mutable: bool) -> Result<(), CompileError> {
+        match &pattern.kind {
+            PatternKind::Wildcard => {
+                self.emit(Instruction::Pop, pattern.span.clone());
+            }
+            PatternKind::Identifier { name, type_ref } => {
+                self.emit(
+                    Instruction::Define {
+                        name: name.clone(),
+                        mutable,
+                        type_ref: type_ref.as_ref().map(|ty| self.runtime_type(ty)),
+                    },
+                    pattern.span.clone(),
+                );
+            }
+            PatternKind::Tuple(items) => {
+                self.emit(
+                    Instruction::CheckLen {
+                        is_tuple: true,
+                        min: items.len(),
+                        exact: true,
+                    },
+                    pattern.span.clone(),
+                );
+                for (idx, item) in items.iter().enumerate() {
+                    self.emit(Instruction::Dup, item.span.clone());
+                    let const_idx = self.constant(Constant::Int(idx as i64));
+                    self.emit(Instruction::Constant(const_idx), item.span.clone());
+                    self.emit(Instruction::Index, item.span.clone());
+                    self.compile_pattern(item, mutable)?;
+                }
+                self.emit(Instruction::Pop, pattern.span.clone());
+            }
+            PatternKind::List {
+                prefix,
+                rest,
+                suffix,
+            } => {
+                self.emit(
+                    Instruction::CheckLen {
+                        is_tuple: false,
+                        min: prefix.len() + suffix.len(),
+                        exact: rest.is_none(),
+                    },
+                    pattern.span.clone(),
+                );
+                for (idx, item) in prefix.iter().enumerate() {
+                    self.emit(Instruction::Dup, item.span.clone());
+                    let const_idx = self.constant(Constant::Int(idx as i64));
+                    self.emit(Instruction::Constant(const_idx), item.span.clone());
+                    self.emit(Instruction::Index, item.span.clone());
+                    self.compile_pattern(item, mutable)?;
+                }
+                if let Some(rest_pat) = rest
+                    && !matches!(rest_pat.kind, PatternKind::Wildcard)
+                {
+                    self.emit(Instruction::Dup, rest_pat.span.clone());
+                    self.emit(
+                        Instruction::SliceRest {
+                            prefix: prefix.len(),
+                            suffix: suffix.len(),
+                        },
+                        rest_pat.span.clone(),
+                    );
+                    self.compile_pattern(rest_pat, mutable)?;
+                }
+                for (offset, item) in suffix.iter().enumerate() {
+                    let from_end = suffix.len() - offset;
+                    self.emit(Instruction::Dup, item.span.clone());
+                    self.emit(Instruction::IndexFromEnd(from_end), item.span.clone());
+                    self.compile_pattern(item, mutable)?;
+                }
+                self.emit(Instruction::Pop, pattern.span.clone());
+            }
+        }
+        Ok(())
     }
 
     fn binary_instruction(operator: &TokenKind) -> Instruction {
@@ -573,6 +736,14 @@ impl Compiler {
                     },
                     statement.span.clone(),
                 );
+            }
+            StmtKind::Destructure {
+                pattern,
+                value,
+                mutable,
+            } => {
+                self.expression(value)?;
+                self.compile_pattern(pattern, *mutable)?;
             }
             StmtKind::Set { target, value } => match &target.kind {
                 ExprKind::Variable(name) => {
@@ -1004,6 +1175,50 @@ impl Compiler {
                 let index = self.constant(value);
                 self.emit(Instruction::Constant(index), expression.span.clone());
             }
+            ExprKind::StringInterpolation(parts) => match parts.as_slice() {
+                [] => {
+                    let index = self.constant(Constant::String(String::new()));
+                    self.emit(Instruction::Constant(index), expression.span.clone());
+                }
+                [InterpolationPart::Literal(text)] => {
+                    let index = self.constant(Constant::String(text.clone()));
+                    self.emit(Instruction::Constant(index), expression.span.clone());
+                }
+                _ => {
+                    for part in parts {
+                        match part {
+                            InterpolationPart::Literal(text) => {
+                                let index = self.constant(Constant::String(text.clone()));
+                                self.emit(Instruction::Constant(index), expression.span.clone());
+                            }
+                            InterpolationPart::Expr(expr) => {
+                                self.expression(expr)?;
+                            }
+                        }
+                    }
+                    self.emit(
+                        Instruction::FormatString(parts.len()),
+                        expression.span.clone(),
+                    );
+                }
+            },
+            ExprKind::Lambda {
+                params,
+                return_type,
+                body,
+                is_async,
+            } => {
+                let prototype = self.compile_lambda(
+                    params,
+                    return_type.as_ref(),
+                    body,
+                    *is_async,
+                    &expression.span,
+                )?;
+                let index = self.chunk.functions.len();
+                self.chunk.functions.push(prototype);
+                self.emit(Instruction::MakeClosure(index), expression.span.clone());
+            }
             ExprKind::Variable(name) => {
                 self.emit(Instruction::Load(name.clone()), expression.span.clone());
             }
@@ -1150,6 +1365,7 @@ impl Compiler {
         match &mut self.chunk.code[offset] {
             Instruction::JumpIfFalse(destination)
             | Instruction::JumpIfTrue(destination)
+            | Instruction::JumpIfArgPresent(destination)
             | Instruction::Jump(destination)
             | Instruction::IteratorNext(destination)
             | Instruction::TryBegin(destination)
@@ -1175,6 +1391,8 @@ fn parameter_specs(
                 .type_ref
                 .as_ref()
                 .map(|ty| runtime_type(&ty.kind, local_types)),
+            has_default: parameter.default.is_some(),
+            variadic: parameter.variadic,
         })
         .collect()
 }

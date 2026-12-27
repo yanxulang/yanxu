@@ -1,8 +1,10 @@
 use crate::source::{SourceFile, Span};
-use crate::token::{Token, TokenKind};
+use crate::token::{InterpTokenPart, Token, TokenKind};
 use std::fmt;
 use std::path::Path;
 use std::rc::Rc;
+
+const MAX_INTERP_NESTING: usize = 32;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct LexError {
@@ -38,6 +40,22 @@ pub fn scan_named(source: &str, name: impl Into<String>) -> Result<Vec<Token>, L
         });
     }
     Scanner::new(SourceFile::new(name, source)).scan_tokens()
+}
+
+pub(crate) fn scan_fragment(
+    fragment: &str,
+    source: Rc<SourceFile>,
+    line: usize,
+    column: usize,
+) -> Result<Vec<Token>, LexError> {
+    Scanner {
+        chars: fragment.chars().collect(),
+        current: 0,
+        line,
+        column,
+        source,
+    }
+    .scan_tokens()
 }
 
 struct Scanner {
@@ -76,6 +94,11 @@ impl Scanner {
                 '}' => TokenKind::RightBrace,
                 ',' | '，' => TokenKind::Comma,
                 ':' | '：' => TokenKind::Colon,
+                '.' if self.peek() == Some('.') && self.peek_next() == Some('.') => {
+                    self.advance();
+                    self.advance();
+                    TokenKind::DotDotDot
+                }
                 '.' => TokenKind::Dot,
                 ';' | '；' => TokenKind::Semicolon,
                 '|' if self.take_if('=') => TokenKind::PipeEqual,
@@ -111,6 +134,7 @@ impl Scanner {
                 '!' if self.take_if('=') => TokenKind::BangEqual,
                 '!' => TokenKind::Bang,
                 '=' if self.take_if('=') => TokenKind::EqualEqual,
+                '=' if self.take_if('>') => TokenKind::FatArrow,
                 '=' => {
                     return Err(self.error(line, column, "赋值请用“令…为…”或“置…为…”"));
                 }
@@ -142,7 +166,7 @@ impl Scanner {
                 '“' => TokenKind::String(self.string('”', line, column)?),
                 '「' => TokenKind::String(self.string('」', line, column)?),
                 c if c.is_ascii_digit() => self.number(c, line, column)?,
-                c if is_identifier_char(c) => self.identifier(c),
+                c if is_identifier_char(c) => self.identifier_or_interp(c, line, column)?,
                 other => {
                     return Err(self.error(line, column, format!("不识字符“{other}”")));
                 }
@@ -350,12 +374,194 @@ impl Scanner {
         Ok(TokenKind::Number(value))
     }
 
-    fn identifier(&mut self, first: char) -> TokenKind {
+    fn identifier_or_interp(
+        &mut self,
+        first: char,
+        line: usize,
+        column: usize,
+    ) -> Result<TokenKind, LexError> {
         let mut text = first.to_string();
         while self.peek().is_some_and(is_identifier_char) {
             text.push(self.advance());
         }
-        keyword(&text).unwrap_or(TokenKind::Identifier(text))
+        if text == "插"
+            && let Some(opening @ ('「' | '"' | '“')) = self.peek()
+        {
+            self.advance();
+            let closing = match opening {
+                '「' => '」',
+                '"' => '"',
+                _ => '”',
+            };
+            return self.interpolated_string(closing, line, column);
+        }
+        Ok(keyword(&text).unwrap_or(TokenKind::Identifier(text)))
+    }
+
+    fn interpolated_string(
+        &mut self,
+        closing: char,
+        line: usize,
+        column: usize,
+    ) -> Result<TokenKind, LexError> {
+        let mut parts = Vec::new();
+        let mut literal = String::new();
+        while let Some(c) = self.peek() {
+            if c == closing {
+                self.advance();
+                if !literal.is_empty() || parts.is_empty() {
+                    parts.push(InterpTokenPart::Literal(literal));
+                }
+                return Ok(TokenKind::InterpString(parts));
+            }
+            if c == '\\' {
+                self.advance();
+                let escaped = self
+                    .peek()
+                    .ok_or_else(|| self.error(line, column, "插值字符串未闭合"))?;
+                self.advance();
+                literal.push(match escaped {
+                    'n' => '\n',
+                    't' => '\t',
+                    'r' => '\r',
+                    '"' => '"',
+                    '\\' => '\\',
+                    other => other,
+                });
+                continue;
+            }
+            if c == '{' {
+                self.advance();
+                if self.take_if('{') {
+                    literal.push('{');
+                    continue;
+                }
+                if !literal.is_empty() {
+                    parts.push(InterpTokenPart::Literal(std::mem::take(&mut literal)));
+                }
+                let expr_line = self.line;
+                let expr_column = self.column;
+                let mut expr_source = String::new();
+                self.scan_interp_expr(&mut expr_source, expr_line, expr_column, 1)?;
+                if expr_source.trim().is_empty() {
+                    return Err(self.error(expr_line, expr_column, "插值占位“{}”不可为空"));
+                }
+                parts.push(InterpTokenPart::Expr {
+                    source: expr_source,
+                    line: expr_line,
+                    column: expr_column,
+                });
+                continue;
+            }
+            if c == '}' {
+                let brace_line = self.line;
+                let brace_col = self.column;
+                self.advance();
+                if self.take_if('}') {
+                    literal.push('}');
+                    continue;
+                }
+                return Err(self.error(
+                    brace_line,
+                    brace_col,
+                    "插值字符串中发现未转义的“}”，请写作“}}”",
+                ));
+            }
+            literal.push(self.advance());
+        }
+        Err(self.error(line, column, "插值字符串未闭合"))
+    }
+
+    fn scan_interp_expr(
+        &mut self,
+        buf: &mut String,
+        start_line: usize,
+        start_col: usize,
+        depth: usize,
+    ) -> Result<(), LexError> {
+        if depth > MAX_INTERP_NESTING {
+            return Err(self.error(start_line, start_col, "插值嵌套深度不得超过 32 层"));
+        }
+        let mut brace_depth = 0usize;
+        while let Some(c) = self.peek() {
+            match c {
+                '}' => {
+                    self.advance();
+                    if brace_depth == 0 {
+                        return Ok(());
+                    }
+                    brace_depth -= 1;
+                    buf.push('}');
+                }
+                '{' => {
+                    brace_depth += 1;
+                    buf.push(self.advance());
+                }
+                '"' | '“' | '「' => {
+                    let is_interp = ends_with_standalone_interp_prefix(buf);
+                    let opening = self.advance();
+                    let closing = match opening {
+                        '"' => '"',
+                        '“' => '”',
+                        _ => '」',
+                    };
+                    buf.push(opening);
+                    self.scan_nested_string(closing, is_interp, buf, start_line, start_col, depth)?;
+                }
+                '/' if self.peek_next() == Some('/') => {
+                    while self.peek().is_some_and(|next| next != '\n') {
+                        buf.push(self.advance());
+                    }
+                }
+                '#' => {
+                    while self.peek().is_some_and(|next| next != '\n') {
+                        buf.push(self.advance());
+                    }
+                }
+                _ => {
+                    buf.push(self.advance());
+                }
+            }
+        }
+        Err(self.error(start_line, start_col, "插值表达式未闭合"))
+    }
+
+    fn scan_nested_string(
+        &mut self,
+        closing: char,
+        is_interp: bool,
+        buf: &mut String,
+        start_line: usize,
+        start_col: usize,
+        depth: usize,
+    ) -> Result<(), LexError> {
+        while let Some(c) = self.peek() {
+            if c == closing {
+                buf.push(self.advance());
+                return Ok(());
+            }
+            if c == '\\' {
+                buf.push(self.advance());
+                let escaped = self
+                    .peek()
+                    .ok_or_else(|| self.error(start_line, start_col, "字符串未闭合"))?;
+                buf.push(self.advance());
+                let _ = escaped;
+                continue;
+            }
+            if is_interp && c == '{' {
+                buf.push(self.advance());
+                if self.peek() == Some('{') {
+                    buf.push(self.advance());
+                    continue;
+                }
+                self.scan_interp_expr(buf, start_line, start_col, depth + 1)?;
+                buf.push('}');
+                continue;
+            }
+            buf.push(self.advance());
+        }
+        Err(self.error(start_line, start_col, "字符串未闭合"))
     }
 
     fn advance(&mut self) -> char {
@@ -399,6 +605,14 @@ impl Scanner {
             span: Span::new(self.source.clone(), line, column, self.line, self.column),
         }
     }
+}
+
+fn ends_with_standalone_interp_prefix(buf: &str) -> bool {
+    let mut chars = buf.chars().rev();
+    if chars.next() != Some('插') {
+        return false;
+    }
+    !chars.next().is_some_and(is_identifier_char)
 }
 
 fn is_identifier_char(c: char) -> bool {

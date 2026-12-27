@@ -1,5 +1,6 @@
 (comment) @comment
 (string) @string
+(interpolated_string) @string
 (number) @number
 (identifier) @variable
 
@@ -25,7 +26,7 @@
   "+=" "-=" "*=" "/=" "%=" "&=" "|=" "^=" "<<=" ">>=" ">>>="
   "且" "或" "非" "!" "等于" "==" "不等于" "!="
   "大于" ">" "小于" "<" "不小于" "大于等于" ">=" "不大于" "小于等于" "<="
-  "是"
+  "是" "=>" "..."
 ] @operator
 
 (function_declaration

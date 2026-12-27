@@ -314,7 +314,14 @@ impl<W: Write> BinWriter<W> {
 
     fn write_param_spec(&mut self, spec: &ParameterSpec) -> Result<(), ApplicationError> {
         self.write_str(&spec.name)?;
-        self.write_opt_runtime_type(spec.type_ref.as_ref())
+        let tag = u8::from(spec.type_ref.is_some())
+            | (u8::from(spec.has_default) << 1)
+            | (u8::from(spec.variadic) << 2);
+        self.write_u8(tag)?;
+        if let Some(ty) = &spec.type_ref {
+            self.write_runtime_type(ty)?;
+        }
+        Ok(())
     }
 
     fn write_constant(&mut self, constant: &Constant) -> Result<(), ApplicationError> {
@@ -492,6 +499,33 @@ impl<W: Write> BinWriter<W> {
                 self.write_usize(*pop_stack)
             }
             Instruction::FloorDiv => self.write_u8(61),
+            Instruction::FormatString(count) => {
+                self.write_u8(62)?;
+                self.write_usize(*count)
+            }
+            Instruction::CheckLen {
+                is_tuple,
+                min,
+                exact,
+            } => {
+                self.write_u8(63)?;
+                let flags = u8::from(*is_tuple) | (u8::from(*exact) << 1);
+                self.write_u8(flags)?;
+                self.write_usize(*min)
+            }
+            Instruction::SliceRest { prefix, suffix } => {
+                self.write_u8(64)?;
+                self.write_usize(*prefix)?;
+                self.write_usize(*suffix)
+            }
+            Instruction::IndexFromEnd(offset) => {
+                self.write_u8(65)?;
+                self.write_usize(*offset)
+            }
+            Instruction::JumpIfArgPresent(target) => {
+                self.write_u8(66)?;
+                self.write_usize(*target)
+            }
         }
     }
 
@@ -1019,8 +1053,21 @@ impl<'a> BinReader<'a> {
 
     fn read_param_spec(&mut self) -> Result<ParameterSpec, ApplicationError> {
         let name = self.read_str()?;
-        let type_ref = self.read_opt_runtime_type(0)?;
-        Ok(ParameterSpec { name, type_ref })
+        let tag = self.read_u8()?;
+        if tag > 7 {
+            return Err(application_error("二进制归档参数标记非法"));
+        }
+        let type_ref = if (tag & 1) != 0 {
+            Some(self.read_runtime_type(0)?)
+        } else {
+            None
+        };
+        Ok(ParameterSpec {
+            name,
+            type_ref,
+            has_default: (tag & 2) != 0,
+            variadic: (tag & 4) != 0,
+        })
     }
 
     fn read_constant(&mut self) -> Result<Constant, ApplicationError> {
@@ -1111,6 +1158,29 @@ impl<'a> BinReader<'a> {
                 pop_stack: self.read_usize(usize::MAX)?,
             }),
             61 => Ok(Instruction::FloorDiv),
+            62 => Ok(Instruction::FormatString(
+                self.read_usize(MAX_ITEMS_PER_VEC)?,
+            )),
+            63 => {
+                let flags = self.read_u8()?;
+                if flags > 3 {
+                    return Err(application_error("二进制归档解构长度检查标记非法"));
+                }
+                let min = self.read_usize(MAX_ITEMS_PER_VEC)?;
+                Ok(Instruction::CheckLen {
+                    is_tuple: (flags & 1) != 0,
+                    min,
+                    exact: (flags & 2) != 0,
+                })
+            }
+            64 => Ok(Instruction::SliceRest {
+                prefix: self.read_usize(MAX_ITEMS_PER_VEC)?,
+                suffix: self.read_usize(MAX_ITEMS_PER_VEC)?,
+            }),
+            65 => Ok(Instruction::IndexFromEnd(
+                self.read_usize(MAX_ITEMS_PER_VEC)?,
+            )),
+            66 => Ok(Instruction::JumpIfArgPresent(self.read_usize(usize::MAX)?)),
             _ => Err(application_error("二进制归档字节码指令非法")),
         }
     }

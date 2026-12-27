@@ -6,7 +6,8 @@
 mod summary_cache;
 
 use crate::ast::{
-    Expr, ExprKind, Literal, Parameter, Stmt, StmtKind, TypeKind, TypePath, TypeRef, Visibility,
+    Expr, ExprKind, InterpolationPart, LambdaBody, Literal, Parameter, Pattern, PatternKind, Stmt,
+    StmtKind, TypeKind, TypePath, TypeRef, Visibility,
 };
 use crate::source::{SourceFile, Span};
 use crate::token::TokenKind;
@@ -69,7 +70,7 @@ enum StaticType {
     Map(Box<TypeSet>, Box<TypeSet>),
     Iterator(Box<TypeSet>),
     Iterable(Box<TypeSet>),
-    Function(Vec<TypeSet>, Box<TypeSet>),
+    Function(Box<FunctionType>),
     Task(Box<TypeSet>),
     TypeVar(&'static str),
 }
@@ -152,17 +153,14 @@ impl TypeSet {
             StaticType::Map(_, _) => name == "典",
             StaticType::Iterator(_) => name == "遍器",
             StaticType::Iterable(_) => matches!(name, "列" | "元" | "典" | "文" | "遍器"),
-            StaticType::Function(_, _) => name == "法",
+            StaticType::Function(_) => name == "法",
             StaticType::Task(_) => name == "任务",
         })
     }
 
     fn function(&self) -> Option<FunctionType> {
         self.variants.iter().find_map(|ty| match ty {
-            StaticType::Function(params, result) => Some(FunctionType {
-                params: params.clone(),
-                result: result.as_ref().clone(),
-            }),
+            StaticType::Function(function) => Some(function.as_ref().clone()),
             _ => None,
         })
     }
@@ -283,31 +281,64 @@ fn static_type_name(ty: &StaticType) -> String {
         StaticType::Map(key, value) => format!("典<{key}，{value}>"),
         StaticType::Iterator(element) => format!("遍器<{element}>"),
         StaticType::Iterable(element) => format!("可遍<{element}>"),
-        StaticType::Function(params, result) => format!(
-            "法（{}）：{result}",
-            params
+        StaticType::Function(function) => {
+            let mut rendered = function
+                .params
                 .iter()
                 .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("，")
-        ),
+                .collect::<Vec<_>>();
+            if let Some(variadic) = &function.variadic {
+                rendered.push(format!("...{variadic}"));
+            }
+            format!("法（{}）：{}", rendered.join("，"), function.result)
+        }
         StaticType::Task(result) => format!("任务<{result}>"),
         StaticType::TypeVar(name) => (*name).into(),
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct FunctionType {
     params: Vec<TypeSet>,
+    min_arity: usize,
+    variadic: Option<TypeSet>,
     result: TypeSet,
 }
 
 impl FunctionType {
+    fn fixed(params: Vec<TypeSet>, result: TypeSet) -> Self {
+        let min_arity = params.len();
+        Self {
+            params,
+            min_arity,
+            variadic: None,
+            result,
+        }
+    }
+
+    fn accepts_arity(&self, count: usize) -> bool {
+        if count < self.min_arity {
+            return false;
+        }
+        self.variadic.is_some() || count <= self.params.len()
+    }
+
+    fn param_type_at(&self, index: usize) -> Option<&TypeSet> {
+        self.params.get(index).or(self.variadic.as_ref())
+    }
+
+    fn arity_description(&self) -> String {
+        if self.variadic.is_some() {
+            format!("至少 {}", self.min_arity)
+        } else if self.min_arity == self.params.len() {
+            format!("{}", self.params.len())
+        } else {
+            format!("{} 至 {}", self.min_arity, self.params.len())
+        }
+    }
+
     fn to_type_set(&self) -> TypeSet {
-        TypeSet::single(StaticType::Function(
-            self.params.clone(),
-            Box::new(self.result.clone()),
-        ))
+        TypeSet::single(StaticType::Function(Box::new(self.clone())))
     }
 }
 
@@ -442,6 +473,7 @@ struct Checker {
     module_contexts: Vec<ModuleContext>,
     permissions: Option<crate::permissions::PermissionSet>,
     cache_root: Option<PathBuf>,
+    collected_returns: Option<Vec<TypeSet>>,
     #[cfg(test)]
     disk_cache_hits: usize,
     #[cfg(test)]
@@ -468,6 +500,7 @@ impl Checker {
             module_contexts: Vec::new(),
             permissions: None,
             cache_root: summary_cache::default_cache_root(),
+            collected_returns: None,
             #[cfg(test)]
             disk_cache_hits: 0,
             #[cfg(test)]
@@ -792,7 +825,7 @@ impl Checker {
                     .map(|parameter| self.type_set_from_kind(parameter))
                     .collect();
                 let result = self.type_set_from_kind(result);
-                TypeSet::single(StaticType::Function(parameters, Box::new(result)))
+                FunctionType::fixed(parameters, result).to_type_set()
             }
         }
     }
@@ -802,6 +835,29 @@ impl Checker {
             .type_ref
             .as_ref()
             .map_or_else(TypeSet::any, |ty| self.type_set_from_ref(ty))
+    }
+
+    fn function_type_from_params(&mut self, params: &[Parameter], result: TypeSet) -> FunctionType {
+        let mut fixed = Vec::new();
+        let mut min_arity = 0usize;
+        let mut variadic = None;
+        for parameter in params {
+            let ty = self.parameter_type(parameter);
+            if parameter.variadic {
+                variadic = Some(ty);
+            } else {
+                if parameter.default.is_none() {
+                    min_arity += 1;
+                }
+                fixed.push(ty);
+            }
+        }
+        FunctionType {
+            params: fixed,
+            min_arity,
+            variadic,
+            result,
+        }
     }
 
     fn resolve_declared_type(
@@ -963,13 +1019,7 @@ impl Checker {
             if *is_async {
                 result = TypeSet::single(StaticType::Task(Box::new(result)));
             }
-            let function = FunctionType {
-                params: params
-                    .iter()
-                    .map(|parameter| self.parameter_type(parameter))
-                    .collect(),
-                result,
-            };
+            let function = self.function_type_from_params(params, result);
             shape.methods.insert(
                 name.clone(),
                 MemberType {
@@ -1007,6 +1057,20 @@ impl Checker {
                         );
                     }
                 }
+                StmtKind::Destructure { pattern, .. } => {
+                    for (name, span) in pattern.bound_names() {
+                        if let Some(binding) = scope.get(name).cloned() {
+                            self.validate_public_binding(name, &binding, span);
+                            exports.insert(
+                                name.to_owned(),
+                                ExportedSymbol::Value {
+                                    binding,
+                                    declaration: span.clone(),
+                                },
+                            );
+                        }
+                    }
+                }
                 StmtKind::Class { name, .. } => {
                     let Some(type_id) = self.local_type_id(name) else {
                         continue;
@@ -1014,9 +1078,8 @@ impl Checker {
                     let Some(class_binding) = scope.get(name) else {
                         continue;
                     };
-                    let constructor = class_binding.function.clone().unwrap_or(FunctionType {
-                        params: Vec::new(),
-                        result: TypeSet::declared(type_id.clone()),
+                    let constructor = class_binding.function.clone().unwrap_or_else(|| {
+                        FunctionType::fixed(Vec::new(), TypeSet::declared(type_id.clone()))
                     });
                     let shape = self.classes.get(&type_id).cloned().unwrap_or_default();
                     let superclass = self.class_parents.get(&type_id).cloned();
@@ -1172,7 +1235,7 @@ impl Checker {
         scope
     }
 
-    fn effective_initializer(&self, class_id: &TypeId) -> Option<Vec<TypeSet>> {
+    fn effective_initializer(&self, class_id: &TypeId) -> Option<FunctionType> {
         let mut visited = BTreeSet::new();
         let mut current = Some(class_id.clone());
         while let Some(id) = current {
@@ -1186,7 +1249,7 @@ impl Checker {
                 && !method.is_static
                 && let Some(function) = &method.function
             {
-                return Some(function.params.clone());
+                return Some(function.clone());
             }
             current = self.class_parents.get(&id).cloned();
         }
@@ -1221,17 +1284,12 @@ impl Checker {
                     let result = return_type
                         .as_ref()
                         .map_or_else(TypeSet::any, |ty| self.type_set_from_ref(ty));
-                    let function = FunctionType {
-                        params: params
-                            .iter()
-                            .map(|parameter| self.parameter_type(parameter))
-                            .collect(),
-                        result: if *is_async {
-                            TypeSet::single(StaticType::Task(Box::new(result)))
-                        } else {
-                            result
-                        },
+                    let result = if *is_async {
+                        TypeSet::single(StaticType::Task(Box::new(result)))
+                    } else {
+                        result
                     };
+                    let function = self.function_type_from_params(params, result);
                     scope.insert(
                         name.clone(),
                         Binding {
@@ -1248,16 +1306,19 @@ impl Checker {
                     let Some(type_id) = self.local_type_id(name) else {
                         continue;
                     };
-                    let initializer = self.effective_initializer(&type_id);
+                    let constructor = match self.effective_initializer(&type_id) {
+                        Some(mut init) => {
+                            init.result = TypeSet::declared(type_id.clone());
+                            init
+                        }
+                        None => FunctionType::fixed(Vec::new(), TypeSet::declared(type_id.clone())),
+                    };
                     scope.insert(
                         name.clone(),
                         Binding {
                             ty: TypeSet::named("类"),
                             mutable: false,
-                            function: Some(FunctionType {
-                                params: initializer.unwrap_or_default(),
-                                result: TypeSet::declared(type_id.clone()),
-                            }),
+                            function: Some(constructor),
                             class_id: Some(type_id),
                             declared_ty: None,
                             module: None,
@@ -1334,12 +1395,20 @@ impl Checker {
                 value,
                 mutable,
             } => {
-                let actual = self.expression(value, scope);
                 let declared = type_ref.as_ref().map(|ty| self.type_set_from_ref(ty));
+                let actual = self.expression_with_expected(value, declared.as_ref(), scope);
                 if let Some(expected) = &declared {
                     self.require(expected, &actual, &value.span, format!("变量“{name}”"));
                 }
                 scope.insert(name.clone(), binding(declared.unwrap_or(actual), *mutable));
+            }
+            StmtKind::Destructure {
+                pattern,
+                value,
+                mutable,
+            } => {
+                let actual = self.expression(value, scope);
+                self.bind_pattern(pattern, &actual, *mutable, scope);
             }
             StmtKind::Set { target, value } => {
                 let actual = self.expression(value, scope);
@@ -1552,13 +1621,28 @@ impl Checker {
                 let mut child = scope.clone();
                 child.retain(|key, _| !key.starts_with("\0prop:"));
                 for parameter in params {
-                    child.insert(
-                        parameter.name.clone(),
-                        binding(self.parameter_type(parameter), true),
-                    );
+                    let param_ty = self.parameter_type(parameter);
+                    if let Some(default) = &parameter.default {
+                        let actual_default =
+                            self.expression_with_expected(default, Some(&param_ty), &child);
+                        self.require(
+                            &param_ty,
+                            &actual_default,
+                            &default.span,
+                            format!("默认参数“{}”", parameter.name),
+                        );
+                    }
+                    let bind_ty = if parameter.variadic {
+                        list_of(param_ty)
+                    } else {
+                        param_ty
+                    };
+                    child.insert(parameter.name.clone(), binding(bind_ty, true));
                 }
                 let result = return_type.as_ref().map(|ty| self.type_set_from_ref(ty));
+                let saved_returns = self.collected_returns.take();
                 self.check_scope(body, child, result.as_ref());
+                self.collected_returns = saved_returns;
             }
             StmtKind::Class {
                 name,
@@ -1568,8 +1652,8 @@ impl Checker {
             } => {
                 for field in fields {
                     if let Some(initial) = &field.initial {
-                        let actual = self.expression(initial, scope);
                         let expected = self.type_set_from_ref(&field.type_ref);
+                        let actual = self.expression_with_expected(initial, Some(&expected), scope);
                         self.require(
                             &expected,
                             &actual,
@@ -1625,9 +1709,13 @@ impl Checker {
                 }
             }
             StmtKind::Return(value) => {
-                let actual = value
-                    .as_ref()
-                    .map_or_else(|| TypeSet::named("空"), |expr| self.expression(expr, scope));
+                let actual = value.as_ref().map_or_else(
+                    || TypeSet::named("空"),
+                    |expr| self.expression_with_expected(expr, expected_return, scope),
+                );
+                if let Some(collected) = &mut self.collected_returns {
+                    collected.push(actual.clone());
+                }
                 if let Some(expected) = expected_return {
                     self.require(expected, &actual, &statement.span, "归值".into());
                 }
@@ -1635,7 +1723,250 @@ impl Checker {
         }
     }
 
+    fn bind_pattern(
+        &mut self,
+        pattern: &Pattern,
+        actual: &TypeSet,
+        mutable: bool,
+        scope: &mut Scope,
+    ) {
+        match &pattern.kind {
+            PatternKind::Wildcard => {}
+            PatternKind::Identifier { name, type_ref } => {
+                let declared = type_ref.as_ref().map(|ty| self.type_set_from_ref(ty));
+                if let Some(expected) = &declared {
+                    self.require(expected, actual, &pattern.span, format!("变量“{name}”"));
+                }
+                scope.insert(
+                    name.clone(),
+                    binding(declared.unwrap_or_else(|| actual.clone()), mutable),
+                );
+            }
+            PatternKind::Tuple(items) => {
+                let mut tuple_variants = Vec::new();
+                let mut has_dynamic_tuple = false;
+                for variant in &actual.variants {
+                    match variant {
+                        StaticType::Tuple(elems) => tuple_variants.push(elems.clone()),
+                        StaticType::Any | StaticType::TypeVar(_) => has_dynamic_tuple = true,
+                        StaticType::Named(NamedType::Builtin(name)) if name == "元" => {
+                            has_dynamic_tuple = true;
+                        }
+                        _ => {}
+                    }
+                }
+                if tuple_variants.is_empty() && !has_dynamic_tuple {
+                    self.error(
+                        format!("解构元组须为 元，实为 {actual}"),
+                        pattern.span.clone(),
+                    );
+                    for item in items {
+                        self.bind_pattern(item, &TypeSet::any(), mutable, scope);
+                    }
+                    return;
+                }
+                let matching: Vec<Vec<TypeSet>> = tuple_variants
+                    .iter()
+                    .filter(|elems| elems.len() == items.len())
+                    .cloned()
+                    .collect();
+                if !tuple_variants.is_empty() && matching.is_empty() && !has_dynamic_tuple {
+                    self.error(
+                        format!(
+                            "解构元组长度不匹配：模式含 {} 项，实为 {actual}",
+                            items.len()
+                        ),
+                        pattern.span.clone(),
+                    );
+                }
+                for (idx, item) in items.iter().enumerate() {
+                    let elem_ty = if has_dynamic_tuple || matching.is_empty() {
+                        TypeSet::any()
+                    } else {
+                        TypeSet::union(matching.iter().map(|elems| elems[idx].clone()).collect())
+                    };
+                    self.bind_pattern(item, &elem_ty, mutable, scope);
+                }
+            }
+            PatternKind::List {
+                prefix,
+                rest,
+                suffix,
+            } => {
+                let mut elem_variants = Vec::new();
+                let mut has_dynamic_list = false;
+                for variant in &actual.variants {
+                    match variant {
+                        StaticType::List(inner) => elem_variants.push(inner.as_ref().clone()),
+                        StaticType::Any | StaticType::TypeVar(_) => has_dynamic_list = true,
+                        StaticType::Named(NamedType::Builtin(name)) if name == "列" => {
+                            has_dynamic_list = true;
+                        }
+                        _ => {}
+                    }
+                }
+                if elem_variants.is_empty() && !has_dynamic_list {
+                    self.error(
+                        format!("解构列表须为 列，实为 {actual}"),
+                        pattern.span.clone(),
+                    );
+                    for item in prefix {
+                        self.bind_pattern(item, &TypeSet::any(), mutable, scope);
+                    }
+                    if let Some(rest_pat) = rest {
+                        self.bind_pattern(rest_pat, &list_of(TypeSet::any()), mutable, scope);
+                    }
+                    for item in suffix {
+                        self.bind_pattern(item, &TypeSet::any(), mutable, scope);
+                    }
+                    return;
+                }
+                let elem_ty = if has_dynamic_list {
+                    TypeSet::any()
+                } else {
+                    TypeSet::union(elem_variants)
+                };
+                for item in prefix {
+                    self.bind_pattern(item, &elem_ty, mutable, scope);
+                }
+                if let Some(rest_pat) = rest {
+                    self.bind_pattern(rest_pat, &list_of(elem_ty.clone()), mutable, scope);
+                }
+                for item in suffix {
+                    self.bind_pattern(item, &elem_ty, mutable, scope);
+                }
+            }
+        }
+    }
+
     fn expression(&mut self, expression: &Expr, scope: &Scope) -> TypeSet {
+        self.expression_with_expected(expression, None, scope)
+    }
+
+    fn check_lambda(
+        &mut self,
+        params: &[Parameter],
+        return_type: Option<&TypeRef>,
+        body: &LambdaBody,
+        is_async: bool,
+        expected: Option<&TypeSet>,
+        scope: &Scope,
+    ) -> TypeSet {
+        let expected_fn = expected.and_then(TypeSet::function);
+        let mut child = scope.clone();
+        child.retain(|key, _| !key.starts_with("\0prop:"));
+        let mut fixed_params = Vec::new();
+        let mut min_arity = 0usize;
+        let mut variadic = None;
+        for (idx, parameter) in params.iter().enumerate() {
+            let param_ty = if parameter.type_ref.is_some() {
+                self.parameter_type(parameter)
+            } else if let Some(exp_fn) = &expected_fn {
+                if parameter.variadic {
+                    exp_fn
+                        .variadic
+                        .clone()
+                        .or_else(|| exp_fn.param_type_at(idx).cloned())
+                        .unwrap_or_else(TypeSet::any)
+                } else {
+                    exp_fn
+                        .param_type_at(idx)
+                        .cloned()
+                        .unwrap_or_else(TypeSet::any)
+                }
+            } else {
+                TypeSet::any()
+            };
+            if let Some(default) = &parameter.default {
+                let actual_default =
+                    self.expression_with_expected(default, Some(&param_ty), &child);
+                self.require(
+                    &param_ty,
+                    &actual_default,
+                    &default.span,
+                    format!("默认参数“{}”", parameter.name),
+                );
+            }
+            if parameter.variadic {
+                variadic = Some(param_ty.clone());
+                child.insert(parameter.name.clone(), binding(list_of(param_ty), true));
+            } else {
+                if parameter.default.is_none() {
+                    min_arity += 1;
+                }
+                fixed_params.push(param_ty.clone());
+                child.insert(parameter.name.clone(), binding(param_ty, true));
+            }
+        }
+        let declared_ret = return_type.map(|ty| self.type_set_from_ref(ty));
+        let context_ret = expected_fn.as_ref().and_then(|exp_fn| {
+            if is_async {
+                let tasks: Vec<TypeSet> = exp_fn
+                    .result
+                    .variants
+                    .iter()
+                    .filter_map(|v| match v {
+                        StaticType::Task(inner) => Some(inner.as_ref().clone()),
+                        _ => None,
+                    })
+                    .collect();
+                if tasks.is_empty() {
+                    None
+                } else {
+                    let ty = TypeSet::union(tasks);
+                    (!ty.is_any()).then_some(ty)
+                }
+            } else {
+                (!exp_fn.result.is_any()).then(|| exp_fn.result.clone())
+            }
+        });
+        let inner_result = match body {
+            LambdaBody::Expr(expr) => {
+                let hint = declared_ret.as_ref().or(context_ret.as_ref());
+                let actual = self.expression_with_expected(expr, hint, &child);
+                if let Some(expected) = &declared_ret {
+                    self.require(expected, &actual, &expr.span, "归值".into());
+                }
+                declared_ret.unwrap_or(actual)
+            }
+            LambdaBody::Block(statements) => {
+                let saved_returns = self.collected_returns.replace(Vec::new());
+                self.check_scope(statements, child, declared_ret.as_ref());
+                let collected = self.collected_returns.take().unwrap_or_default();
+                self.collected_returns = saved_returns;
+                if let Some(declared) = declared_ret {
+                    declared
+                } else if collected.is_empty() {
+                    TypeSet::named("空")
+                } else if branch_always_exits(statements) {
+                    TypeSet::union(collected)
+                } else {
+                    let mut all = collected;
+                    all.push(TypeSet::named("空"));
+                    TypeSet::union(all)
+                }
+            }
+        };
+        let result = if is_async {
+            task_of(inner_result)
+        } else {
+            inner_result
+        };
+        FunctionType {
+            params: fixed_params,
+            min_arity,
+            variadic,
+            result,
+        }
+        .to_type_set()
+    }
+
+    fn expression_with_expected(
+        &mut self,
+        expression: &Expr,
+        expected: Option<&TypeSet>,
+        scope: &Scope,
+    ) -> TypeSet {
         match &expression.kind {
             ExprKind::Literal(literal) => TypeSet::named(match literal {
                 Literal::Int(_) => "整",
@@ -1644,6 +1975,27 @@ impl Checker {
                 Literal::Bool(_) => "理",
                 Literal::Nil => "空",
             }),
+            ExprKind::StringInterpolation(parts) => {
+                for part in parts {
+                    if let InterpolationPart::Expr(expr) = part {
+                        self.expression(expr, scope);
+                    }
+                }
+                TypeSet::named("文")
+            }
+            ExprKind::Lambda {
+                params,
+                return_type,
+                body,
+                is_async,
+            } => self.check_lambda(
+                params,
+                return_type.as_ref(),
+                body,
+                *is_async,
+                expected,
+                scope,
+            ),
             ExprKind::Variable(name) => scope
                 .get(name)
                 .cloned()
@@ -1842,22 +2194,24 @@ impl Checker {
                     callee_type.function()
                 };
                 if let Some(function) = function {
-                    if function.params.len() != arguments.len() {
+                    if !function.accepts_arity(arguments.len()) {
                         self.error(
                             format!(
                                 "调用须给 {} 个参数，实给 {} 个",
-                                function.params.len(),
+                                function.arity_description(),
                                 arguments.len()
                             ),
                             expression.span.clone(),
                         );
                     }
-                    for (expected, argument) in function.params.iter().zip(arguments) {
-                        let actual = self.expression(argument, scope);
-                        self.require(expected, &actual, &argument.span, "参数".into());
-                    }
-                    for argument in arguments.iter().skip(function.params.len()) {
-                        self.expression(argument, scope);
+                    for (idx, argument) in arguments.iter().enumerate() {
+                        if let Some(expected) = function.param_type_at(idx) {
+                            let actual =
+                                self.expression_with_expected(argument, Some(expected), scope);
+                            self.require(expected, &actual, &argument.span, "参数".into());
+                        } else {
+                            self.expression(argument, scope);
+                        }
                     }
                     function.result
                 } else {
@@ -2534,21 +2888,14 @@ impl Checker {
                     );
                     continue;
                 };
-                let type_matches =
-                    match (&required.function, &actual.function) {
-                        (Some(req_fn), Some(act_fn)) => {
-                            req_fn.params.len() == act_fn.params.len()
-                                && req_fn.params.iter().zip(&act_fn.params).all(
-                                    |(expected, actual)| self.type_set_accepts(actual, expected),
-                                )
-                                && self.type_set_accepts(&req_fn.result, &act_fn.result)
-                        }
-                        (None, None) => {
-                            self.type_set_accepts(&required.ty, &actual.ty)
-                                && self.type_set_accepts(&actual.ty, &required.ty)
-                        }
-                        _ => false,
-                    };
+                let type_matches = match (&required.function, &actual.function) {
+                    (Some(req_fn), Some(act_fn)) => self.function_type_accepts(req_fn, act_fn),
+                    (None, None) => {
+                        self.type_set_accepts(&required.ty, &actual.ty)
+                            && self.type_set_accepts(&actual.ty, &required.ty)
+                    }
+                    _ => false,
+                };
                 if !type_matches || actual.is_static || actual.visibility == Visibility::Private {
                     self.error(
                         format!(
@@ -2560,6 +2907,37 @@ impl Checker {
                 }
             }
         }
+    }
+
+    fn function_type_accepts(&self, expected: &FunctionType, actual: &FunctionType) -> bool {
+        if actual.min_arity > expected.min_arity {
+            return false;
+        }
+        let max_ok = if expected.variadic.is_some() {
+            actual.variadic.is_some() && actual.params.len() <= expected.params.len()
+        } else {
+            actual.variadic.is_some() || actual.params.len() >= expected.params.len()
+        };
+        if !max_ok {
+            return false;
+        }
+        for (idx, exp_param) in expected.params.iter().enumerate() {
+            let Some(act_param) = actual.param_type_at(idx) else {
+                return false;
+            };
+            if !self.type_set_accepts(act_param, exp_param) {
+                return false;
+            }
+        }
+        if let Some(exp_var) = &expected.variadic {
+            let Some(act_var) = &actual.variadic else {
+                return false;
+            };
+            if !self.type_set_accepts(act_var, exp_var) {
+                return false;
+            }
+        }
+        self.type_set_accepts(&expected.result, &actual.result)
     }
 
     fn require(&mut self, expected: &TypeSet, actual: &TypeSet, span: &Span, subject: String) {
@@ -2618,8 +2996,8 @@ impl Checker {
             | (StaticType::Iterator(_), StaticType::Named(NamedType::Builtin(name))) => {
                 name == "遍器"
             }
-            (StaticType::Named(NamedType::Builtin(name)), StaticType::Function(_, _))
-            | (StaticType::Function(_, _), StaticType::Named(NamedType::Builtin(name))) => {
+            (StaticType::Named(NamedType::Builtin(name)), StaticType::Function(_))
+            | (StaticType::Function(_), StaticType::Named(NamedType::Builtin(name))) => {
                 name == "法"
             }
             (StaticType::Named(NamedType::Builtin(name)), StaticType::Task(_))
@@ -2646,16 +3024,8 @@ impl Checker {
                         .zip(actual)
                         .all(|(expected, actual)| self.type_set_accepts(expected, actual))
             }
-            (
-                StaticType::Function(expected_params, expected_result),
-                StaticType::Function(actual_params, actual_result),
-            ) => {
-                expected_params.len() == actual_params.len()
-                    && expected_params
-                        .iter()
-                        .zip(actual_params)
-                        .all(|(expected, actual)| self.type_set_accepts(actual, expected))
-                    && self.type_set_accepts(expected_result, actual_result)
+            (StaticType::Function(expected), StaticType::Function(actual)) => {
+                self.function_type_accepts(expected, actual)
             }
             (StaticType::Task(expected), StaticType::Task(actual)) => {
                 self.type_set_accepts(expected, actual)
@@ -2809,13 +3179,35 @@ impl Checker {
                 span.clone(),
             );
         }
-        let actuals = arguments
-            .iter()
-            .map(|argument| self.expression(argument, scope))
-            .collect::<Vec<_>>();
+        let mut actuals = vec![TypeSet::any(); arguments.len()];
         let mut bindings = BTreeMap::new();
-        for (pattern, actual) in scheme.params.iter().zip(&actuals) {
-            bind_type_vars(pattern, actual, &mut bindings, true, false);
+        // Pass 1: infer type variables from non-lambda arguments first.
+        for (idx, argument) in arguments.iter().enumerate() {
+            if !matches!(argument.kind, ExprKind::Lambda { .. }) {
+                let actual = self.expression(argument, scope);
+                if let Some(pattern) = scheme.params.get(idx) {
+                    bind_type_vars(pattern, &actual, &mut bindings, true, false);
+                }
+                actuals[idx] = actual;
+            }
+        }
+        // Pass 2: check lambda arguments with bidirectional expected function types.
+        for (idx, argument) in arguments.iter().enumerate() {
+            if matches!(argument.kind, ExprKind::Lambda { .. }) {
+                let resolved_so_far: BTreeMap<&'static str, TypeSet> = bindings
+                    .iter()
+                    .map(|(&name, binding)| (name, binding.ty.clone()))
+                    .collect();
+                let expected = scheme
+                    .params
+                    .get(idx)
+                    .map(|pattern| substitute_type_vars(pattern, &resolved_so_far));
+                let actual = self.expression_with_expected(argument, expected.as_ref(), scope);
+                if let Some(pattern) = scheme.params.get(idx) {
+                    bind_type_vars(pattern, &actual, &mut bindings, true, false);
+                }
+                actuals[idx] = actual;
+            }
         }
         let resolved = bindings
             .into_iter()
@@ -2850,36 +3242,23 @@ impl Checker {
 }
 
 fn member_type(member: &MemberType) -> TypeSet {
-    member.function.as_ref().map_or_else(
-        || member.ty.clone(),
-        |function| {
-            TypeSet::single(StaticType::Function(
-                function.params.clone(),
-                Box::new(function.result.clone()),
-            ))
-        },
-    )
+    member
+        .function
+        .as_ref()
+        .map_or_else(|| member.ty.clone(), FunctionType::to_type_set)
 }
 
 fn binding_type(binding: &Binding) -> TypeSet {
-    binding.function.as_ref().map_or_else(
-        || binding.ty.clone(),
-        |function| {
-            TypeSet::single(StaticType::Function(
-                function.params.clone(),
-                Box::new(function.result.clone()),
-            ))
-        },
-    )
+    binding
+        .function
+        .as_ref()
+        .map_or_else(|| binding.ty.clone(), FunctionType::to_type_set)
 }
 
 fn exported_symbol_type(symbol: &ExportedSymbol) -> TypeSet {
     match symbol {
         ExportedSymbol::Value { binding, .. } => binding_type(binding),
-        ExportedSymbol::Class { constructor, .. } => TypeSet::single(StaticType::Function(
-            constructor.params.clone(),
-            Box::new(constructor.result.clone()),
-        )),
+        ExportedSymbol::Class { constructor, .. } => constructor.to_type_set(),
         ExportedSymbol::Protocol { .. } => TypeSet::named("协"),
         ExportedSymbol::Module { .. } => TypeSet::named("模块"),
     }
@@ -2932,11 +3311,14 @@ fn collect_declared_types(types: &TypeSet, output: &mut Vec<TypeId>) {
                 collect_declared_types(key, output);
                 collect_declared_types(value, output);
             }
-            StaticType::Function(parameters, result) => {
-                for parameter in parameters {
+            StaticType::Function(function) => {
+                for parameter in &function.params {
                     collect_declared_types(parameter, output);
                 }
-                collect_declared_types(result, output);
+                if let Some(variadic) = &function.variadic {
+                    collect_declared_types(variadic, output);
+                }
+                collect_declared_types(&function.result, output);
             }
             StaticType::Any | StaticType::Named(NamedType::Builtin(_)) | StaticType::TypeVar(_) => {
             }
@@ -2986,28 +3368,28 @@ fn standard_module_shape(name: &str) -> Option<ObjectShape> {
                 &mut shape,
                 "绝对值",
                 TypeSet::named("法"),
-                Some(FunctionType {
-                    params: vec![TypeSet::named("数")],
-                    result: TypeSet::named("数"),
-                }),
+                Some(FunctionType::fixed(
+                    vec![TypeSet::named("数")],
+                    TypeSet::named("数"),
+                )),
             );
             insert_module_member(
                 &mut shape,
                 "平方根",
                 TypeSet::named("法"),
-                Some(FunctionType {
-                    params: vec![TypeSet::named("数")],
-                    result: TypeSet::named("数"),
-                }),
+                Some(FunctionType::fixed(
+                    vec![TypeSet::named("数")],
+                    TypeSet::named("数"),
+                )),
             );
             insert_module_member(
                 &mut shape,
                 "幂",
                 TypeSet::named("法"),
-                Some(FunctionType {
-                    params: vec![TypeSet::named("数"), TypeSet::named("数")],
-                    result: TypeSet::named("数"),
-                }),
+                Some(FunctionType::fixed(
+                    vec![TypeSet::named("数"), TypeSet::named("数")],
+                    TypeSet::named("数"),
+                )),
             );
             for function in ["下取整", "上取整", "四舍五入", "正弦", "余弦"] {
                 insert_std_function(
@@ -4150,7 +4532,7 @@ fn insert_std_function(shape: &mut ObjectShape, name: &str, params: Vec<TypeSet>
         shape,
         name,
         TypeSet::named("法"),
-        Some(FunctionType { params, result }),
+        Some(FunctionType::fixed(params, result)),
     );
 }
 
@@ -4378,7 +4760,7 @@ fn tuple_of(items: Vec<TypeSet>) -> TypeSet {
 }
 
 fn func_of(params: Vec<TypeSet>, result: TypeSet) -> TypeSet {
-    TypeSet::single(StaticType::Function(params, Box::new(result)))
+    FunctionType::fixed(params, result).to_type_set()
 }
 
 fn nullable_of(inner: TypeSet) -> TypeSet {
@@ -4623,15 +5005,23 @@ fn bind_type_vars(
                 }
             }
         }
-        StaticType::Function(param_pats, res_pat) => {
+        StaticType::Function(pat_fn) => {
             for ty in &actual.variants {
-                if let StaticType::Function(actual_params, actual_res) = ty
-                    && actual_params.len() == param_pats.len()
+                if let StaticType::Function(actual_fn) = ty
+                    && actual_fn.accepts_arity(pat_fn.params.len())
                 {
-                    for (pat, act) in param_pats.iter().zip(actual_params) {
-                        bind_type_vars(pat, act, bindings, false, false);
+                    for (idx, pat) in pat_fn.params.iter().enumerate() {
+                        if let Some(act) = actual_fn.param_type_at(idx) {
+                            bind_type_vars(pat, act, bindings, false, false);
+                        }
                     }
-                    bind_type_vars(res_pat, actual_res, bindings, allow_widen, false);
+                    bind_type_vars(
+                        &pat_fn.result,
+                        &actual_fn.result,
+                        bindings,
+                        allow_widen,
+                        false,
+                    );
                 }
             }
         }
@@ -4667,13 +5057,20 @@ fn substitute_static_type(ty: &StaticType, bindings: &BTreeMap<&'static str, Typ
                 .map(|item| substitute_type_vars(item, bindings))
                 .collect(),
         ),
-        StaticType::Function(params, result) => func_of(
-            params
+        StaticType::Function(function) => FunctionType {
+            params: function
+                .params
                 .iter()
                 .map(|param| substitute_type_vars(param, bindings))
                 .collect(),
-            substitute_type_vars(result, bindings),
-        ),
+            min_arity: function.min_arity,
+            variadic: function
+                .variadic
+                .as_ref()
+                .map(|var| substitute_type_vars(var, bindings)),
+            result: substitute_type_vars(&function.result, bindings),
+        }
+        .to_type_set(),
     }
 }
 
@@ -4686,13 +5083,11 @@ fn builtin(name: &str) -> Option<Binding> {
         .map(|param| substitute_type_vars(param, &empty))
         .collect::<Vec<_>>();
     let result = substitute_type_vars(&scheme.result, &empty);
+    let function = FunctionType::fixed(params, result);
     Some(Binding {
-        ty: TypeSet::single(StaticType::Function(
-            params.clone(),
-            Box::new(result.clone()),
-        )),
+        ty: function.to_type_set(),
         mutable: false,
-        function: Some(FunctionType { params, result }),
+        function: Some(function),
         class_id: None,
         declared_ty: None,
         module: None,

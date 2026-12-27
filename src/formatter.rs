@@ -4,7 +4,8 @@
 //! 仅在必要处保留全角括号。
 
 use crate::ast::{
-    Expr, ExprKind, FieldDecl, Literal, Parameter, Stmt, StmtKind, TypeRef, Visibility,
+    Expr, ExprKind, FieldDecl, InterpolationPart, LambdaBody, Literal, Parameter, Pattern,
+    PatternKind, Stmt, StmtKind, TypeRef, Visibility,
 };
 use crate::source::Span;
 use crate::token::{Token, TokenKind};
@@ -152,6 +153,7 @@ impl SourceTrivia {
                     line_has_non_ws = true;
                 }
                 '"' | '“' | '「' => {
+                    let is_interp = idx > 0 && chars[idx - 1] == '插';
                     let closing = match ch {
                         '"' => '"',
                         '“' => '”',
@@ -160,11 +162,50 @@ impl SourceTrivia {
                     advance(&mut idx, &mut line, &mut column);
                     line_has_code = true;
                     line_has_non_ws = true;
+                    let mut interp_depth = 0usize;
                     while idx < chars.len() {
                         let c = chars[idx];
-                        if c == closing {
+                        if interp_depth == 0 && c == closing {
                             advance(&mut idx, &mut line, &mut column);
                             break;
+                        }
+                        if is_interp && c == '{' {
+                            advance(&mut idx, &mut line, &mut column);
+                            if interp_depth == 0 && chars.get(idx) == Some(&'{') {
+                                advance(&mut idx, &mut line, &mut column);
+                            } else {
+                                interp_depth += 1;
+                            }
+                            continue;
+                        }
+                        if is_interp && c == '}' && interp_depth > 0 {
+                            advance(&mut idx, &mut line, &mut column);
+                            interp_depth -= 1;
+                            continue;
+                        }
+                        if interp_depth > 0 && matches!(c, '"' | '“' | '「') {
+                            let inner_closing = match c {
+                                '"' => '"',
+                                '“' => '”',
+                                _ => '」',
+                            };
+                            advance(&mut idx, &mut line, &mut column);
+                            while idx < chars.len() {
+                                let ic = chars[idx];
+                                if ic == inner_closing {
+                                    advance(&mut idx, &mut line, &mut column);
+                                    break;
+                                }
+                                if ic == '\\' {
+                                    advance(&mut idx, &mut line, &mut column);
+                                    if idx < chars.len() {
+                                        advance(&mut idx, &mut line, &mut column);
+                                    }
+                                    continue;
+                                }
+                                advance(&mut idx, &mut line, &mut column);
+                            }
+                            continue;
                         }
                         if c == '\n' {
                             advance(&mut idx, &mut line, &mut column);
@@ -446,12 +487,17 @@ fn binary_precedence(operator: &TokenKind) -> Precedence {
 fn expr_precedence(expression: &Expr) -> Precedence {
     match &expression.kind {
         ExprKind::Literal(_)
+        | ExprKind::StringInterpolation(_)
         | ExprKind::Variable(_)
         | ExprKind::This
         | ExprKind::Super { .. }
         | ExprKind::List(_)
         | ExprKind::Tuple(_)
         | ExprKind::Map(_) => Precedence::Primary,
+        ExprKind::Lambda { body, .. } => match body {
+            LambdaBody::Expr(_) => Precedence::Lowest,
+            LambdaBody::Block(_) => Precedence::Primary,
+        },
         ExprKind::Call { .. }
         | ExprKind::Get { .. }
         | ExprKind::Index { .. }
@@ -672,6 +718,25 @@ impl Formatter {
                 self.output.push_str(if *mutable { "令 " } else { "定 " });
                 self.output.push_str(name);
                 self.type_ref(type_ref.as_ref());
+                self.output.push_str(" 为 ");
+                self.expression(value, depth);
+                self.output.push('；');
+                self.hoist_comments_before(stmt_end);
+                self.emit_trailing_inline_comment_at(stmt_end);
+                self.output.push('\n');
+                self.finish_with_hoisted(before_len, depth, hoist_mark);
+            }
+            StmtKind::Destructure {
+                pattern,
+                value,
+                mutable,
+            } => {
+                self.indent(depth);
+                if statement.public {
+                    self.output.push_str("公 ");
+                }
+                self.output.push_str(if *mutable { "令 " } else { "定 " });
+                self.pattern(pattern);
                 self.output.push_str(" 为 ");
                 self.expression(value, depth);
                 self.output.push('；');
@@ -1268,7 +1333,7 @@ impl Formatter {
         }
         self.output.push_str("法 ");
         self.output.push_str(name);
-        self.parameters(params);
+        self.parameters(params, depth);
         self.type_ref(return_type);
         self.output.push_str(" 则");
         if let Some(then_span) = &then_span {
@@ -1433,7 +1498,7 @@ impl Formatter {
         }
         self.output.push_str("法 ");
         self.output.push_str(name);
-        self.parameters(params);
+        self.parameters(params, depth);
         self.type_ref(return_type.as_ref());
         self.output.push('；');
         self.hoist_comments_before(method_end);
@@ -1442,16 +1507,77 @@ impl Formatter {
         self.finish_with_hoisted(before_len, depth, hoist_mark);
     }
 
-    fn parameters(&mut self, params: &[Parameter]) {
+    fn parameters(&mut self, params: &[Parameter], depth: usize) {
         self.output.push('（');
         for (index, param) in params.iter().enumerate() {
             if index > 0 {
                 self.output.push('，');
             }
+            if param.variadic {
+                self.output.push_str("...");
+            }
             self.output.push_str(&param.name);
             self.type_ref(param.type_ref.as_ref());
+            if let Some(default) = &param.default {
+                self.output.push_str(" 为 ");
+                self.expression(default, depth);
+            }
         }
         self.output.push('）');
+    }
+
+    fn pattern(&mut self, pattern: &Pattern) {
+        match &pattern.kind {
+            PatternKind::Wildcard => self.output.push('_'),
+            PatternKind::Identifier { name, type_ref } => {
+                self.output.push_str(name);
+                self.type_ref(type_ref.as_ref());
+            }
+            PatternKind::Tuple(items) => {
+                self.output.push('（');
+                for (index, item) in items.iter().enumerate() {
+                    if index > 0 {
+                        self.output.push('，');
+                    }
+                    self.pattern(item);
+                }
+                if items.len() == 1 {
+                    self.output.push('，');
+                }
+                self.output.push('）');
+            }
+            PatternKind::List {
+                prefix,
+                rest,
+                suffix,
+            } => {
+                self.output.push('【');
+                let mut first = true;
+                for item in prefix {
+                    if !first {
+                        self.output.push('，');
+                    }
+                    first = false;
+                    self.pattern(item);
+                }
+                if let Some(rest_pat) = rest {
+                    if !first {
+                        self.output.push('，');
+                    }
+                    first = false;
+                    self.output.push_str("...");
+                    self.pattern(rest_pat);
+                }
+                for item in suffix {
+                    if !first {
+                        self.output.push('，');
+                    }
+                    first = false;
+                    self.pattern(item);
+                }
+                self.output.push('】');
+            }
+        }
     }
 
     fn expression(&mut self, expression: &Expr, depth: usize) {
@@ -1480,6 +1606,49 @@ impl Formatter {
                 Literal::Bool(false) => self.output.push('假'),
                 Literal::Nil => self.output.push('空'),
             },
+            ExprKind::StringInterpolation(parts) => {
+                self.output.push_str("插「");
+                for part in parts {
+                    match part {
+                        InterpolationPart::Literal(text) => {
+                            self.output.push_str(&escape_interp(text));
+                        }
+                        InterpolationPart::Expr(expr) => {
+                            self.output.push('{');
+                            self.expression(expr, depth);
+                            self.output.push('}');
+                        }
+                    }
+                }
+                self.output.push('」');
+            }
+            ExprKind::Lambda {
+                params,
+                return_type,
+                body,
+                is_async,
+            } => {
+                if *is_async {
+                    self.output.push_str("异 ");
+                }
+                self.output.push('法');
+                self.parameters(params, depth);
+                self.type_ref(return_type.as_ref());
+                match body {
+                    LambdaBody::Expr(expr) => {
+                        self.output.push_str(" => ");
+                        self.expression(expr, depth);
+                    }
+                    LambdaBody::Block(statements) => {
+                        self.output.push_str(" 则\n");
+                        for stmt in statements {
+                            self.statement(stmt, depth + 1);
+                        }
+                        self.indent(depth);
+                        self.output.push('终');
+                    }
+                }
+            }
             ExprKind::Variable(name) => self.output.push_str(name),
             ExprKind::This => self.output.push('此'),
             ExprKind::Super { method } => {
@@ -1777,6 +1946,23 @@ fn escape(text: &str) -> String {
     escaped
 }
 
+fn escape_interp(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\\' => escaped.push_str("\\\\"),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            '」' => escaped.push_str("\\」"),
+            '{' => escaped.push_str("{{"),
+            '}' => escaped.push_str("}}"),
+            other => escaped.push(other),
+        }
+    }
+    escaped
+}
+
 fn operator_text(operator: &TokenKind) -> &'static str {
     match operator {
         TokenKind::Plus => "加",
@@ -1829,6 +2015,29 @@ mod tests {
     fn strip_expr_spans(expr: &Expr) -> String {
         match &expr.kind {
             ExprKind::Literal(lit) => format!("Lit({lit:?})"),
+            ExprKind::StringInterpolation(parts) => format!(
+                "Interp([{}])",
+                parts
+                    .iter()
+                    .map(|p| match p {
+                        InterpolationPart::Literal(s) => format!("L({s:?})"),
+                        InterpolationPart::Expr(e) => format!("E({})", strip_expr_spans(e)),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+            ExprKind::Lambda { params, body, .. } => format!(
+                "Lambda([{}],{})",
+                params
+                    .iter()
+                    .map(|p| p.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(","),
+                match body {
+                    LambdaBody::Expr(e) => strip_expr_spans(e),
+                    LambdaBody::Block(s) => format!("Block({})", s.len()),
+                }
+            ),
             ExprKind::Variable(name) => format!("Var({name})"),
             ExprKind::This => "This".into(),
             ExprKind::Super { method } => format!("Super({method})"),

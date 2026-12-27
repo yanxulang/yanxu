@@ -4,7 +4,7 @@
 [![Release](https://img.shields.io/github/v/release/YanXuLang/yanxu?include_prereleases)](https://github.com/YanXuLang/yanxu/releases)
 [![License](https://img.shields.io/badge/license-MIT-c43b2f)](LICENSE)
 
-言序是一门面向现代软件工程的中文编程语言。它使用中文关键字、标识符与诊断信息，同时提供静态检查、模块与包、结构化错误、字节码虚拟机、自包含应用和可嵌入运行时。当前 `main` 分支处于演进式 V2 周期 **`2.0.0-alpha.3`**（稳定生产版本请使用 `release/1.5-lts` / **`v1.5.0 LTS`**）：在 M7 单 VM 与原生 ABI v2 收敛、M8 D1 现代控制流与位运算/复合赋值基础上，完成 **M8 D2 原生 64 位整数 `整(i64)` 与双精度浮点 `浮(f64)` 双轨数值模型**（`数` 作为 `整 | 浮` 兼容联合别名、受检 `INT_OVERFLOW`、`整除` 精确整数除法、64 位原生位运算、精确跨类型比较与 `MapKey` 双射哈希、`转整`/`转浮` 及 JSON/ABI v2 无损 64 位传输，详见 [`proposals/YXP-0001-evolutionary-v2.md`](proposals/YXP-0001-evolutionary-v2.md)、[`proposals/YXP-0002-control-flow-and-operators.md`](proposals/YXP-0002-control-flow-and-operators.md) 与 [`proposals/YXP-0003-native-int64-and-numeric-model.md`](proposals/YXP-0003-native-int64-and-numeric-model.md)）。
+言序是一门面向现代软件工程的中文编程语言。它使用中文关键字、标识符与诊断信息，同时提供静态检查、模块与包、结构化错误、字节码虚拟机、自包含应用和可嵌入运行时。当前 `main` 分支处于演进式 V2 周期 **`2.0.0-alpha.4`**（稳定生产版本请使用 `release/1.5-lts` / **`v1.5.0 LTS`**）：在 M7 单 VM 与原生 ABI v2 收敛、M8 D1 现代控制流与位运算/复合赋值、M8 D2 原生 64 位整数 `整(i64)` 双轨数值模型基础上，完成 **M8 D3a 现代函数表达力与语法人体工学**（Lambda 匿名函数与双向类型推断、显式 `插「...」` 字符串插值、默认参数与 `...` 变长参数、嵌套元组/列表解构赋值，详见 [`proposals/YXP-0001-evolutionary-v2.md`](proposals/YXP-0001-evolutionary-v2.md)、[`proposals/YXP-0002-control-flow-and-operators.md`](proposals/YXP-0002-control-flow-and-operators.md)、[`proposals/YXP-0003-native-int64-and-numeric-model.md`](proposals/YXP-0003-native-int64-and-numeric-model.md) 与 [`proposals/YXP-0004-modern-ergonomics.md`](proposals/YXP-0004-modern-ergonomics.md)）。
 
 - [官方网站](https://yanxu.dev/)
 - [语言文档](https://docs.yanxu.dev/)
