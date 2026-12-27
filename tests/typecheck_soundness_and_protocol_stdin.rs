@@ -210,3 +210,55 @@ fn short_circuit_logical_operators_narrow_rhs() {
         "short-circuit And/Or should narrow RHS types: {errors:?}"
     );
 }
+
+#[test]
+fn property_path_narrowing_works_and_invalidates_on_assignment() {
+    let ok = type_errors(
+        r#"
+类 区间 则
+    公 域 最小：数? 为 空；
+    公 法 校验（值：数）：理 则
+        若 （（此.最小 是 数） 且 （值 小于 此.最小）） 则
+            归 假；
+        终
+        若 （此.最小 不等于 空） 则
+            定 差：数 为 值 减 此.最小；
+            置 此.最小 为 空；
+            归 差 不小于 0；
+        终
+        归 真；
+    终
+终
+
+法 外部读取（项：区间，值：数）：理 则
+    若 （项.最小 是 数） 则
+        归 值 大于 项.最小；
+    终
+    归 假；
+终
+"#,
+    );
+    assert!(
+        ok.is_empty(),
+        "property-path narrowing should accept valid uses and reassignment to declared nullable type: {ok:?}"
+    );
+
+    let invalidated = type_errors(
+        r#"
+类 区间 则
+    公 域 最小：数? 为 空；
+    公 法 改写后再比（值：数）：理 则
+        若 （此.最小 是 数） 则
+            置 此.最小 为 空；
+            归 值 小于 此.最小；
+        终
+        归 假；
+    终
+终
+"#,
+    );
+    assert!(
+        invalidated.iter().any(|msg| msg.contains("比较右值")),
+        "mutating narrowed field must invalidate narrowing: {invalidated:?}"
+    );
+}

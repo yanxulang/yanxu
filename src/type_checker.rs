@@ -172,25 +172,6 @@ impl TypeSet {
         (!elements.is_empty()).then(|| Self::union(elements))
     }
 
-    fn without_named(&self, excluded: &str) -> Self {
-        let variants = self
-            .variants
-            .iter()
-            .filter(|ty| {
-                !matches!(
-                    ty,
-                    StaticType::Named(NamedType::Builtin(name)) if name == excluded
-                )
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        if variants.is_empty() {
-            Self::any()
-        } else {
-            Self { variants }
-        }
-    }
-
     fn without(&self, excluded: &Self) -> Self {
         let variants = self
             .variants
@@ -1337,12 +1318,18 @@ impl Checker {
                                 entry.ty = expected;
                                 entry.function = entry.ty.function();
                             }
+                            let prefix = format!("\0prop:{name}.");
+                            scope.retain(|key, _| !key.starts_with(&prefix));
                         }
                         None => {
                             self.error(format!("不可改写未定义之名“{name}”"), target.span.clone())
                         }
                     }
                 } else {
+                    if let Some(prop_key) = property_narrow_key(target) {
+                        let sub_prefix = format!("{prop_key}.");
+                        scope.retain(|key, _| key != &prop_key && !key.starts_with(&sub_prefix));
+                    }
                     if let ExprKind::Get { object, name } = &target.kind
                         && let Some(member) = self.direct_member(object, name, scope)
                         && member.readonly
@@ -1413,6 +1400,7 @@ impl Checker {
                     self.error("初始化不可为异法", statement.span.clone());
                 }
                 let mut child = scope.clone();
+                child.retain(|key, _| !key.starts_with("\0prop:"));
                 for parameter in params {
                     child.insert(
                         parameter.name.clone(),
@@ -1781,6 +1769,11 @@ impl Checker {
                             );
                         }
                     }
+                }
+                if let Some(prop_key) = property_narrow_key(expression)
+                    && let Some(narrowed) = scope.get(&prop_key)
+                {
+                    return narrowed.ty.clone();
                 }
                 if results.is_empty() {
                     TypeSet::any()
@@ -2499,22 +2492,87 @@ impl Checker {
                 self.narrow_condition(right, scope, false);
             }
             ExprKind::TypeTest { value, type_ref } => {
-                if let ExprKind::Variable(name) = &value.kind {
-                    let expected = self.type_set_from_ref(type_ref);
-                    if let Some(binding) = scope.get_mut(name) {
-                        binding
-                            .declared_ty
-                            .get_or_insert_with(|| binding.ty.clone());
-                        binding.ty = if truthy {
-                            expected
-                        } else {
-                            binding.ty.without(&expected)
-                        };
-                        binding.function = binding.ty.function();
-                    }
-                }
+                let expected = self.type_set_from_ref(type_ref);
+                self.narrow_target(value, scope, &expected, truthy);
             }
-            _ => narrow_value_condition(condition, scope, truthy),
+            _ => self.narrow_value_condition(condition, scope, truthy),
+        }
+    }
+
+    fn narrow_target(
+        &mut self,
+        target: &Expr,
+        scope: &mut Scope,
+        expected: &TypeSet,
+        truthy: bool,
+    ) {
+        if let ExprKind::Variable(name) = &target.kind {
+            if let Some(binding) = scope.get_mut(name) {
+                binding
+                    .declared_ty
+                    .get_or_insert_with(|| binding.ty.clone());
+                binding.ty = if truthy {
+                    expected.clone()
+                } else {
+                    binding.ty.without(expected)
+                };
+                binding.function = binding.ty.function();
+            }
+        } else if let Some(prop_key) = property_narrow_key(target) {
+            let base = if let Some(existing) = scope.get(&prop_key) {
+                existing.ty.clone()
+            } else {
+                let saved_errors = self.errors.len();
+                let ty = self.expression(target, scope);
+                self.errors.truncate(saved_errors);
+                ty
+            };
+            let narrowed = if truthy {
+                expected.clone()
+            } else {
+                base.without(expected)
+            };
+            let mut entry = binding(narrowed, true);
+            entry.declared_ty = Some(base);
+            scope.insert(prop_key, entry);
+        }
+    }
+
+    fn narrow_value_condition(&mut self, condition: &Expr, scope: &mut Scope, truthy: bool) {
+        let ExprKind::Binary {
+            left,
+            operator,
+            right,
+        } = &condition.kind
+        else {
+            return;
+        };
+        let equality = matches!(operator, TokenKind::EqualEqual);
+        let inequality = matches!(operator, TokenKind::BangEqual);
+        if !equality && !inequality {
+            return;
+        }
+        let matches_branch = if equality { truthy } else { !truthy };
+
+        let nil_target = match (&left.kind, &right.kind) {
+            (_, ExprKind::Literal(Literal::Nil)) => Some(left.as_ref()),
+            (ExprKind::Literal(Literal::Nil), _) => Some(right.as_ref()),
+            _ => None,
+        };
+        if let Some(target) = nil_target {
+            self.narrow_target(target, scope, &TypeSet::named("空"), matches_branch);
+            return;
+        }
+
+        if let (Some(target), Some(type_name)) = (type_query_target(left), string_literal(right)) {
+            if is_builtin_type(type_name) {
+                self.narrow_target(target, scope, &TypeSet::named(type_name), matches_branch);
+            }
+        } else if let (Some(type_name), Some(target)) =
+            (string_literal(left), type_query_target(right))
+            && is_builtin_type(type_name)
+        {
+            self.narrow_target(target, scope, &TypeSet::named(type_name), matches_branch);
         }
     }
 
@@ -3791,40 +3849,20 @@ fn branch_always_exits(statements: &[Stmt]) -> bool {
     })
 }
 
-fn narrow_value_condition(condition: &Expr, scope: &mut Scope, truthy: bool) {
-    let ExprKind::Binary {
-        left,
-        operator,
-        right,
-    } = &condition.kind
-    else {
-        return;
+fn property_narrow_key(expression: &Expr) -> Option<String> {
+    let ExprKind::Get { object, name } = &expression.kind else {
+        return None;
     };
-    let equality = matches!(operator, TokenKind::EqualEqual);
-    let inequality = matches!(operator, TokenKind::BangEqual);
-    if !equality && !inequality {
-        return;
-    }
-    let matches_branch = if equality { truthy } else { !truthy };
-
-    let nil_name = match (&left.kind, &right.kind) {
-        (ExprKind::Variable(name), ExprKind::Literal(Literal::Nil))
-        | (ExprKind::Literal(Literal::Nil), ExprKind::Variable(name)) => Some(name.as_str()),
-        _ => None,
+    let base = match &object.kind {
+        ExprKind::This => "\0prop:此".to_string(),
+        ExprKind::Variable(root) => format!("\0prop:{root}"),
+        ExprKind::Get { .. } => property_narrow_key(object)?,
+        _ => return None,
     };
-    if let Some(name) = nil_name {
-        narrow_name(scope, name, "空", matches_branch);
-        return;
-    }
-
-    if let (Some(name), Some(type_name)) = (type_query_name(left), string_literal(right)) {
-        narrow_name(scope, name, type_name, matches_branch);
-    } else if let (Some(type_name), Some(name)) = (string_literal(left), type_query_name(right)) {
-        narrow_name(scope, name, type_name, matches_branch);
-    }
+    Some(format!("{base}.{name}"))
 }
 
-fn type_query_name(expression: &Expr) -> Option<&str> {
+fn type_query_target(expression: &Expr) -> Option<&Expr> {
     let ExprKind::Call { callee, arguments } = &expression.kind else {
         return None;
     };
@@ -3832,10 +3870,7 @@ fn type_query_name(expression: &Expr) -> Option<&str> {
     {
         return None;
     }
-    match &arguments[0].kind {
-        ExprKind::Variable(name) => Some(name),
-        _ => None,
-    }
+    Some(&arguments[0])
 }
 
 fn string_literal(expression: &Expr) -> Option<&str> {
@@ -3843,21 +3878,6 @@ fn string_literal(expression: &Expr) -> Option<&str> {
         ExprKind::Literal(Literal::String(text)) => Some(text),
         _ => None,
     }
-}
-
-fn narrow_name(scope: &mut Scope, name: &str, type_name: &str, matches_branch: bool) {
-    let Some(binding) = scope.get_mut(name) else {
-        return;
-    };
-    binding
-        .declared_ty
-        .get_or_insert_with(|| binding.ty.clone());
-    binding.ty = if matches_branch {
-        TypeSet::named(type_name)
-    } else {
-        binding.ty.without_named(type_name)
-    };
-    binding.function = binding.ty.function();
 }
 
 struct BuiltinScheme {
