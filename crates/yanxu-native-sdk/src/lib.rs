@@ -754,11 +754,18 @@ impl<'a> Host<'a> {
         let getter = host
             .resource_get
             .ok_or_else(|| SdkError::new("NATIVE_HOST", "宿主不支持资源读取"))?;
-        let mut ptr_out: *mut c_void = ptr::null_mut();
-        if unsafe { getter(host.context, handle, &mut ptr_out) } != STATUS_OK || ptr_out.is_null() {
+        let mut ptr_out = std::mem::MaybeUninit::<*mut c_void>::uninit();
+        if unsafe { getter(host.context, handle, ptr_out.as_mut_ptr()) } != STATUS_OK {
             return Err(SdkError::new("NATIVE_RESOURCE", "无效的资源句柄"));
         }
-        Ok(unsafe { &*ptr_out.cast::<T>() })
+        let raw = unsafe { ptr_out.assume_init() };
+        let Some(non_null) = ptr::NonNull::new(raw.cast::<T>()) else {
+            return Err(SdkError::new("NATIVE_RESOURCE", "无效的资源句柄"));
+        };
+        if !non_null.as_ptr().is_aligned() {
+            return Err(SdkError::new("NATIVE_RESOURCE", "资源指针未对齐"));
+        }
+        Ok(unsafe { non_null.as_ref() })
     }
 }
 

@@ -2149,7 +2149,7 @@ fn wait_listener_readable(listener: &TcpListener, timeout: Duration) -> std::io:
     let timeout_ms = timeout.as_millis().clamp(1, i32::MAX as u128) as i32;
     let mut pfd = WSAPOLLFD {
         fd: listener.as_raw_socket() as usize,
-        events: POLLRDNORM as i16,
+        events: POLLRDNORM,
         revents: 0,
     };
     let rc = unsafe { WSAPoll(&mut pfd, 1, timeout_ms) };
