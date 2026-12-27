@@ -169,12 +169,7 @@ fn main() -> ExitCode {
         {
             run_vm(path, true, &[])
         }
-        [command, path] if command == "格" || command == "fmt" => format_file(path, false),
-        [command, flag, path]
-            if (command == "格" || command == "fmt") && (flag == "--写" || flag == "--write") =>
-        {
-            format_file(path, true)
-        }
+        [command, rest @ ..] if command == "格" || command == "fmt" => format_command(rest),
         [command] if command == "语言服务" || command == "lsp" => match yanxu::lsp::serve() {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => fail(format!("语言服务有误：{error}")),
@@ -323,24 +318,149 @@ fn run_vm(path: &str, disassemble: bool, arguments: &[String]) -> ExitCode {
     }
 }
 
-fn format_file(path: &str, write: bool) -> ExitCode {
-    let (canonical, _, statements) = match source_file(path) {
-        Ok(result) => result,
-        Err(error) => return fail(error),
-    };
-    let formatted = yanxu::formatter::format(&statements);
-    if write {
-        match fs::write(&canonical, formatted) {
-            Ok(()) => {
-                println!("已格式化：{}", canonical.display());
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FormatMode {
+    Print,
+    Write,
+    Check,
+}
+
+fn format_command(arguments: &[String]) -> ExitCode {
+    let mut mode = FormatMode::Print;
+    let mut targets = Vec::new();
+    for flag in arguments {
+        if flag == "--写" || flag == "--write" {
+            if mode == FormatMode::Check {
+                return fail("--写/--write 与 --检查/--check 不能同时使用");
+            }
+            mode = FormatMode::Write;
+        } else if flag == "--检查" || flag == "--check" {
+            if mode == FormatMode::Write {
+                return fail("--写/--write 与 --检查/--check 不能同时使用");
+            }
+            mode = FormatMode::Check;
+        } else if flag.starts_with('-') {
+            return fail(format!("未知格式化旗标“{flag}”"));
+        } else {
+            targets.push(flag.to_owned());
+        }
+    }
+    if targets.is_empty() {
+        return fail("请指定要格式化的文卷或目录");
+    }
+
+    let mut files = Vec::new();
+    let mut saw_directory = false;
+    for target in &targets {
+        let path = Path::new(target);
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_dir() => {
+                saw_directory = true;
+                if let Err(error) = collect_format_sources(path, &mut files) {
+                    return fail(error);
+                }
+            }
+            _ => files.push(path.to_path_buf()),
+        }
+    }
+    if files.is_empty() {
+        return fail("指定目录中未找到 .yx 文卷");
+    }
+    let multi_target = saw_directory || files.len() > 1;
+    if mode == FormatMode::Print && multi_target {
+        return fail("格式化多个文卷或目录时请指定 --写/--write 或 --检查/--check");
+    }
+
+    let mut unformatted = 0usize;
+    let mut written = 0usize;
+    for file in &files {
+        let (canonical, source) = match module_source_file(file) {
+            Ok(result) => result,
+            Err(error) => return fail(error),
+        };
+        let formatted =
+            match yanxu::formatter::format_source_named(&source, canonical.display().to_string()) {
+                Ok(formatted) => formatted,
+                Err(error) => return fail(error.to_string()),
+            };
+        match mode {
+            FormatMode::Print => {
+                print!("{formatted}");
+                return ExitCode::SUCCESS;
+            }
+            FormatMode::Write => {
+                if !multi_target || formatted != source {
+                    if let Err(error) = fs::write(&canonical, &formatted) {
+                        return fail(format!("不能写入“{}”：{error}", canonical.display()));
+                    }
+                    println!("已格式化：{}", canonical.display());
+                    written += 1;
+                }
+            }
+            FormatMode::Check => {
+                if formatted != source {
+                    eprintln!("格式未规范：{}", canonical.display());
+                    unformatted += 1;
+                }
+            }
+        }
+    }
+
+    match mode {
+        FormatMode::Print => ExitCode::SUCCESS,
+        FormatMode::Write => {
+            if multi_target && written == 0 {
+                println!("格式均已规范（共检查 {} 个文卷）", files.len());
+            }
+            ExitCode::SUCCESS
+        }
+        FormatMode::Check => {
+            if unformatted > 0 {
+                fail(format!("共 {unformatted} 个文卷格式未规范"))
+            } else {
+                println!("格式检查通过（共 {} 个文卷）", files.len());
                 ExitCode::SUCCESS
             }
-            Err(error) => fail(format!("不能写入“{}”：{error}", canonical.display())),
         }
-    } else {
-        print!("{formatted}");
-        ExitCode::SUCCESS
     }
+}
+
+fn collect_format_sources(directory: &Path, output: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries = fs::read_dir(directory)
+        .map_err(|error| format!("不能遍历目录“{}”：{error}", directory.display()))?;
+    let mut children = Vec::new();
+    for entry in entries {
+        let entry =
+            entry.map_err(|error| format!("不能读取目录项“{}”：{error}", directory.display()))?;
+        children.push(entry.path());
+    }
+    children.sort();
+    for path in children {
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if metadata.is_dir() {
+            if name.starts_with('.')
+                || matches!(
+                    name,
+                    "target" | "node_modules" | "vendor" | "dist" | "build" | "out" | "fixtures"
+                )
+            {
+                continue;
+            }
+            collect_format_sources(&path, output)?;
+        } else if metadata.is_file() && path.extension().and_then(|ext| ext.to_str()) == Some("yx")
+        {
+            output.push(path);
+        }
+    }
+    Ok(())
 }
 
 fn test_command(arguments: &[String]) -> ExitCode {
@@ -838,6 +958,7 @@ fn help() {
   yanxu 行 <应用.yxb、文卷或包目录> [-- 参数...]
                          以字节码 VM 运行预编译应用
   yanxu 格 [--写] <文卷>  格式化
+  yanxu 格 [--写|--检查] <文卷或目录...>  格式化或检查多个文卷与目录
   yanxu 试 [目录] [--筛 词] [--并发 N] [--超时 ms] [--json]
                          运行 .yx 规格测试
   yanxu 兼容 [目录] [--json]  对照树解释器与 VM 的版本语料

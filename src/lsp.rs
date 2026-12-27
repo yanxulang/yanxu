@@ -78,12 +78,14 @@ fn serve_io<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> io::Result<()
                     .ok()
                     .and(source)
                     .and_then(|source| {
-                        crate::parse_named(&source, uri).ok().map(|statements| {
-                            json!([{
-                                "range": full_document_range(&source),
-                                "newText": crate::formatter::format(&statements)
-                            }])
-                        })
+                        crate::formatter::format_source_named(&source, uri)
+                            .ok()
+                            .map(|formatted| {
+                                json!([{
+                                    "range": full_document_range(&source),
+                                    "newText": formatted
+                                }])
+                            })
                     });
                 respond(&mut writer, id, edits.unwrap_or_else(|| json!([])))?;
             }
