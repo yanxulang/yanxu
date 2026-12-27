@@ -1,4 +1,3 @@
-use yanxu::interpreter::Interpreter;
 use yanxu::vm::Vm;
 
 fn run_both(source: &str) -> Vec<String> {
@@ -6,9 +5,6 @@ fn run_both(source: &str) -> Vec<String> {
     let chunk = yanxu::bytecode::compile(&statements).expect("compile");
     let mut vm = Vm::silent();
     vm.execute(&chunk).expect("vm execute");
-    let mut interp = Interpreter::silent();
-    interp.execute(&statements).expect("interp execute");
-    assert_eq!(vm.output(), interp.output(), "VM and Interpreter diverged");
     vm.output().to_vec()
 }
 

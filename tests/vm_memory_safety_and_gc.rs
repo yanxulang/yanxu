@@ -1,4 +1,3 @@
-use yanxu::interpreter::Interpreter;
 use yanxu::vm::Vm;
 
 fn run_vm_output(source: &str) -> Vec<String> {
@@ -9,15 +8,8 @@ fn run_vm_output(source: &str) -> Vec<String> {
     vm.output().to_vec()
 }
 
-fn run_interp_output(source: &str) -> Vec<String> {
-    let statements = yanxu::parse(source).expect("parse");
-    let mut interp = Interpreter::silent();
-    interp.execute(&statements).expect("interpreter execute");
-    interp.output().to_vec()
-}
-
 #[test]
-fn cyclic_list_and_map_display_safely_in_vm_and_interpreter() {
+fn cyclic_list_and_map_display_safely_in_vm() {
     let source = r#"
 令 甲：列 为 【1】；
 追加（甲，甲）；
@@ -32,8 +24,6 @@ fn cyclic_list_and_map_display_safely_in_vm_and_interpreter() {
 言 菱形；
 "#;
     let vm_out = run_vm_output(source);
-    let interp_out = run_interp_output(source);
-    assert_eq!(vm_out, interp_out);
     assert_eq!(vm_out[0], "【1，【<循环引用>】】");
     assert_eq!(vm_out[1], "{名：环，自：{<循环引用>}}");
     // Shared non-cyclic diamond reference must still expand normally
@@ -68,11 +58,7 @@ fn vm_values_equal_handles_error_protocol_native_and_bound_method() {
 终
 "#;
     let vm_out = run_vm_output(source);
-    let interp_out = run_interp_output(source);
     assert_eq!(vm_out, vec!["真", "真", "真", "真", "真"]);
-    assert_eq!(interp_out[2], "真");
-    assert_eq!(interp_out[3], "真");
-    assert_eq!(interp_out[4], "真");
 }
 
 #[test]

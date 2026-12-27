@@ -14,6 +14,23 @@ jq -er '
         | select(.filename | endswith($suffix))
         | .summary[$metric].percent
       ][0] // error("覆盖率报告缺少 " + $suffix));
+  def package_core_percent($metric):
+      ([
+        $coverage.files[]
+        | select(
+            (.filename | endswith("/crates/yanxu-package/src/package.rs"))
+            or (
+              (.filename | contains("/crates/yanxu-package/src/package/"))
+              and (.filename | endswith("/archive.rs") | not)
+            )
+          )
+        | .summary[$metric]
+      ]) as $items
+      | if ($items | length) == 0 then
+          error("覆盖率报告缺少 /crates/yanxu-package/src/package/")
+        else
+          (($items | map(.covered) | add) * 100.0) / ($items | map(.count) | add)
+        end;
   def require($name; $actual; $minimum):
       if $actual >= $minimum then
         {name: $name, actual: $actual, minimum: $minimum}
@@ -30,10 +47,9 @@ jq -er '
     require("格式化器行"; file_percent("/src/formatter.rs"; "lines"); 60),
     require("字节码行"; file_percent("/src/bytecode.rs"; "lines"); 88),
     require("应用归档行"; file_percent("/src/application.rs"; "lines"); 75),
-    require("解释器行"; file_percent("/src/interpreter.rs"; "lines"); 77),
     require("虚拟机行"; file_percent("/src/vm.rs"; "lines"); 68),
     require("工程协议行"; file_percent("/src/engineering.rs"; "lines"); 30),
-    require("包核心行"; file_percent("/crates/yanxu-package/src/package.rs"; "lines"); 70),
+    require("包核心行"; package_core_percent("lines"); 70),
     require("包归档行"; file_percent("/crates/yanxu-package/src/package/archive.rs"; "lines"); 50)
   ]
   | .[]

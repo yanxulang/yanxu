@@ -3,7 +3,6 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
-use yanxu::interpreter::Interpreter;
 use yanxu::permissions::PermissionSet;
 use yanxu::vm::Vm;
 
@@ -29,21 +28,14 @@ fn run_both_engines(source: &str, permissions: PermissionSet) -> Vec<String> {
         "unexpected type errors: {type_result:?}"
     );
 
-    let mut interpreter = Interpreter::silent_with_permissions(permissions.clone());
-    interpreter.execute(&statements).expect("interpreter run");
-    let interp_out = interpreter.output().to_vec();
-
     let chunk = yanxu::bytecode::compile(&statements).expect("compile");
     let mut vm = Vm::silent_with_permissions(permissions);
     vm.execute(&chunk).expect("vm run");
-    let vm_out = vm.output().to_vec();
-
-    assert_eq!(interp_out, vm_out, "interpreter vs VM output mismatch");
-    vm_out
+    vm.output().to_vec()
 }
 
 #[test]
-fn text_number_binary_encodings_gzip_tar_and_regex_match_across_engines() {
+fn text_number_binary_encodings_gzip_tar_and_regex_work_on_vm() {
     let source = r#"
 引「标准:文字」为 文字；
 引「标准:字节」为 字节；
@@ -145,19 +137,12 @@ fn file_rename_copy_temp_dir_and_chmod_work_and_enforce_sandbox() {
 
     let perms = PermissionSet::sandboxed().allow_file(&allowed);
     let statements = yanxu::parse(&source).unwrap();
-    let mut interpreter = Interpreter::silent_with_permissions(perms.clone());
-    interpreter.execute(&statements).expect("interpreter ops");
-    assert_eq!(interpreter.output(), vec!["11", "假", "hello-world", "真"]);
-
-    // Clean and re-run on VM
-    let _ = fs::remove_file(allowed.join("moved.txt"));
-    let _ = fs::remove_file(allowed.join("src.txt"));
     let chunk = yanxu::bytecode::compile(&statements).unwrap();
     let mut vm = Vm::silent_with_permissions(perms.clone());
     vm.execute(&chunk).expect("vm ops");
     assert_eq!(vm.output(), vec!["11", "假", "hello-world", "真"]);
 
-    // Verify rename outside sandbox is blocked on both engines
+    // Verify rename outside sandbox is blocked on VM
     let escape_source = format!(
         r#"
 引「标准:文件」为 文件；
@@ -165,11 +150,6 @@ fn file_rename_copy_temp_dir_and_chmod_work_and_enforce_sandbox() {
 "#
     );
     let escape_stmts = yanxu::parse(&escape_source).unwrap();
-    let err_i = Interpreter::silent_with_permissions(perms.clone())
-        .execute(&escape_stmts)
-        .unwrap_err();
-    assert!(err_i.to_string().contains("权限"), "unexpected: {err_i}");
-
     let escape_chunk = yanxu::bytecode::compile(&escape_stmts).unwrap();
     let err_v = Vm::silent_with_permissions(perms)
         .execute(&escape_chunk)

@@ -1319,31 +1319,28 @@ fn render_declaration(output: &mut String, statement: &Stmt, context: &TypeLinks
             output.push('\n');
         }
         StmtKind::Import { path, alias } => {
-            if let Some((_, members)) = statement.import_members() {
-                for member in members {
-                    let clause = if member.name == member.alias {
-                        member.name.clone()
-                    } else {
-                        format!("{} 为 {}", member.name, member.alias)
-                    };
-                    if let Some((_, renamed, inline_ctx)) = context.reexported_inline(&member.alias)
-                    {
-                        render_declaration(output, &renamed, &inline_ctx);
-                        output.push_str(&format!("来源：`公 引「{path}」取 {clause}；`\n\n"));
-                    } else {
-                        heading(output, "重导", &member.alias, statement, context);
-                        output
-                            .push_str(&format!("```yanxu\n公 引「{path}」取 {clause}；\n```\n\n"));
-                        output.push_str(&format!(
-                            "目标：{}\n\n",
-                            context.render_reexport_summary(&member.alias, &member.name, path)
-                        ));
-                    }
+            heading(output, "模块", alias, statement, context);
+            output.push_str(&format!("```yanxu\n公 引「{path}」为 {alias}；\n```\n\n"));
+            output.push_str(&format!("原始模块：{}\n\n", context.render_module(alias)));
+        }
+        StmtKind::ImportMembers { path, members } => {
+            for member in members {
+                let clause = if member.name == member.alias {
+                    member.name.clone()
+                } else {
+                    format!("{} 为 {}", member.name, member.alias)
+                };
+                if let Some((_, renamed, inline_ctx)) = context.reexported_inline(&member.alias) {
+                    render_declaration(output, &renamed, &inline_ctx);
+                    output.push_str(&format!("来源：`公 引「{path}」取 {clause}；`\n\n"));
+                } else {
+                    heading(output, "重导", &member.alias, statement, context);
+                    output.push_str(&format!("```yanxu\n公 引「{path}」取 {clause}；\n```\n\n"));
+                    output.push_str(&format!(
+                        "目标：{}\n\n",
+                        context.render_reexport_summary(&member.alias, &member.name, path)
+                    ));
                 }
-            } else {
-                heading(output, "模块", alias, statement, context);
-                output.push_str(&format!("```yanxu\n公 引「{path}」为 {alias}；\n```\n\n"));
-                output.push_str(&format!("原始模块：{}\n\n", context.render_module(alias)));
             }
         }
         _ => {}

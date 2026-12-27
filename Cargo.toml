@@ -1,6 +1,6 @@
 [package]
 name = "yanxu"
-version = "1.5.0"
+version = "2.0.0-alpha.1"
 edition = "2024"
 rust-version = "1.89"
 description = "言序：以 Rust 编写的文言风格解释型编程语言"
@@ -43,7 +43,6 @@ include = [
 members = [
     "crates/yanxu-package",
     "crates/yanxu-native-sdk",
-    "examples/native-extension-rust",
     "examples/native-extension-v2-rust",
 ]
 resolver = "3"
@@ -56,10 +55,16 @@ crate-type = ["rlib", "cdylib"]
 [[bin]]
 name = "yanxu"
 path = "src/main.rs"
+required-features = ["full-toolchain"]
 
 [[bin]]
 name = "yanxu-runtime"
 path = "src/runtime_main.rs"
+
+[features]
+default = ["full-toolchain"]
+full-toolchain = ["gui-bundle", "dep:spdx", "dep:rustyline"]
+gui-bundle = ["dep:image", "dep:editpe"]
 
 [profile.release]
 lto = "thin"
@@ -72,25 +77,25 @@ flate2 = "1"
 getrandom = "0.2"
 hmac = "0.12"
 httpdate = "1"
-image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "ico"] }
-editpe = "0.2.3"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "ico"], optional = true }
+editpe = { version = "0.2.3", optional = true }
 regex = "1"
 semver = "1.0"
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = { version = "1.0", features = ["float_roundtrip"] }
 sha2 = "0.10"
-spdx = "0.13.4"
+spdx = { version = "0.13.4", optional = true }
 toml = "0.8"
 tar = "0.4"
 url = "2"
-yanxu-package = { path = "crates/yanxu-package", version = "1.5.0" }
+yanxu-package = { path = "crates/yanxu-package", version = "2.0.0-alpha.1" }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 goblin = "0.10.7"
 libloading = "0.8"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = { version = "1", features = ["std"] }
-rustyline = "18.0.1"
+rustyline = { version = "18.0.1", optional = true }
 ureq = { version = "3.3", default-features = false, features = ["rustls"] }
 
 [target.'cfg(windows)'.dependencies]

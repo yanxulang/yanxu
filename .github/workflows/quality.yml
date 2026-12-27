@@ -50,7 +50,7 @@ jobs:
               | jq -e '[.packages[] | select(.source == null and ((.license // "") | length == 0))] | length == 0' >/dev/null
           done
           cargo metadata --locked --format-version 1 --no-deps > "$RUNNER_TEMP/cargo-metadata.json"
-          jq -e '[.packages[] | select(.name | startswith("yanxu-native-"))] | length == 3' "$RUNNER_TEMP/cargo-metadata.json" >/dev/null
+          jq -e '[.packages[] | select(.name | startswith("yanxu-native-"))] | length == 2' "$RUNNER_TEMP/cargo-metadata.json" >/dev/null
       - name: 验证可复现 SBOM
         shell: bash
         run: |
@@ -63,13 +63,13 @@ jobs:
           scripts/generate-sbom.sh "$second/yanxu-$version.cdx.json"
           first_count="$(find "$first" -maxdepth 1 -name '*.cdx.json' -type f | wc -l | tr -d '[:space:]')"
           second_count="$(find "$second" -maxdepth 1 -name '*.cdx.json' -type f | wc -l | tr -d '[:space:]')"
-          if [[ "$first_count" -ne 5 ]]; then
-            printf '第一轮 SBOM 数量错误：期望 5，实际 %s\n' "$first_count" >&2
+          if [[ "$first_count" -ne 4 ]]; then
+            printf '第一轮 SBOM 数量错误：期望 4，实际 %s\n' "$first_count" >&2
             find "$first" -maxdepth 1 -type f -print >&2
             exit 1
           fi
-          if [[ "$second_count" -ne 5 ]]; then
-            printf '第二轮 SBOM 数量错误：期望 5，实际 %s\n' "$second_count" >&2
+          if [[ "$second_count" -ne 4 ]]; then
+            printf '第二轮 SBOM 数量错误：期望 4，实际 %s\n' "$second_count" >&2
             find "$second" -maxdepth 1 -type f -print >&2
             exit 1
           fi
@@ -129,6 +129,8 @@ jobs:
         run: cargo fmt --all -- --check
       - name: 运行测试
         run: cargo test --workspace --all-targets --locked
+      - name: 检查精简运行时构建
+        run: cargo clippy --locked --no-default-features --bin yanxu-runtime -- -D warnings
       - name: 运行 Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
@@ -196,9 +198,7 @@ jobs:
         run: "cargo test -p yanxu --locked --lib application::tests::"
       - name: 原生 ABI 异常释放与真实动态库
         run: |
-          cargo test -p yanxu --locked --lib native_abi::tests::
           cargo test -p yanxu --locked --lib native_abi_v2::tests::
-          cargo test -p yanxu --locked --test native_extension -- --test-threads=1
           cargo test -p yanxu --locked --test native_extension_v2 -- --test-threads=1
       - name: Bundle 摘要、越界路径与源码删除回归
         run: "cargo test -p yanxu --locked --lib gui_bundle::tests::"
@@ -266,7 +266,7 @@ jobs:
           set -euo pipefail
           cd "$RUNNER_TEMP"
           "$GITHUB_WORKSPACE/target/debug/yanxu" 兼容 "$GITHUB_WORKSPACE/compat" --json > compatibility.json
-          jq -e '.schema_version == 1 and (.cases | length) >= 12 and ([.cases[].passed] | all)' compatibility.json >/dev/null
+          jq -e '.schema_version == 2 and (.cases | length) >= 12 and ([.cases[].passed] | all)' compatibility.json >/dev/null
       - name: 校验标准库机器清单
         shell: bash
         run: |
@@ -288,7 +288,7 @@ jobs:
           package_version="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "yanxu-package") | .version')"
           expected_sha="$(git rev-parse HEAD)"
           target/debug/yanxu version --json > "$RUNNER_TEMP/version.json"
-          jq -e --arg version "$version" --arg sha "$expected_sha" '.schema_version == 2 and .version == $version and .commit_sha == $sha and (.build_target | length) > 0 and (.build_mode == "debug") and (.manifest_formats | index(2)) and (.lock_formats | index(2)) and (.yxb_formats | index(1)) and (.native_abi | index(1)) and (.native_abi | index(2))' "$RUNNER_TEMP/version.json" >/dev/null
+          jq -e --arg version "$version" --arg sha "$expected_sha" '.schema_version == 2 and .version == $version and .commit_sha == $sha and (.build_target | length) > 0 and (.build_mode == "debug") and (.manifest_formats | index(2)) and (.lock_formats | index(2)) and (.yxb_formats | index(1)) and (.native_abi | index(2))' "$RUNNER_TEMP/version.json" >/dev/null
           test "$version" = "$package_version"
           target/debug/yanxu package protocol '{"protocol_version":1,"operation":"handshake"}' > "$RUNNER_TEMP/engineering.json"
           jq -e --arg version "$version" --arg sha "$expected_sha" '.ok and .result.yanxu_version == $version and .result.build.commit_sha == $sha and (.result.operations | index("vendor")) and (.result.operations | index("bundle")) and (.result.native_abi | index(2))' "$RUNNER_TEMP/engineering.json" >/dev/null

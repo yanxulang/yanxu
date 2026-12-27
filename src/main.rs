@@ -14,9 +14,9 @@ use std::process::ExitCode;
 use std::rc::Rc;
 use std::time::Duration;
 use yanxu::ast::StmtKind;
-use yanxu::interpreter::{DebugHook, DebugSnapshot, Interpreter};
+use yanxu::debugger::{DebugHook, DebugSnapshot};
 use yanxu::vm::Vm;
-use yanxu::{parse, parse_named, repl, run_file_with};
+use yanxu::{parse, parse_named, repl};
 
 fn main() -> ExitCode {
     let mut args: Vec<String> = env::args().skip(1).collect();
@@ -249,7 +249,7 @@ fn extract_global_flags(args: &mut Vec<String>) -> Result<(), String> {
         }
         if args[index] == "--engine" || args[index] == "--引擎" {
             let Some(raw) = args.get(index + 1) else {
-                return Err("--engine 需要参数（vm 或 interpreter）".into());
+                return Err("--engine 需要参数（vm）".into());
             };
             let engine = cli_package::parse_engine_mode(raw)?;
             args.drain(index..index + 2);
@@ -275,35 +275,15 @@ fn run_file(path: &str, arguments: &[String]) -> ExitCode {
         Ok(budget) => budget,
         Err(message) => return fail(message),
     };
-    match engine {
-        EngineMode::Vm => {
-            let mut vm = Vm::new();
-            if let Some(budget) = budget {
-                vm.set_budget(budget);
-            }
-            vm.set_arguments(arguments.to_vec());
-            match run_file_vm(&mut vm, path) {
-                Ok(code) => code,
-                Err(error) => fail(error),
-            }
-        }
-        EngineMode::Interpreter => {
-            let mut interpreter = Interpreter::new();
-            if let Some(budget) = budget {
-                interpreter.set_budget(budget);
-            }
-            interpreter.set_arguments(arguments.to_vec());
-            match run_file_with(&mut interpreter, path) {
-                Ok(_) => ExitCode::SUCCESS,
-                Err(error) => {
-                    if let Some(code) = error.process_exit_code() {
-                        ExitCode::from((code & 0xff) as u8)
-                    } else {
-                        fail(error.to_string())
-                    }
-                }
-            }
-        }
+    let EngineMode::Vm = engine;
+    let mut vm = Vm::new();
+    if let Some(budget) = budget {
+        vm.set_budget(budget);
+    }
+    vm.set_arguments(arguments.to_vec());
+    match run_file_vm(&mut vm, path) {
+        Ok(code) => code,
+        Err(error) => fail(error),
     }
 }
 
@@ -715,42 +695,24 @@ fn debug_file(path: &str) -> ExitCode {
         Ok(budget) => budget,
         Err(message) => return fail(message),
     };
-    match engine {
-        EngineMode::Vm => {
-            let mut vm = Vm::new();
-            if let Some(budget) = budget {
-                vm.set_budget(budget);
-            }
-            let events = Rc::new(RefCell::new(Vec::new()));
-            vm.set_debug_hook(Box::new(VmTraceHook {
-                events: events.clone(),
-            }));
-            let result = run_file_vm(&mut vm, path);
-            vm.clear_debug_hook();
-            eprintln!("—— 执行踪迹 ——");
-            for event in events.borrow().iter() {
-                eprintln!("{event}");
-            }
-            match result {
-                Ok(_) => ExitCode::SUCCESS,
-                Err(error) => fail(error),
-            }
-        }
-        EngineMode::Interpreter => {
-            let mut interpreter = Interpreter::debug();
-            if let Some(budget) = budget {
-                interpreter.set_budget(budget);
-            }
-            let result = run_file_with(&mut interpreter, path);
-            eprintln!("—— 执行踪迹 ——");
-            for event in interpreter.trace() {
-                eprintln!("{event}");
-            }
-            match result {
-                Ok(_) => ExitCode::SUCCESS,
-                Err(error) => fail(error.to_string()),
-            }
-        }
+    let EngineMode::Vm = engine;
+    let mut vm = Vm::new();
+    if let Some(budget) = budget {
+        vm.set_budget(budget);
+    }
+    let events = Rc::new(RefCell::new(Vec::new()));
+    vm.set_debug_hook(Box::new(VmTraceHook {
+        events: events.clone(),
+    }));
+    let result = run_file_vm(&mut vm, path);
+    vm.clear_debug_hook();
+    eprintln!("—— 执行踪迹 ——");
+    for event in events.borrow().iter() {
+        eprintln!("{event}");
+    }
+    match result {
+        Ok(_) => ExitCode::SUCCESS,
+        Err(error) => fail(error),
     }
 }
 
@@ -764,14 +726,10 @@ fn benchmark(iterations: usize) -> ExitCode {
                 report.compile_time.as_secs_f64() * 1_000.0
             );
             println!(
-                "树解释器：{:.3} ms",
-                report.interpreter_time.as_secs_f64() * 1_000.0
+                "字节码 VM：{:.3} ms（每轮 {:.3} ms）",
+                report.vm_time.as_secs_f64() * 1_000.0,
+                report.vm_per_iteration_ms()
             );
-            println!(
-                "字节码 VM：{:.3} ms",
-                report.vm_time.as_secs_f64() * 1_000.0
-            );
-            println!("VM 相对倍数：{:.2}x", report.vm_speed_ratio());
             println!("校验输出：{:?}", report.output);
             ExitCode::SUCCESS
         }
@@ -942,62 +900,34 @@ fn module_manifest_error(error: yanxu::package::ManifestError) -> String {
     }
 }
 
-enum ReplSession {
-    Vm(Box<Vm>),
-    Interpreter(Box<Interpreter>),
+struct ReplSession {
+    vm: Box<Vm>,
 }
 
 impl ReplSession {
     fn new(engine: EngineMode, budget: Option<yanxu::budget::ExecutionBudget>) -> Self {
-        match engine {
-            EngineMode::Vm => {
-                let mut vm = Vm::new();
-                if let Some(budget) = budget {
-                    vm.set_budget(budget);
-                }
-                Self::Vm(Box::new(vm))
-            }
-            EngineMode::Interpreter => {
-                let mut interpreter = Interpreter::new();
-                if let Some(budget) = budget {
-                    interpreter.set_budget(budget);
-                }
-                Self::Interpreter(Box::new(interpreter))
-            }
+        let EngineMode::Vm = engine;
+        let mut vm = Vm::new();
+        if let Some(budget) = budget {
+            vm.set_budget(budget);
         }
+        Self { vm: Box::new(vm) }
     }
 
     fn reset(&mut self, budget: Option<yanxu::budget::ExecutionBudget>) {
-        let engine = match self {
-            Self::Vm(_) => EngineMode::Vm,
-            Self::Interpreter(_) => EngineMode::Interpreter,
-        };
-        *self = Self::new(engine, budget);
+        *self = Self::new(EngineMode::Vm, budget);
     }
 
     fn execute(&mut self, statements: &[yanxu::ast::Stmt]) -> Result<String, String> {
-        match self {
-            Self::Vm(vm) => {
-                let chunk =
-                    yanxu::bytecode::compile(statements).map_err(|error| error.to_string())?;
-                vm.execute(&chunk)
-                    .map(|value| value.to_string())
-                    .map_err(|error| error.to_string())
-            }
-            Self::Interpreter(interpreter) => interpreter
-                .execute(statements)
-                .map(|value| value.to_string())
-                .map_err(|error| error.to_string()),
-        }
+        let chunk = yanxu::bytecode::compile(statements).map_err(|error| error.to_string())?;
+        self.vm
+            .execute(&chunk)
+            .map(|value| value.to_string())
+            .map_err(|error| error.to_string())
     }
 
     fn load_file(&mut self, path: &str) -> Result<(), String> {
-        match self {
-            Self::Vm(vm) => run_file_vm(vm, path).map(|_| ()),
-            Self::Interpreter(interpreter) => run_file_with(interpreter, path)
-                .map(|_| ())
-                .map_err(|error| error.to_string()),
-        }
+        run_file_vm(&mut self.vm, path).map(|_| ())
     }
 }
 
@@ -1140,24 +1070,24 @@ fn help() {
   yanxu 格 [--写|--检查] <文卷或目录...>  格式化或检查多个文卷与目录
   yanxu 试 [目录] [--筛 词] [--并发 N] [--超时 ms] [--json]
                          以字节码 VM 运行 .yx 规格测试
-  yanxu 兼容 [目录] [--json]  对照树解释器与 VM 的版本语料
+  yanxu 兼容 [目录] [--json]  验证兼容语料与字节码序列化回环一致性
   yanxu 迁 [--检查|--差异|--写] <文卷>  检查或应用弃用迁移
   yanxu 版本 --json       显示版本、构建、格式、ABI 与权限能力
   yanxu 标准库 [--json]   显示版本化标准库 API 清单
-  yanxu 原生 --json       显示原生扩展 ABI v1/v2 能力
+  yanxu 原生 --json       显示原生扩展 ABI v2 能力
   yanxu 包 [路径]          显示包清单
   yanxu 包 运行 [路径] [-- 参数...]  按清单权限以字节码 VM 运行包入口
   yanxu 包 锁 [--离线] [路径]  生成或验证锁文件
   yanxu 包 协议 '<JSON>'   言包使用的版本化工程协议
   yanxu 文 [--json] <文卷> [输出]  生成公开 API 文档或机器清单
   yanxu 调 <文卷>          以字节码 VM 执行并输出踪迹
-  yanxu 调试服务          启动 DAP 调试适配器（默认字节码 VM）
-  yanxu 基准 [轮数]       比较树解释器与 VM
+  yanxu 调试服务          启动 DAP 调试适配器（字节码 VM）
+  yanxu 基准 [轮数]       测量字节码 VM 基准耗时
   yanxu 语言服务          启动 LSP stdio 服务
 
 全局旗标：
   --max-steps <N>（或环境变量 YANXU_MAX_STEPS）设置单次执行/单个事件回调的步数预算，默认 1000000。
-  --engine <vm|interpreter>（或环境变量 YANXU_ENGINE）选择执行引擎，默认 vm；可临时回退到 legacy 树解释器。
+  --engine <vm>（或环境变量 YANXU_ENGINE）显式指定字节码 VM（言序 2.0 已移除旧树解释器）。
 程序参数通过 `--` 与言序命令分隔，并由 `标准:环境.参数（）` 读取。
 不带参数时进入带历史与补全的多行 REPL（默认字节码 VM）。"#
     );

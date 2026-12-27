@@ -21,6 +21,7 @@ pub const BYTECODE_FORMAT_VERSION: u32 = 2;
 const BYTECODE_FORMAT_UNSUPPORTED_CODE: &str = "BYTECODE_FORMAT_UNSUPPORTED";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum Constant {
     Number(f64),
     String(String),
@@ -74,6 +75,7 @@ pub struct ProtocolPrototype {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum Instruction {
     Constant(usize),
     Load(String),
@@ -400,12 +402,11 @@ pub fn compile_with_module_id(
         if statement.public {
             match &statement.kind {
                 StmtKind::Import { alias, .. } => {
-                    if let Some((_, members)) = statement.import_members() {
-                        for member in members {
-                            compiler.chunk.exports.push(member.alias);
-                        }
-                    } else {
-                        compiler.chunk.exports.push(alias.clone());
+                    compiler.chunk.exports.push(alias.clone());
+                }
+                StmtKind::ImportMembers { members, .. } => {
+                    for member in members {
+                        compiler.chunk.exports.push(member.alias.clone());
                     }
                 }
                 _ => {
@@ -681,35 +682,37 @@ impl Compiler {
                 self.emit(Instruction::DefineProtocol(index), statement.span.clone());
             }
             StmtKind::Import { path, alias } => {
-                if let Some((_, members)) = statement.import_members() {
-                    let module_alias = format!("<引模块#{}>", self.import_counter);
-                    self.import_counter += 1;
+                self.emit(
+                    Instruction::Import {
+                        path: path.clone(),
+                        alias: alias.clone(),
+                    },
+                    statement.span.clone(),
+                );
+            }
+            StmtKind::ImportMembers { path, members } => {
+                let module_alias = format!("<引模块#{}>", self.import_counter);
+                self.import_counter += 1;
+                self.emit(
+                    Instruction::Import {
+                        path: path.clone(),
+                        alias: module_alias.clone(),
+                    },
+                    statement.span.clone(),
+                );
+                for member in members {
+                    self.emit(Instruction::Load(module_alias.clone()), member.span.clone());
                     self.emit(
-                        Instruction::Import {
-                            path: path.clone(),
-                            alias: module_alias.clone(),
-                        },
-                        statement.span.clone(),
+                        Instruction::GetProperty(member.name.clone()),
+                        member.span.clone(),
                     );
-                    for member in members {
-                        self.emit(Instruction::Load(module_alias.clone()), member.span.clone());
-                        self.emit(Instruction::GetProperty(member.name), member.span.clone());
-                        self.emit(
-                            Instruction::Define {
-                                name: member.alias,
-                                mutable: false,
-                                type_ref: None,
-                            },
-                            member.span,
-                        );
-                    }
-                } else {
                     self.emit(
-                        Instruction::Import {
-                            path: path.clone(),
-                            alias: alias.clone(),
+                        Instruction::Define {
+                            name: member.alias.clone(),
+                            mutable: false,
+                            type_ref: None,
                         },
-                        statement.span.clone(),
+                        member.span.clone(),
                     );
                 }
             }

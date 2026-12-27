@@ -5,9 +5,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::OnceLock;
 use yanxu::budget::ExecutionBudget;
-use yanxu::interpreter::Interpreter;
+use yanxu::parse_named;
 use yanxu::vm::Vm;
-use yanxu::{parse_named, run_file_with};
 
 fn fail(message: impl AsRef<str>) -> ExitCode {
     eprintln!("{}", message.as_ref());
@@ -17,7 +16,6 @@ fn fail(message: impl AsRef<str>) -> ExitCode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EngineMode {
     Vm,
-    Interpreter,
 }
 
 static MAX_STEPS_OVERRIDE: OnceLock<u64> = OnceLock::new();
@@ -35,9 +33,11 @@ pub(crate) fn parse_engine_mode(raw: &str) -> Result<EngineMode, String> {
     let trimmed = raw.trim();
     match trimmed.to_ascii_lowercase().as_str() {
         "vm" | "bytecode" | "虚拟机" | "字节码" => Ok(EngineMode::Vm),
-        "interpreter" | "tree" | "解释器" | "树解释器" => Ok(EngineMode::Interpreter),
+        "interpreter" | "tree" | "解释器" | "树解释器" => {
+            Err("言序 2.0 已移除旧树解释器，仅支持字节码虚拟机（vm）".into())
+        }
         _ => Err(format!(
-            "不支持的执行引擎“{trimmed}”；请使用 vm（默认）或 interpreter"
+            "不支持的执行引擎“{trimmed}”；言序 2.0 仅支持字节码虚拟机（vm）"
         )),
     }
 }
@@ -222,35 +222,15 @@ pub(crate) fn package_run(path: &str, arguments: &[String]) -> ExitCode {
         Ok(None) => manifest_max_steps.map(budget_for_max_steps),
         Err(message) => return fail(message),
     };
-    match engine {
-        EngineMode::Vm => {
-            let mut vm = Vm::with_permissions(manifest.permissions);
-            if let Some(budget) = effective_budget {
-                vm.set_budget(budget);
-            }
-            vm.set_arguments(arguments.to_vec());
-            match run_file_vm(&mut vm, entry) {
-                Ok(code) => code,
-                Err(error) => fail(error),
-            }
-        }
-        EngineMode::Interpreter => {
-            let mut interpreter = Interpreter::with_permissions(manifest.permissions);
-            if let Some(budget) = effective_budget {
-                interpreter.set_budget(budget);
-            }
-            interpreter.set_arguments(arguments.to_vec());
-            match run_file_with(&mut interpreter, entry) {
-                Ok(_) => ExitCode::SUCCESS,
-                Err(error) => {
-                    if let Some(code) = error.process_exit_code() {
-                        ExitCode::from((code & 0xff) as u8)
-                    } else {
-                        fail(error.to_string())
-                    }
-                }
-            }
-        }
+    let EngineMode::Vm = engine;
+    let mut vm = Vm::with_permissions(manifest.permissions);
+    if let Some(budget) = effective_budget {
+        vm.set_budget(budget);
+    }
+    vm.set_arguments(arguments.to_vec());
+    match run_file_vm(&mut vm, entry) {
+        Ok(code) => code,
+        Err(error) => fail(error),
     }
 }
 

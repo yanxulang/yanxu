@@ -1,11 +1,9 @@
-//! 树解释器与字节码 VM 的可重复微基准。
+//! 字节码虚拟机的可重复微基准。
 //!
-//! 这里只比较同一份已解析程序的执行阶段；解析与编译耗时另行报告，避免把
-//! 一次性前端成本混入运行时对比。该入口主要用于版本回归观察，不把易波动的
-//! 绝对时间写成测试断言。
+//! 解析、编译与字节码 VM 执行阶段分开计时，避免把一次性前端成本混入运行时
+//! 观察。该入口主要用于版本回归观察，不把易波动的绝对时间写成测试断言。
 
 use crate::bytecode;
-use crate::interpreter::Interpreter;
 use crate::vm::Vm;
 use std::hint::black_box;
 use std::time::{Duration, Instant};
@@ -28,19 +26,13 @@ pub struct BenchmarkReport {
     pub iterations: usize,
     pub parse_time: Duration,
     pub compile_time: Duration,
-    pub interpreter_time: Duration,
     pub vm_time: Duration,
     pub output: Vec<String>,
 }
 
 impl BenchmarkReport {
-    pub fn vm_speed_ratio(&self) -> f64 {
-        let denominator = self.vm_time.as_secs_f64();
-        if denominator == 0.0 {
-            f64::INFINITY
-        } else {
-            self.interpreter_time.as_secs_f64() / denominator
-        }
+    pub fn vm_per_iteration_ms(&self) -> f64 {
+        (self.vm_time.as_secs_f64() * 1_000.0) / (self.iterations.max(1) as f64)
     }
 }
 
@@ -58,19 +50,6 @@ pub fn compare(iterations: usize) -> Result<BenchmarkReport, String> {
     let compile_time = started.elapsed();
 
     let started = Instant::now();
-    let mut tree_output = Vec::new();
-    for _ in 0..iterations {
-        let mut interpreter = Interpreter::silent();
-        black_box(
-            interpreter
-                .execute(black_box(&statements))
-                .map_err(|error| error.to_string())?,
-        );
-        tree_output = interpreter.take_output();
-    }
-    let interpreter_time = started.elapsed();
-
-    let started = Instant::now();
     let mut vm_output = Vec::new();
     for _ in 0..iterations {
         let mut vm = Vm::silent();
@@ -82,18 +61,12 @@ pub fn compare(iterations: usize) -> Result<BenchmarkReport, String> {
     }
     let vm_time = started.elapsed();
 
-    if tree_output != vm_output {
-        return Err(format!(
-            "基准程序语义不一致：树解释器 {tree_output:?}，VM {vm_output:?}"
-        ));
-    }
     Ok(BenchmarkReport {
         iterations,
         parse_time,
         compile_time,
-        interpreter_time,
         vm_time,
-        output: tree_output,
+        output: vm_output,
     })
 }
 
@@ -102,9 +75,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn benchmark_compares_equal_program_results() {
+    fn benchmark_runs_vm_consistently() {
         let report = compare(1).unwrap();
         assert_eq!(report.output, ["8064000"]);
-        assert!(report.vm_speed_ratio().is_finite());
+        assert!(report.vm_per_iteration_ms().is_finite());
     }
 }

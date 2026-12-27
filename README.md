@@ -4,7 +4,7 @@
 [![Release](https://img.shields.io/github/v/release/YanXuLang/yanxu?include_prereleases)](https://github.com/YanXuLang/yanxu/releases)
 [![License](https://img.shields.io/badge/license-MIT-c43b2f)](LICENSE)
 
-言序是一门面向现代软件工程的中文编程语言。它使用中文关键字、标识符与诊断信息，同时提供静态检查、模块与包、结构化错误、字节码虚拟机、自包含应用和可嵌入运行时。1.5.0 在严格保持 1.x 向后兼容的前提下，补齐真正的并发与生产级基础设施：字节码 VM 引入零忙等协作纤程调度与 OS 后台并发 I/O（支撑 `并候` 与 `标准:任务.竞候` 真正并行）、原生 TLS 1.3 服务端监听（`标准:套接字.TLS监听`）与 OS 级就绪轮询、流式文件与大文件流式 HTTP 下载、安全原生扩展 SDK `yanxu-native-sdk` 与完整 WASM/WASI JSON 桥接，并新增 `标准:位运算`、`标准:整64`、`标准:任务` 与长链式表达式解析，全面支撑 `yanbao 1.0` 正式稳定版与真实工程开发。
+言序是一门面向现代软件工程的中文编程语言。它使用中文关键字、标识符与诊断信息，同时提供静态检查、模块与包、结构化错误、字节码虚拟机、自包含应用和可嵌入运行时。当前 `main` 分支已进入演进式 V2 周期 **`2.0.0-alpha.1`**（稳定生产版本请使用 `release/1.5-lts` / **`v1.5.0 LTS`**）：在保留 1.5.0 成熟的字节码 VM、协作纤程调度、原生 TLS 1.3、`yanxu-native-sdk` 与完整工具链的前提下，完成单 VM + 原生 ABI v2 收敛、AST `#[non_exhaustive]` 与一等 `ImportMembers` 节点、包核心模块化与精简独立运行时，为 V2 现代语法与类型系统奠基（详见 [`proposals/YXP-0001-evolutionary-v2.md`](proposals/YXP-0001-evolutionary-v2.md)）。
 
 - [官方网站](https://yanxu.dev/)
 - [语言文档](https://docs.yanxu.dev/)

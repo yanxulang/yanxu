@@ -1,6 +1,7 @@
 use crate::source::Span;
 
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum TokenKind {
     LeftParen,
     RightParen,

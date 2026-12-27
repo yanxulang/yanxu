@@ -58,12 +58,13 @@ impl LintAnalyzer {
     fn check_duplicate_imports(&mut self, statements: &[Stmt]) {
         let mut seen = HashSet::new();
         for statement in statements {
-            if let StmtKind::Import { path, .. } = &statement.kind
-                && !seen.insert((
-                    path.clone(),
-                    statement.public,
-                    statement.import_members().is_some(),
-                ))
+            let import_key = match &statement.kind {
+                StmtKind::Import { path, .. } => Some((path, false)),
+                StmtKind::ImportMembers { path, .. } => Some((path, true)),
+                _ => None,
+            };
+            if let Some((path, is_members)) = import_key
+                && !seen.insert((path.clone(), statement.public, is_members))
             {
                 self.warnings.push(LintWarning {
                     code: CODE_DUPLICATE_IMPORT,
@@ -141,7 +142,7 @@ impl LintAnalyzer {
                 self.visit_expr(expr);
             }
             StmtKind::Return(Some(expr)) => self.visit_expr(expr),
-            StmtKind::Return(None) | StmtKind::Import { .. } => {}
+            StmtKind::Return(None) | StmtKind::Import { .. } | StmtKind::ImportMembers { .. } => {}
             StmtKind::If {
                 condition,
                 then_branch,

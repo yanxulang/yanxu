@@ -547,7 +547,7 @@ fn validate_runtime_version(manifest: &Manifest) -> Result<(), ApplicationError>
     if let Some(requirement) = &manifest.minimum_yanxu {
         let version = semver::Version::parse(env!("CARGO_PKG_VERSION"))
             .map_err(|error| application_error(error.to_string()))?;
-        if !requirement.matches(&version) {
+        if !package::runtime_version_satisfies(requirement, &version) {
             return Err(application_error(format!(
                 "包要求言序 {requirement}，当前为 {version}"
             )));
@@ -586,6 +586,7 @@ impl ApplicationCompiler {
             package::read_resolved_module_source_snapshot(resolved).map_err(package_error)?;
         let statements = crate::parse_named(&source, self.display_path(&path))
             .map_err(|error| application_error(error.to_string()))?;
+        #[cfg(feature = "full-toolchain")]
         crate::type_checker::check_in_directory(&statements, path.parent().unwrap_or(&self.root))
             .map_err(|errors| {
             let code = errors

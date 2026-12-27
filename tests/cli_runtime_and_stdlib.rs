@@ -2,7 +2,6 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
-use yanxu::interpreter::Interpreter;
 use yanxu::permissions::PermissionSet;
 use yanxu::vm::Vm;
 
@@ -21,7 +20,7 @@ fn temp_dir(name: &str) -> PathBuf {
 }
 
 #[test]
-fn sort_by_and_text_primitives_match_between_interpreter_and_vm() {
+fn sort_by_and_text_primitives_work_on_vm() {
     let source = r#"
 引「标准:文字」为 文字；
 
@@ -54,15 +53,11 @@ fn sort_by_and_text_primitives_match_between_interpreter_and_vm() {
 言 文字.比较（「z」，「a」）；
 "#;
     let statements = yanxu::parse(source).expect("parse");
-    let mut interpreter = Interpreter::new();
-    interpreter.execute(&statements).expect("interpreter run");
-
     let chunk = yanxu::bytecode::compile(&statements).expect("compile");
     let mut vm = Vm::new();
     vm.execute(&chunk).expect("vm run");
 
     let expected = vec!["甲", "丙", "乙", "真", "假", "2", "空", "-1", "0", "1"];
-    assert_eq!(interpreter.output(), expected);
     assert_eq!(vm.output(), expected);
 }
 
@@ -97,16 +92,8 @@ fn file_snapshot_and_detect_changes_work_and_enforce_permissions() {
 "#
     );
 
-    // Run in interpreter with restricted file root
     let statements = yanxu::parse(&source).unwrap();
     let perms = PermissionSet::sandboxed().allow_file(&watched);
-    let mut interpreter = Interpreter::with_permissions(perms.clone());
-    interpreter.execute(&statements).expect("interpreter watch");
-    assert_eq!(interpreter.output(), vec!["1", "假", "真", "1", "真", "1"]);
-
-    // Recreate initial state and run in VM with identical permissions
-    fs::write(watched.join("a.md"), "hello").unwrap();
-    let _ = fs::remove_file(watched.join("b.md"));
     let chunk = yanxu::bytecode::compile(&statements).unwrap();
     let mut vm = Vm::with_permissions(perms.clone());
     vm.execute(&chunk).expect("vm watch");
@@ -120,10 +107,6 @@ fn file_snapshot_and_detect_changes_work_and_enforce_permissions() {
 "#
     );
     let blocked_stmts = yanxu::parse(&blocked_source).unwrap();
-    let mut blocked_interp = Interpreter::with_permissions(perms.clone());
-    let err = blocked_interp.execute(&blocked_stmts).unwrap_err();
-    assert!(err.to_string().contains("权限"), "unexpected err: {err}");
-
     let blocked_chunk = yanxu::bytecode::compile(&blocked_stmts).unwrap();
     let mut blocked_vm = Vm::with_permissions(perms);
     let vm_err = blocked_vm.execute(&blocked_chunk).unwrap_err();

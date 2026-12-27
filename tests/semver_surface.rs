@@ -800,6 +800,12 @@ fn collect_surface(view: &RepositoryView, baseline: bool) -> Result<Value, Strin
     let cli = view.read("src/main.rs")?;
     let engineering = view.read("src/engineering.rs")?;
     let package = view.read("crates/yanxu-package/src/package.rs")?;
+    let package_model = view
+        .read("crates/yanxu-package/src/package/model.rs")
+        .unwrap_or_else(|_| package.clone());
+    let package_manifest = view
+        .read("crates/yanxu-package/src/package/manifest.rs")
+        .unwrap_or_else(|_| package.clone());
     let application = view.read("src/application.rs")?;
     let bytecode = view.read("src/bytecode.rs")?;
 
@@ -829,22 +835,22 @@ fn collect_surface(view: &RepositoryView, baseline: bool) -> Result<Value, Strin
         "formats": {
             "manifest": {
                 "aliases": call_field_surface(
-                    &package,
+                    &package_manifest,
                     &["table_alias", "string_alias", "array_alias", "integer_alias", "bool_alias"],
                 )?,
                 "public_fields": struct_field_surface(
-                    &package,
+                    &package_model,
                     &["Manifest", "ApplicationConfig", "WindowConfig", "NativeArtifact"],
                 )?,
                 "versions": const_surface(
-                    &package,
+                    &package_model,
                     &["MANIFEST_FORMAT_VERSION", "SUPPORTED_MANIFEST_FORMATS"],
                 )?,
             },
             "lock": {
-                "fields": struct_field_surface(&package, &["LockFile", "LockedPackage"] )?,
+                "fields": struct_field_surface(&package_model, &["LockFile", "LockedPackage"] )?,
                 "versions": const_surface(
-                    &package,
+                    &package_model,
                     &["LOCK_FORMAT_VERSION", "SUPPORTED_LOCK_FORMATS"],
                 )?,
             },
@@ -889,7 +895,6 @@ fn current_runtime_surface() -> Result<Value, String> {
     object.remove("target");
     Ok(json!({
         "native_abi": {
-            "v1": yanxu::native_abi::capabilities(),
             "v2": yanxu::native_abi_v2::capabilities(),
         },
         "engineering_handshake": handshake,

@@ -1,7 +1,6 @@
 //! 稳定的宿主嵌入入口。
 
 use crate::bytecode;
-use crate::interpreter::Interpreter;
 use crate::permissions::PermissionSet;
 use crate::vm::Vm;
 use crate::{parse_named, type_checker};
@@ -11,8 +10,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Backend {
-    Tree,
     Bytecode,
 }
 
@@ -56,13 +55,8 @@ impl Default for EngineConfig {
 pub struct Engine {
     config: EngineConfig,
     host_limits: crate::budget::HostResourceLimits,
-    runtime: Runtime,
+    vm: Box<Vm>,
     type_history: Vec<crate::ast::Stmt>,
-}
-
-enum Runtime {
-    Tree(Box<Interpreter>),
-    Bytecode(Box<Vm>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,6 +69,7 @@ pub struct Execution {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum EngineErrorKind {
     Io,
     Frontend,
@@ -112,40 +107,21 @@ impl EngineError {
 impl Engine {
     pub fn new(config: EngineConfig) -> Self {
         let host_limits = crate::budget::HostResourceLimits::default();
-        let runtime = Self::build_runtime(&config, host_limits);
+        let vm = Self::build_vm(&config, host_limits);
         Self {
             config,
             host_limits,
-            runtime,
+            vm,
             type_history: Vec::new(),
         }
     }
 
-    fn build_runtime(
-        config: &EngineConfig,
-        host_limits: crate::budget::HostResourceLimits,
-    ) -> Runtime {
-        let mut runtime = match config.backend {
-            Backend::Tree => Runtime::Tree(Box::new(Interpreter::silent_with_permissions(
-                config.permissions.clone(),
-            ))),
-            Backend::Bytecode => Runtime::Bytecode(Box::new(Vm::silent_with_permissions(
-                config.permissions.clone(),
-            ))),
-        };
-        match &mut runtime {
-            Runtime::Tree(interpreter) => {
-                interpreter.set_budget(config.budget);
-                interpreter.set_host_resource_limits(host_limits);
-                interpreter.set_arguments(config.arguments.clone());
-            }
-            Runtime::Bytecode(vm) => {
-                vm.set_budget(config.budget);
-                vm.set_host_resource_limits(host_limits);
-                vm.set_arguments(config.arguments.clone());
-            }
-        }
-        runtime
+    fn build_vm(config: &EngineConfig, host_limits: crate::budget::HostResourceLimits) -> Box<Vm> {
+        let mut vm = Box::new(Vm::silent_with_permissions(config.permissions.clone()));
+        vm.set_budget(config.budget);
+        vm.set_host_resource_limits(host_limits);
+        vm.set_arguments(config.arguments.clone());
+        vm
     }
 
     pub fn config(&self) -> &EngineConfig {
@@ -155,15 +131,12 @@ impl Engine {
     #[cfg(test)]
     fn set_host_resource_limits(&mut self, limits: crate::budget::HostResourceLimits) {
         self.host_limits = limits;
-        match &mut self.runtime {
-            Runtime::Tree(interpreter) => interpreter.set_host_resource_limits(limits),
-            Runtime::Bytecode(vm) => vm.set_host_resource_limits(limits),
-        }
+        self.vm.set_host_resource_limits(limits);
     }
 
     /// 清空持久运行时、类型历史、输出与所有尚未释放的宿主资源。
     pub fn reset(&mut self) {
-        self.runtime = Self::build_runtime(&self.config, self.host_limits);
+        self.vm = Self::build_vm(&self.config, self.host_limits);
         self.type_history.clear();
     }
 
@@ -243,32 +216,19 @@ impl Engine {
                 }
             })?;
         }
-        let execution = match &mut self.runtime {
-            Runtime::Tree(interpreter) => interpreter
-                .execute_in_directory(&statements, directory)
-                .map(|value| Execution {
-                    value: value.to_string(),
-                    value_type: value.type_name(),
-                    value_bytes: value.as_bytes().map(<[u8]>::to_vec),
-                    output: interpreter.take_output(),
-                    backend: Backend::Tree,
-                })
-                .map_err(EngineError::tree_runtime),
-            Runtime::Bytecode(vm) => {
-                let chunk = bytecode::compile(&statements).map_err(|error| {
-                    EngineError::new(EngineErrorKind::Compile, error.to_string())
-                })?;
-                vm.execute_in_directory(&chunk, directory)
-                    .map(|value| Execution {
-                        value: value.to_string(),
-                        value_type: value.type_name(),
-                        value_bytes: value.as_bytes().map(<[u8]>::to_vec),
-                        output: vm.take_output(),
-                        backend: Backend::Bytecode,
-                    })
-                    .map_err(EngineError::vm_runtime)
-            }
-        };
+        let chunk = bytecode::compile(&statements)
+            .map_err(|error| EngineError::new(EngineErrorKind::Compile, error.to_string()))?;
+        let execution = self
+            .vm
+            .execute_in_directory(&chunk, directory)
+            .map(|value| Execution {
+                value: value.to_string(),
+                value_type: value.type_name(),
+                value_bytes: value.as_bytes().map(<[u8]>::to_vec),
+                output: self.vm.take_output(),
+                backend: Backend::Bytecode,
+            })
+            .map_err(EngineError::vm_runtime);
         let execution = match execution {
             Ok(execution) => execution,
             Err(error) => {
@@ -306,20 +266,6 @@ impl EngineError {
             Self::coded(EngineErrorKind::Frontend, code, diagnostic)
         } else {
             Self::new(EngineErrorKind::Io, message)
-        }
-    }
-
-    fn tree_runtime(error: crate::interpreter::RuntimeError) -> Self {
-        let code = error.code;
-        let message = error.to_string();
-        if code.starts_with("PACKAGE_") {
-            Self::coded(
-                EngineErrorKind::Runtime,
-                code,
-                message.replacen(&format!("[{code}] "), "", 1),
-            )
-        } else {
-            Self::new(EngineErrorKind::Runtime, message)
         }
     }
 
@@ -368,50 +314,43 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
-    fn persistent_engines_run_both_backends_with_structured_results() {
-        for backend in [Backend::Tree, Backend::Bytecode] {
-            let mut engine = Engine::new(EngineConfig::sandboxed(backend));
-            let first = engine.run("令 值：数 为 2；言 值；").unwrap();
-            assert_eq!(first.output, ["2"]);
-            assert_eq!(first.backend, backend);
-            let second = engine.run("置 值 为 值 加 3；言 值；").unwrap();
-            assert_eq!(second.output, ["5"]);
-        }
+    fn persistent_engine_runs_bytecode_vm_with_structured_results() {
+        let mut engine = Engine::new(EngineConfig::sandboxed(Backend::Bytecode));
+        let first = engine.run("令 值：数 为 2；言 值；").unwrap();
+        assert_eq!(first.output, ["2"]);
+        assert_eq!(first.backend, Backend::Bytecode);
+        let second = engine.run("置 值 为 值 加 3；言 值；").unwrap();
+        assert_eq!(second.output, ["5"]);
     }
 
     #[test]
-    fn embedded_engines_return_binary_values_and_arguments() {
-        for backend in [Backend::Tree, Backend::Bytecode] {
-            let mut config = EngineConfig::sandboxed(backend);
-            config.arguments = vec!["甲".into(), "乙".into()];
-            let mut engine = Engine::new(config);
-            let execution = engine
-                .run("引「标准:环境」为 环境；引「标准:字节」为 字节；言 长度（环境.参数（））；字节.从数列（【0，255，128】）；")
-                .unwrap();
-            assert_eq!(execution.output, ["2"]);
-            assert_eq!(execution.value_type, "字节串");
-            assert_eq!(execution.value_bytes, Some(vec![0, 255, 128]));
-        }
+    fn embedded_engine_returns_binary_values_and_arguments() {
+        let mut config = EngineConfig::sandboxed(Backend::Bytecode);
+        config.arguments = vec!["甲".into(), "乙".into()];
+        let mut engine = Engine::new(config);
+        let execution = engine
+            .run("引「标准:环境」为 环境；引「标准:字节」为 字节；言 长度（环境.参数（））；字节.从数列（【0，255，128】）；")
+            .unwrap();
+        assert_eq!(execution.output, ["2"]);
+        assert_eq!(execution.value_type, "字节串");
+        assert_eq!(execution.value_bytes, Some(vec![0, 255, 128]));
     }
 
     #[test]
-    fn embedded_host_byte_limits_apply_to_both_backends_and_survive_reset() {
-        for backend in [Backend::Tree, Backend::Bytecode] {
-            let mut engine = Engine::new(EngineConfig::sandboxed(backend));
-            engine
-                .set_host_resource_limits(crate::budget::HostResourceLimits::new(5, 5, 4).unwrap());
-            let error = engine
-                .run("引「标准:字节」为 字节；字节.从文字（「123456」）；")
-                .unwrap_err();
-            assert_eq!(error.kind, EngineErrorKind::Runtime);
-            assert!(error.message.contains("BYTES_LIMIT"), "{error}");
-            assert!(error.message.contains("宿主 5 字节上限"), "{error}");
+    fn embedded_host_byte_limits_apply_and_survive_reset() {
+        let mut engine = Engine::new(EngineConfig::sandboxed(Backend::Bytecode));
+        engine.set_host_resource_limits(crate::budget::HostResourceLimits::new(5, 5, 4).unwrap());
+        let error = engine
+            .run("引「标准:字节」为 字节；字节.从文字（「123456」）；")
+            .unwrap_err();
+        assert_eq!(error.kind, EngineErrorKind::Runtime);
+        assert!(error.message.contains("BYTES_LIMIT"), "{error}");
+        assert!(error.message.contains("宿主 5 字节上限"), "{error}");
 
-            let execution = engine
-                .run("引「标准:字节」为 字节；字节.从文字（「12345」）；")
-                .unwrap();
-            assert_eq!(execution.value_bytes, Some(b"12345".to_vec()));
-        }
+        let execution = engine
+            .run("引「标准:字节」为 字节；字节.从文字（「12345」）；")
+            .unwrap();
+        assert_eq!(execution.value_bytes, Some(b"12345".to_vec()));
     }
 
     #[test]
@@ -460,62 +399,56 @@ mod tests {
     }
 
     #[test]
-    fn execution_budgets_are_enforced_by_both_backends() {
-        for backend in [Backend::Tree, Backend::Bytecode] {
-            let mut config = EngineConfig::sandboxed(backend);
-            config.budget = crate::budget::ExecutionBudget::new(20, 32, 2);
-            let mut engine = Engine::new(config);
-            let collection = engine.run("言【1，2，3】；").unwrap_err();
-            assert!(collection.message.contains("max_collection_elements"));
+    fn execution_budgets_are_enforced_by_vm() {
+        let mut config = EngineConfig::sandboxed(Backend::Bytecode);
+        config.budget = crate::budget::ExecutionBudget::new(20, 32, 2);
+        let mut engine = Engine::new(config);
+        let collection = engine.run("言【1，2，3】；").unwrap_err();
+        assert!(collection.message.contains("max_collection_elements"));
 
-            let loop_error = engine
-                .run("令 数值 为 0；当 真 则 置 数值 为 数值 加 1；终")
-                .unwrap_err();
-            assert!(loop_error.message.contains("max_steps"));
+        let loop_error = engine
+            .run("令 数值 为 0；当 真 则 置 数值 为 数值 加 1；终")
+            .unwrap_err();
+        assert!(loop_error.message.contains("max_steps"));
 
-            let mut config = EngineConfig::sandboxed(backend);
-            config.budget = crate::budget::ExecutionBudget::new(10_000, 3, 100);
-            let mut engine = Engine::new(config);
-            let recursion = engine
-                .run("法 深入（值：数）：数 则 归 深入（值 加 1）；终 言 深入（0）；")
-                .unwrap_err();
-            assert!(recursion.message.contains("max_call_depth"));
-        }
+        let mut config = EngineConfig::sandboxed(Backend::Bytecode);
+        config.budget = crate::budget::ExecutionBudget::new(10_000, 3, 100);
+        let mut engine = Engine::new(config);
+        let recursion = engine
+            .run("法 深入（值：数）：数 则 归 深入（值 加 1）；终 言 深入（0）；")
+            .unwrap_err();
+        assert!(recursion.message.contains("max_call_depth"));
     }
 
     #[test]
     fn runtime_failure_resets_persistent_state_and_type_history() {
-        for backend in [Backend::Tree, Backend::Bytecode] {
-            let mut engine = Engine::new(EngineConfig::sandboxed(backend));
-            engine.run("令 值：数 为 2；言 值；").unwrap();
-            let error = engine
-                .run("置 值 为 9；令 零：数 为 0；言 1 除 零；")
-                .unwrap_err();
-            assert_eq!(error.kind, EngineErrorKind::Runtime);
-            assert!(error.message.contains("不可除以零"));
+        let mut engine = Engine::new(EngineConfig::sandboxed(Backend::Bytecode));
+        engine.run("令 值：数 为 2；言 值；").unwrap();
+        let error = engine
+            .run("置 值 为 9；令 零：数 为 0；言 1 除 零；")
+            .unwrap_err();
+        assert_eq!(error.kind, EngineErrorKind::Runtime);
+        assert!(error.message.contains("不可除以零"));
 
-            let missing = engine.run("言 值；").unwrap_err();
-            assert_eq!(missing.kind, EngineErrorKind::Type);
-            assert!(missing.message.contains("值"));
+        let missing = engine.run("言 值；").unwrap_err();
+        assert_eq!(missing.kind, EngineErrorKind::Type);
+        assert!(missing.message.contains("值"));
 
-            let recovered = engine.run("令 值：数 为 4；言 值；").unwrap();
-            assert_eq!(recovered.output, ["4"]);
-        }
+        let recovered = engine.run("令 值：数 为 4；言 值；").unwrap();
+        assert_eq!(recovered.output, ["4"]);
     }
 
     #[test]
     fn outbound_permission_does_not_implicitly_allow_socket_binding() {
         let source = "引「标准:套接字」为 套接字；定 监听器 为 套接字.TCP监听（「127.0.0.1:0」）；套接字.关闭（监听器）；";
-        for backend in [Backend::Tree, Backend::Bytecode] {
-            let mut denied_config = EngineConfig::sandboxed(backend);
-            denied_config.permissions = PermissionSet::sandboxed().allow_network("127.0.0.1");
-            let error = Engine::new(denied_config).run(source).unwrap_err();
-            assert_eq!(error.kind, EngineErrorKind::Runtime);
-            assert!(error.message.contains("TCP监听"));
+        let mut denied_config = EngineConfig::sandboxed(Backend::Bytecode);
+        denied_config.permissions = PermissionSet::sandboxed().allow_network("127.0.0.1");
+        let error = Engine::new(denied_config).run(source).unwrap_err();
+        assert_eq!(error.kind, EngineErrorKind::Runtime);
+        assert!(error.message.contains("TCP监听"));
 
-            let mut allowed_config = EngineConfig::sandboxed(backend);
-            allowed_config.permissions = PermissionSet::sandboxed().allow_tcp_listen("127.0.0.1");
-            Engine::new(allowed_config).run(source).unwrap();
-        }
+        let mut allowed_config = EngineConfig::sandboxed(Backend::Bytecode);
+        allowed_config.permissions = PermissionSet::sandboxed().allow_tcp_listen("127.0.0.1");
+        Engine::new(allowed_config).run(source).unwrap();
     }
 }

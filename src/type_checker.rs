@@ -1055,18 +1055,7 @@ impl Checker {
                     );
                 }
                 StmtKind::Import { alias, .. } => {
-                    if let Some((_, members)) = statement.import_members() {
-                        for member in members {
-                            if let Some(symbol) = self
-                                .module_contexts
-                                .last()
-                                .and_then(|context| context.imported_symbols.get(&member.alias))
-                                .cloned()
-                            {
-                                exports.insert(member.alias, symbol);
-                            }
-                        }
-                    } else if let Some(summary) = self
+                    if let Some(summary) = self
                         .module_contexts
                         .last()
                         .and_then(|context| context.imports.get(alias))
@@ -1079,6 +1068,18 @@ impl Checker {
                                 declaration: statement.span.clone(),
                             },
                         );
+                    }
+                }
+                StmtKind::ImportMembers { members, .. } => {
+                    for member in members {
+                        if let Some(symbol) = self
+                            .module_contexts
+                            .last()
+                            .and_then(|context| context.imported_symbols.get(&member.alias))
+                            .cloned()
+                        {
+                            exports.insert(member.alias.clone(), symbol);
+                        }
                     }
                 }
                 _ => {}
@@ -1226,55 +1227,54 @@ impl Checker {
                     );
                 }
                 StmtKind::Import { alias, .. } => {
-                    if let Some((_, members)) = statement.import_members() {
-                        for member in members {
-                            let Some(symbol) = self
-                                .module_contexts
-                                .last()
-                                .and_then(|context| context.imported_symbols.get(&member.alias))
-                                .cloned()
-                            else {
-                                continue;
-                            };
-                            let imported = match symbol {
-                                ExportedSymbol::Value { binding, .. } => binding,
-                                ExportedSymbol::Class {
-                                    type_id,
-                                    constructor,
-                                    ..
-                                } => Binding {
-                                    ty: TypeSet::named("类"),
-                                    mutable: false,
-                                    function: Some(constructor),
-                                    class_id: Some(type_id),
-                                    declared_ty: None,
-                                    module: None,
-                                },
-                                ExportedSymbol::Protocol { .. } => Binding {
-                                    ty: TypeSet::named("协"),
-                                    mutable: false,
-                                    function: None,
-                                    class_id: None,
-                                    declared_ty: None,
-                                    module: None,
-                                },
-                                ExportedSymbol::Module { summary, .. } => {
-                                    let mut b = binding(TypeSet::named("模块"), false);
-                                    b.module = Some(*summary);
-                                    b
-                                }
-                            };
-                            scope.insert(member.alias, imported);
-                        }
-                    } else {
-                        let module = self
+                    let module = self
+                        .module_contexts
+                        .last()
+                        .and_then(|context| context.imports.get(alias))
+                        .cloned();
+                    let mut imported = binding(TypeSet::named("模块"), false);
+                    imported.module = module;
+                    scope.insert(alias.clone(), imported);
+                }
+                StmtKind::ImportMembers { members, .. } => {
+                    for member in members {
+                        let Some(symbol) = self
                             .module_contexts
                             .last()
-                            .and_then(|context| context.imports.get(alias))
-                            .cloned();
-                        let mut imported = binding(TypeSet::named("模块"), false);
-                        imported.module = module;
-                        scope.insert(alias.clone(), imported);
+                            .and_then(|context| context.imported_symbols.get(&member.alias))
+                            .cloned()
+                        else {
+                            continue;
+                        };
+                        let imported = match symbol {
+                            ExportedSymbol::Value { binding, .. } => binding,
+                            ExportedSymbol::Class {
+                                type_id,
+                                constructor,
+                                ..
+                            } => Binding {
+                                ty: TypeSet::named("类"),
+                                mutable: false,
+                                function: Some(constructor),
+                                class_id: Some(type_id),
+                                declared_ty: None,
+                                module: None,
+                            },
+                            ExportedSymbol::Protocol { .. } => Binding {
+                                ty: TypeSet::named("协"),
+                                mutable: false,
+                                function: None,
+                                class_id: None,
+                                declared_ty: None,
+                                module: None,
+                            },
+                            ExportedSymbol::Module { summary, .. } => {
+                                let mut b = binding(TypeSet::named("模块"), false);
+                                b.module = Some(*summary);
+                                b
+                            }
+                        };
+                        scope.insert(member.alias.clone(), imported);
                     }
                 }
                 StmtKind::Protocol { .. } => {}
@@ -1457,7 +1457,7 @@ impl Checker {
                 self.verify_protocols(&class_id, &protocol_ids, &statement.span);
             }
             StmtKind::Protocol { .. } => {}
-            StmtKind::Import { .. } => {}
+            StmtKind::Import { .. } | StmtKind::ImportMembers { .. } => {}
             StmtKind::Try {
                 try_branch,
                 error_name,

@@ -54,21 +54,18 @@ fn cli_file_package_debug_test_and_engine_override_converge_on_vm() {
         "【1，【<循环引用>】】\n甲\n"
     );
 
-    // 2. `--engine interpreter` 与 `YANXU_ENGINE=interpreter` 回退同样可用
+    // 2. 言序 2.0 已移除旧树解释器，`--engine interpreter` 与 `YANXU_ENGINE=解释器` 应明确报错
     let run_interp_flag = Command::new(yanxu)
         .args(["--engine", "interpreter"])
         .arg(&script)
         .args(["--", "乙"])
         .output()
         .unwrap();
+    assert!(!run_interp_flag.status.success());
     assert!(
-        run_interp_flag.status.success(),
+        String::from_utf8_lossy(&run_interp_flag.stderr).contains("已移除旧树解释器"),
         "{}",
         String::from_utf8_lossy(&run_interp_flag.stderr)
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&run_interp_flag.stdout),
-        "【1，【<循环引用>】】\n乙\n"
     );
 
     let run_interp_env = Command::new(yanxu)
@@ -77,14 +74,11 @@ fn cli_file_package_debug_test_and_engine_override_converge_on_vm() {
         .args(["--", "丙"])
         .output()
         .unwrap();
+    assert!(!run_interp_env.status.success());
     assert!(
-        run_interp_env.status.success(),
+        String::from_utf8_lossy(&run_interp_env.stderr).contains("已移除旧树解释器"),
         "{}",
         String::from_utf8_lossy(&run_interp_env.stderr)
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&run_interp_env.stdout),
-        "【1，【<循环引用>】】\n丙\n"
     );
 
     // 3. 非法引擎名必须被拒绝

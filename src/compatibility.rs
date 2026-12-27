@@ -1,12 +1,11 @@
-//! 跨版本、跨执行器兼容语料运行器。
+//! 跨版本、字节码序列化回环兼容语料运行器。
 
 use crate::bytecode;
-use crate::interpreter::Interpreter;
 use crate::vm::Vm;
 use serde::Serialize;
 use std::path::Path;
 
-pub const COMPATIBILITY_SCHEMA_VERSION: u32 = 1;
+pub const COMPATIBILITY_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RuntimeOutcome {
@@ -21,8 +20,8 @@ pub struct CompatibilityCase {
     pub path: String,
     pub passed: bool,
     pub detail: String,
-    pub tree: RuntimeOutcome,
     pub bytecode: RuntimeOutcome,
+    pub roundtrip: RuntimeOutcome,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -108,8 +107,8 @@ fn run_case(root: &Path, file: crate::package::ResolvedPackageFileSnapshot) -> C
         path: display_path.clone(),
         passed: false,
         detail: detail.clone(),
-        tree: frontend_failure(&detail),
         bytecode: frontend_failure(&detail),
+        roundtrip: frontend_failure(&detail),
     };
     let resolved = match file.open() {
         Ok(resolved) => resolved,
@@ -124,41 +123,48 @@ fn run_case(root: &Path, file: crate::package::ResolvedPackageFileSnapshot) -> C
         Err(error) => return failed(error.to_string()),
     };
     let directory = path.parent().unwrap_or_else(|| Path::new("."));
-    let mut interpreter = Interpreter::silent();
-    let tree_result =
-        interpreter.execute_in_directory_with_opened_roots(&statements, directory, &opened_roots);
-    let tree = RuntimeOutcome {
-        succeeded: tree_result.is_ok(),
-        value: tree_result.as_ref().ok().map(ToString::to_string),
-        output: interpreter.take_output(),
-        error: tree_result.err().map(|error| error.to_string()),
+    let chunk = match bytecode::compile(&statements) {
+        Ok(chunk) => chunk,
+        Err(error) => return failed(error.to_string()),
     };
 
     let mut vm = Vm::silent();
-    let bytecode = match bytecode::compile(&statements) {
-        Ok(chunk) => {
+    let direct_result = vm.execute_in_directory_with_opened_roots(&chunk, directory, &opened_roots);
+    let bytecode = RuntimeOutcome {
+        succeeded: direct_result.is_ok(),
+        value: direct_result.as_ref().ok().map(ToString::to_string),
+        output: vm.take_output(),
+        error: direct_result.err().map(|error| error.to_string()),
+    };
+
+    let roundtrip = match bytecode::serialize(&chunk)
+        .and_then(|bytes| bytecode::deserialize(&bytes))
+    {
+        Ok(reloaded) => {
+            let mut rt_vm = Vm::silent();
             let result =
-                vm.execute_in_directory_with_opened_roots(&chunk, directory, &opened_roots);
+                rt_vm.execute_in_directory_with_opened_roots(&reloaded, directory, &opened_roots);
             RuntimeOutcome {
                 succeeded: result.is_ok(),
                 value: result.as_ref().ok().map(ToString::to_string),
-                output: vm.take_output(),
+                output: rt_vm.take_output(),
                 error: result.err().map(|error| error.to_string()),
             }
         }
         Err(error) => frontend_failure(&error.to_string()),
     };
-    let passed = tree == bytecode;
+
+    let passed = bytecode == roundtrip;
     CompatibilityCase {
         path: display_path,
         passed,
         detail: if passed {
-            "树解释器与字节码 VM 的结果、输出和错误一致".into()
+            "字节码 VM 直接执行与序列化回环执行的结果、输出和错误一致".into()
         } else {
-            "两个执行器的可观察结果不一致".into()
+            "字节码 VM 直接执行与序列化回环结果不一致".into()
         },
-        tree,
         bytecode,
+        roundtrip,
     }
 }
 
@@ -234,16 +240,16 @@ mod tests {
             .find(|case| case.path.ends_with("子目录/用例.yx"))
             .unwrap();
         assert!(case.passed, "{case:#?}");
-        assert_eq!(case.tree.output, ["原根"]);
         assert_eq!(case.bytecode.output, ["原根"]);
+        assert_eq!(case.roundtrip.output, ["原根"]);
         let package_case = report
             .cases
             .iter()
             .find(|case| case.path.ends_with("子目录/包用例.yx"))
             .unwrap();
-        assert!(!package_case.tree.succeeded, "{package_case:#?}");
         assert!(!package_case.bytecode.succeeded, "{package_case:#?}");
-        for outcome in [&package_case.tree, &package_case.bytecode] {
+        assert!(!package_case.roundtrip.succeeded, "{package_case:#?}");
+        for outcome in [&package_case.bytecode, &package_case.roundtrip] {
             let error = outcome.error.as_deref().unwrap_or_default();
             assert!(
                 error.contains("工具包根在目录发现后被替换") || error.contains("未找到 言序.toml"),

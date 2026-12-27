@@ -140,10 +140,12 @@ impl ResourceMeter {
         self.host_limits
     }
 
+    #[cfg(feature = "full-toolchain")]
     pub(crate) fn set_host_limits(&mut self, host_limits: HostResourceLimits) {
         self.host_limits = host_limits;
     }
 
+    #[cfg(feature = "full-toolchain")]
     pub(crate) fn set_time_limit(&mut self, limit: Option<Duration>) {
         self.time_limit = limit;
         self.time_started = limit.map(|_| Instant::now());

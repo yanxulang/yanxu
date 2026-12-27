@@ -706,21 +706,31 @@ impl Formatter {
                 }
                 self.output.push_str("引「");
                 self.output.push_str(&escape(path));
-                if let Some((_, members)) = statement.import_members() {
-                    self.output.push_str("」取 ");
-                    for (index, member) in members.iter().enumerate() {
-                        if index > 0 {
-                            self.output.push('，');
-                        }
-                        self.output.push_str(&member.name);
-                        if member.alias != member.name {
-                            self.output.push_str(" 为 ");
-                            self.output.push_str(&member.alias);
-                        }
+                self.output.push_str("」为 ");
+                self.output.push_str(alias);
+                self.output.push('；');
+                self.hoist_comments_before(stmt_end);
+                self.emit_trailing_inline_comment_at(stmt_end);
+                self.output.push('\n');
+                self.finish_with_hoisted(before_len, depth, hoist_mark);
+            }
+            StmtKind::ImportMembers { path, members } => {
+                self.indent(depth);
+                if statement.public {
+                    self.output.push_str("公 ");
+                }
+                self.output.push_str("引「");
+                self.output.push_str(&escape(path));
+                self.output.push_str("」取 ");
+                for (index, member) in members.iter().enumerate() {
+                    if index > 0 {
+                        self.output.push('，');
                     }
-                } else {
-                    self.output.push_str("」为 ");
-                    self.output.push_str(alias);
+                    self.output.push_str(&member.name);
+                    if member.alias != member.name {
+                        self.output.push_str(" 为 ");
+                        self.output.push_str(&member.alias);
+                    }
                 }
                 self.output.push('；');
                 self.hoist_comments_before(stmt_end);

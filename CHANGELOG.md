@@ -1,5 +1,15 @@
 # 变更记录
 
+## 2.0.0-alpha.1
+
+### 演进式 V2 架构清理与单引擎收敛（YXP-0001 · M7）
+
+- **单字节码虚拟机收敛**：正式移除 7,449 行旧树解释器（`src/interpreter.rs`）、`embed::Backend::Tree`、`--engine interpreter` 与 DAP 旧解释器后端；`yanxu::run`、`yanxu::run_file`、`yanxu::embed::Engine`、REPL、DAP 与 `yanxu 兼容`（升级为字节码直行 vs 序列化回环一致性校验，报告格式 `2`）全面统一至唯一字节码 VM。
+- **原生扩展统一 ABI v2**：移除旧 JSON 传输的原生扩展 ABI v1（`src/native_abi.rs`、`examples/native-extension-rust` 与 `include/yanxu_native.h` v1 声明）；安全暂存装载器内聚至 `src/native_abi_v2.rs`，清单与能力握手统一为 ABI v2。
+- **可扩展 AST / IR 契约**：为 `TokenKind`、`TypeKind`、`Literal`、`ExprKind`、`StmtKind`、`Constant`、`Instruction`、`VmValue`、`YanxuError`、`DiagnosticCategory`、`DiagnosticSeverity`、`SymbolKind`、`TypeDeclarationKind`、`RuntimeType`、`Backend`、`EngineErrorKind` 标注 `#[non_exhaustive]`；新增一等 `StmtKind::ImportMembers { path, members }` 节点，彻底消除此前通过 `\u{0000}` 控制字符走私按成员导入的 hack。
+- **包核心与工具链现代工程治理**：提交正式架构提案 `proposals/YXP-0001-evolutionary-v2.md`；支持预发布工具链（如 `2.0.0-alpha.1`）在严格遵守同主次版本约束的前提下兼容跨主版本下界（如 `>=1.1.5`）；将 16,820 行 `crates/yanxu-package/src/package.rs` 拆分为 10 个核心子模块与 4 个测试子模块（单文件均 ≤ 1,917 行）；新增 `full-toolchain` / `gui-bundle` Cargo features，使 `yanxu-runtime`（`--no-default-features`）剥离 `image`/`editpe`/`spdx`/`rustyline` 及全部开发期模块，Linux x64 Release 实测降至 8.03 MiB（较完整工具链缩减 35.1%）。
+- **1.5 LTS 隔离保护**：稳定生产用户仍由 `release/1.5-lts` 与 `v1.5.0`（`Latest`）承接；`2.0.0-alpha.*` 预发布永不覆盖 `Latest` 标签。
+
 ## 1.5.0
 
 ### 真正的并发纤程调度与零忙等 I/O

@@ -10,6 +10,7 @@ use crate::token::{Token, TokenKind};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SymbolKind {
     Module,
     Class,
@@ -384,34 +385,33 @@ impl Builder<'_> {
                     self.statements(methods, Scope::document(), depth + 1, Some(name), true);
                 }
                 StmtKind::Import { alias, path } => {
-                    if let Some((_, members)) = statement.import_members() {
-                        for member in members {
-                            let detail = if member.alias == member.name {
-                                format!("引「{path}」取 {}", member.name)
-                            } else {
-                                format!("引「{path}」取 {} 为 {}", member.name, member.alias)
-                            };
-                            self.add(
-                                &member.alias,
-                                SymbolKind::Constant,
-                                &member.span,
-                                scope,
-                                depth,
-                                "导入成员".into(),
-                                detail,
-                                container,
-                                false,
-                            );
-                        }
-                    } else {
+                    self.add(
+                        alias,
+                        SymbolKind::Module,
+                        &statement.span,
+                        scope,
+                        depth,
+                        "模块".into(),
+                        format!("引「{path}」为 {alias}"),
+                        container,
+                        false,
+                    );
+                }
+                StmtKind::ImportMembers { path, members } => {
+                    for member in members {
+                        let detail = if member.alias == member.name {
+                            format!("引「{path}」取 {}", member.name)
+                        } else {
+                            format!("引「{path}」取 {} 为 {}", member.name, member.alias)
+                        };
                         self.add(
-                            alias,
-                            SymbolKind::Module,
-                            &statement.span,
+                            &member.alias,
+                            SymbolKind::Constant,
+                            &member.span,
                             scope,
                             depth,
-                            "模块".into(),
-                            format!("引「{path}」为 {alias}"),
+                            "导入成员".into(),
+                            detail,
                             container,
                             false,
                         );
