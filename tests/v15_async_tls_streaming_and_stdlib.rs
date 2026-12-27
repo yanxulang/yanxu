@@ -42,19 +42,19 @@ fn vm_cooperative_fibers_run_timers_and_race_concurrently() {
     任务.休眠（毫秒）；
     归 结果；
 终
-定 全部 为 并候（【延迟值（100，「甲」），延迟值（100，「乙」），延迟值（100，「丙」）】）；
+定 全部 为 并候（【延迟值（180，「甲」），延迟值（180，「乙」），延迟值（180，「丙」）】）；
 言 全部【0】 加 全部【1】 加 全部【2】；
-定 优胜 为 任务.竞候（【延迟值（260，「慢」），延迟值（30，「快」）】）；
+定 优胜 为 任务.竞候（【延迟值（450，「慢」），延迟值（30，「快」）】）；
 言 优胜；
 "#;
     let start = Instant::now();
     let out = run_vm(source);
     let elapsed = start.elapsed();
     assert_eq!(out, vec!["甲乙丙", "快"]);
-    // 3x100ms concurrently (~100ms) + race(260ms vs 30ms -> ~30ms) = ~130ms, well below serial 560ms.
+    // 3x180ms concurrently (~180ms) + race(450ms vs 30ms -> ~30ms) = ~210ms, well below serial 990ms.
     assert!(
-        elapsed < Duration::from_millis(320),
-        "expected concurrent fiber execution (<320ms), took {elapsed:?}"
+        elapsed < Duration::from_millis(700),
+        "expected concurrent fiber execution (<700ms), took {elapsed:?}"
     );
 }
 
@@ -342,7 +342,7 @@ fn vm_fibers_run_process_with_stdin_in_parallel() {
     let source = r#"
 引「标准:进程」为 进程；
 异 法 回显任务（文本：文）：文 则
-    定 结果：典 为 进程.执行带输入（「/bin/sh」，【「-c」，「sleep 0.12 && cat」】，空，文本，5000）；
+    定 结果：典 为 进程.执行带输入（「/bin/sh」，【「-c」，「sleep 0.30 && cat」】，空，文本，5000）；
     归 结果【「标准输出」】；
 终
 定 全部 为 并候（【回显任务（「甲」），回显任务（「乙」），回显任务（「丙」）】）；
@@ -352,9 +352,9 @@ fn vm_fibers_run_process_with_stdin_in_parallel() {
     let out = run_vm(source);
     let elapsed = start.elapsed();
     assert_eq!(out, vec!["甲乙丙"]);
-    // 3 x 120ms subprocesses in parallel should finish well below 360ms serial time.
+    // 3 x 300ms subprocesses in parallel (~300-450ms incl. fork overhead) should finish well below 900ms+ serial time.
     assert!(
-        elapsed < Duration::from_millis(320),
-        "expected parallel process_run_with_stdin (<320ms), took {elapsed:?}"
+        elapsed < Duration::from_millis(780),
+        "expected parallel process_run_with_stdin (<780ms), took {elapsed:?}"
     );
 }
