@@ -14,7 +14,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(not(target_family = "wasm"))]
-const SUMMARY_CACHE_SCHEMA_VERSION: u32 = 4;
+const SUMMARY_CACHE_SCHEMA_VERSION: u32 = 5;
 #[cfg(not(target_family = "wasm"))]
 const SUMMARY_CACHE_DIR_NAME: &str = "type-summary-v1";
 #[cfg(not(target_family = "wasm"))]
@@ -103,6 +103,7 @@ enum CachedStaticType {
     Any,
     Named(CachedNamedType),
     List(Box<CachedTypeSet>),
+    ReadOnlyList(Box<CachedTypeSet>),
     Tuple(Vec<CachedTypeSet>),
     Map(Box<CachedTypeSet>, Box<CachedTypeSet>),
     Iterator(Box<CachedTypeSet>),
@@ -228,6 +229,9 @@ impl CachedStaticType {
                 Self::Named(CachedNamedType::Declared(type_id.clone(), cached_args))
             }
             StaticType::List(inner) => Self::List(Box::new(CachedTypeSet::from_type_set(inner)?)),
+            StaticType::ReadOnlyList(inner) => {
+                Self::ReadOnlyList(Box::new(CachedTypeSet::from_type_set(inner)?))
+            }
             StaticType::Tuple(items) => Self::Tuple(
                 items
                     .iter()
@@ -267,6 +271,7 @@ impl CachedStaticType {
                 ))
             }
             Self::List(inner) => StaticType::List(Box::new(inner.to_type_set())),
+            Self::ReadOnlyList(inner) => StaticType::ReadOnlyList(Box::new(inner.to_type_set())),
             Self::Tuple(items) => {
                 StaticType::Tuple(items.iter().map(CachedTypeSet::to_type_set).collect())
             }

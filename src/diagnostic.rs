@@ -326,6 +326,7 @@ pub fn classify_type_error(error: &TypeError) -> (&'static str, DiagnosticCatego
         || message.contains("覆写")
         || message.contains("父类")
         || message.contains("不是类或协")
+        || message.contains("不是类、枚或协")
         || message.contains("不是模块")
     {
         ("YXE405", DiagnosticCategory::Type)

@@ -200,7 +200,7 @@ fn streaming_http_download_to_file_and_os_polled_accept_work() {
     let source = format!(
         r#"
 引「标准:网络」为 网络；
-定 结果：典 为 网络.下载到文件（「GET」，「http://{addr}/data」，{{}}，空，「{dest}」，5000）；
+定 结果：典<文，任意> 为 网络.下载到文件（「GET」，「http://{addr}/data」，{{}}，空，「{dest}」，5000）；
 言 结果【「状态」】；
 言 结果【「字节数」】；
 "#,
@@ -320,7 +320,7 @@ fn vm_fibers_run_process_with_stdin_in_parallel() {
     let source = r#"
 引「标准:进程」为 进程；
 异 法 回显任务（文本：文）：文 则
-    定 结果：典 为 进程.执行带输入（「/bin/sh」，【「-c」，「sleep 0.30 && cat」】，空，文本，5000）；
+    定 结果：典<文，任意> 为 进程.执行带输入（「/bin/sh」，【「-c」，「sleep 0.30 && cat」】，空，文本，5000）；
     归 结果【「标准输出」】；
 终
 定 全部 为 并候（【回显任务（「甲」），回显任务（「乙」），回显任务（「丙」）】）；

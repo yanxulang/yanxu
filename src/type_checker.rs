@@ -66,6 +66,7 @@ enum StaticType {
     Any,
     Named(NamedType),
     List(Box<TypeSet>),
+    ReadOnlyList(Box<TypeSet>),
     Tuple(Vec<TypeSet>),
     Map(Box<TypeSet>, Box<TypeSet>),
     Iterator(Box<TypeSet>),
@@ -159,10 +160,13 @@ impl TypeSet {
             }
             StaticType::Named(NamedType::Declared(_, _)) => false,
             StaticType::List(_) => name == "列",
+            StaticType::ReadOnlyList(_) => name == "只读列" || name == "列",
             StaticType::Tuple(_) => name == "元",
             StaticType::Map(_, _) => name == "典",
             StaticType::Iterator(_) => name == "遍器",
-            StaticType::Iterable(_) => matches!(name, "列" | "元" | "典" | "文" | "遍器"),
+            StaticType::Iterable(_) => {
+                matches!(name, "列" | "只读列" | "元" | "典" | "文" | "遍器" | "可遍")
+            }
             StaticType::Function(_) => name == "法",
             StaticType::Task(_) => name == "任务",
         })
@@ -220,13 +224,17 @@ fn iterable_element_one(ty: &StaticType) -> Option<TypeSet> {
         StaticType::Any | StaticType::TypeVar(_) => Some(TypeSet::any()),
         StaticType::GenericParam(_) => None,
         StaticType::List(element)
+        | StaticType::ReadOnlyList(element)
         | StaticType::Iterator(element)
         | StaticType::Iterable(element) => Some(element.as_ref().clone()),
         StaticType::Tuple(items) => Some(TypeSet::union(items.clone())),
         StaticType::Map(key, _) => Some(key.as_ref().clone()),
         StaticType::Named(NamedType::Builtin(name)) if name == "文" => Some(TypeSet::named("文")),
         StaticType::Named(NamedType::Builtin(name))
-            if matches!(name.as_str(), "列" | "元" | "典" | "遍器") =>
+            if matches!(
+                name.as_str(),
+                "列" | "只读列" | "元" | "典" | "遍器" | "可遍"
+            ) =>
         {
             Some(TypeSet::any())
         }
@@ -294,6 +302,7 @@ fn static_type_name(ty: &StaticType) -> String {
             }
         }
         StaticType::List(element) => format!("列<{element}>"),
+        StaticType::ReadOnlyList(element) => format!("只读列<{element}>"),
         StaticType::Tuple(items) => format!(
             "元<{}>",
             items
@@ -983,15 +992,56 @@ impl Checker {
     }
 
     fn type_set_from_ref(&mut self, type_ref: &TypeRef) -> TypeSet {
-        self.type_set_from_kind(&type_ref.kind)
+        self.type_set_from_kind_mode(&type_ref.kind, false)
+    }
+
+    fn type_set_from_ref_allowing_bare(&mut self, type_ref: &TypeRef) -> TypeSet {
+        self.type_set_from_kind_mode(&type_ref.kind, true)
     }
 
     fn type_set_from_kind(&mut self, kind: &TypeKind) -> TypeSet {
+        self.type_set_from_kind_mode(kind, false)
+    }
+
+    fn type_set_from_kind_mode(&mut self, kind: &TypeKind, allow_bare_container: bool) -> TypeSet {
         match kind {
             TypeKind::Named(path) => {
                 if let Some(name) = path.single_name() {
                     if self.active_type_param_bounds(name).is_some() {
                         return TypeSet::generic_param(name);
+                    }
+                    if !allow_bare_container {
+                        match name {
+                            "列" => {
+                                self.error(
+                                    "裸容器类型“列”不可为无参类型，须显式标注元素类型（如“列<整>”或“列<任意>”）；可运行“yanxu 迁移”自动补全",
+                                    path.span.clone(),
+                                );
+                                return list_of(TypeSet::any());
+                            }
+                            "典" => {
+                                self.error(
+                                    "裸容器类型“典”不可为无参类型，须显式标注键值类型（如“典<文，任意>”）；可运行“yanxu 迁移”自动补全",
+                                    path.span.clone(),
+                                );
+                                return map_of(TypeSet::any(), TypeSet::any());
+                            }
+                            "只读列" => {
+                                self.error(
+                                    "“只读列”不可为无参类型，须显式标注元素类型（如“只读列<整>”）",
+                                    path.span.clone(),
+                                );
+                                return readonly_list_of(TypeSet::any());
+                            }
+                            "可遍" => {
+                                self.error(
+                                    "“可遍”不可为无参类型，须显式标注元素类型（如“可遍<整>”）",
+                                    path.span.clone(),
+                                );
+                                return iterable_of(TypeSet::any());
+                            }
+                            _ => {}
+                        }
                     }
                     if is_builtin_type(name) {
                         return TypeSet::named(name);
@@ -1000,17 +1050,33 @@ impl Checker {
                 self.resolve_declared_type(path, None)
                     .map_or_else(TypeSet::any, TypeSet::declared)
             }
-            TypeKind::Union(types) => {
-                TypeSet::union(types.iter().map(|ty| self.type_set_from_kind(ty)).collect())
-            }
-            TypeKind::Nullable(ty) => {
-                TypeSet::union(vec![self.type_set_from_kind(ty), TypeSet::named("空")])
-            }
+            TypeKind::Union(types) => TypeSet::union(
+                types
+                    .iter()
+                    .map(|ty| self.type_set_from_kind_mode(ty, allow_bare_container))
+                    .collect(),
+            ),
+            TypeKind::Nullable(ty) => TypeSet::union(vec![
+                self.type_set_from_kind_mode(ty, allow_bare_container),
+                TypeSet::named("空"),
+            ]),
             TypeKind::Generic { base, arguments }
                 if base.is_single("列") && arguments.len() == 1 =>
             {
                 let element = self.type_set_from_kind(&arguments[0]);
                 TypeSet::single(StaticType::List(Box::new(element)))
+            }
+            TypeKind::Generic { base, arguments }
+                if base.is_single("只读列") && arguments.len() == 1 =>
+            {
+                let element = self.type_set_from_kind(&arguments[0]);
+                TypeSet::single(StaticType::ReadOnlyList(Box::new(element)))
+            }
+            TypeKind::Generic { base, arguments }
+                if base.is_single("可遍") && arguments.len() == 1 =>
+            {
+                let element = self.type_set_from_kind(&arguments[0]);
+                TypeSet::single(StaticType::Iterable(Box::new(element)))
             }
             TypeKind::Generic { base, arguments }
                 if base.is_single("典") && arguments.len() == 2 =>
@@ -1043,6 +1109,22 @@ impl Checker {
                     .iter()
                     .map(|argument| self.type_set_from_kind(argument))
                     .collect();
+                if let Some(builtin_name) = base.single_name()
+                    && matches!(
+                        builtin_name,
+                        "列" | "只读列" | "可遍" | "典" | "遍器" | "任务"
+                    )
+                {
+                    let expected = if builtin_name == "典" { 2 } else { 1 };
+                    self.error(
+                        format!(
+                            "内建泛型类型“{builtin_name}”需要 {expected} 个类型实参，实给 {} 个",
+                            resolved_args.len()
+                        ),
+                        base.span.clone(),
+                    );
+                    return TypeSet::any();
+                }
                 let Some(type_id) = self.resolve_declared_type(base, None) else {
                     return TypeSet::any();
                 };
@@ -1821,8 +1903,11 @@ impl Checker {
                 self.bind_pattern(pattern, &actual, *mutable, scope);
             }
             StmtKind::Set { target, value } => {
-                let actual = self.expression(value, scope);
                 if let ExprKind::Variable(name) = &target.kind {
+                    let expected = scope
+                        .get(name)
+                        .map(|item| item.declared_ty.clone().unwrap_or_else(|| item.ty.clone()));
+                    let actual = self.expression_with_expected(value, expected.as_ref(), scope);
                     match scope.get(name) {
                         Some(item) if !item.mutable => {
                             self.error(format!("“{name}”乃定值，不可改写"), target.span.clone())
@@ -1843,9 +1928,18 @@ impl Checker {
                         }
                     }
                 } else {
-                    if let Some(prop_key) = property_narrow_key(target) {
-                        let sub_prefix = format!("{prop_key}.");
-                        scope.retain(|key, _| key != &prop_key && !key.starts_with(&sub_prefix));
+                    if let ExprKind::Index { object, .. } = &target.kind {
+                        let saved = self.errors.len();
+                        let obj_ty = self.expression(object, scope);
+                        self.errors.truncate(saved);
+                        if !obj_ty.is_any()
+                            && obj_ty
+                                .variants
+                                .iter()
+                                .any(|v| matches!(v, StaticType::ReadOnlyList(_)))
+                        {
+                            self.error("只读列元素不可改写", target.span.clone());
+                        }
                     }
                     if let ExprKind::Get { object, name } = &target.kind
                         && let Some(member) = self.direct_member(object, name, scope)
@@ -1854,7 +1948,18 @@ impl Checker {
                     {
                         self.error(format!("只读成员“{name}”不可改写"), target.span.clone());
                     }
-                    let expected = self.expression(target, scope);
+                    let mut target_scope = scope.clone();
+                    if let Some(prop_key) = property_narrow_key(target) {
+                        let sub_prefix = format!("{prop_key}.");
+                        target_scope
+                            .retain(|key, _| key != &prop_key && !key.starts_with(&sub_prefix));
+                    }
+                    let expected = self.expression(target, &target_scope);
+                    let actual = self.expression_with_expected(value, Some(&expected), scope);
+                    if let Some(prop_key) = property_narrow_key(target) {
+                        let sub_prefix = format!("{prop_key}.");
+                        scope.retain(|key, _| key != &prop_key && !key.starts_with(&sub_prefix));
+                    }
                     self.require(&expected, &actual, &value.span, "成员".into());
                 }
             }
@@ -1877,6 +1982,19 @@ impl Checker {
                         }
                     }
                 } else {
+                    if let ExprKind::Index { object, .. } = &target.kind {
+                        let saved = self.errors.len();
+                        let obj_ty = self.expression(object, scope);
+                        self.errors.truncate(saved);
+                        if !obj_ty.is_any()
+                            && obj_ty
+                                .variants
+                                .iter()
+                                .any(|v| matches!(v, StaticType::ReadOnlyList(_)))
+                        {
+                            self.error("只读列元素不可改写", target.span.clone());
+                        }
+                    }
                     if let ExprKind::Get { object, name } = &target.kind
                         && let Some(member) = self.direct_member(object, name, scope)
                         && member.readonly
@@ -2344,7 +2462,7 @@ impl Checker {
         match &pattern.kind {
             PatternKind::Wildcard => {}
             PatternKind::WildcardTyped(type_ref) => {
-                let _ = self.type_set_from_ref(type_ref);
+                let _ = self.type_set_from_ref_allowing_bare(type_ref);
             }
             PatternKind::Literal(lit) => {
                 let lit_ty = match lit {
@@ -2366,7 +2484,7 @@ impl Checker {
             }
             PatternKind::Identifier { name, type_ref } => {
                 let bind_ty = match type_ref {
-                    Some(ty_ref) => self.type_set_from_ref(ty_ref),
+                    Some(ty_ref) => self.type_set_from_ref_allowing_bare(ty_ref),
                     None => subject_ty.clone(),
                 };
                 scope.insert(name.clone(), binding(bind_ty, false));
@@ -2407,9 +2525,12 @@ impl Checker {
                 let mut has_dynamic = false;
                 for variant in &subject_ty.variants {
                     match variant {
-                        StaticType::List(inner) => elem_variants.push(inner.as_ref().clone()),
+                        StaticType::List(inner) | StaticType::ReadOnlyList(inner) => {
+                            elem_variants.push(inner.as_ref().clone())
+                        }
                         StaticType::Any | StaticType::TypeVar(_) => has_dynamic = true,
-                        StaticType::Named(NamedType::Builtin(n)) if n == "列" => {
+                        StaticType::Named(NamedType::Builtin(n)) if n == "列" || n == "只读列" =>
+                        {
                             has_dynamic = true;
                         }
                         _ => {}
@@ -2522,7 +2643,7 @@ impl Checker {
                 type_ref: Some(ty_ref),
                 ..
             } => {
-                let ty = self.type_set_from_ref(ty_ref);
+                let ty = self.type_set_from_ref_allowing_bare(ty_ref);
                 if ty.is_any() {
                     *covered_catchall = true;
                 } else {
@@ -2770,9 +2891,13 @@ impl Checker {
                 let mut has_dynamic_list = false;
                 for variant in &actual.variants {
                     match variant {
-                        StaticType::List(inner) => elem_variants.push(inner.as_ref().clone()),
+                        StaticType::List(inner) | StaticType::ReadOnlyList(inner) => {
+                            elem_variants.push(inner.as_ref().clone())
+                        }
                         StaticType::Any | StaticType::TypeVar(_) => has_dynamic_list = true,
-                        StaticType::Named(NamedType::Builtin(name)) if name == "列" => {
+                        StaticType::Named(NamedType::Builtin(name))
+                            if name == "列" || name == "只读列" =>
+                        {
                             has_dynamic_list = true;
                         }
                         _ => {}
@@ -3025,29 +3150,81 @@ impl Checker {
                 }
                 member_type(&member)
             }
-            ExprKind::List(items) => TypeSet::single(StaticType::List(Box::new(TypeSet::union(
-                items
-                    .iter()
-                    .map(|item| self.expression(item, scope))
-                    .collect(),
-            )))),
-            ExprKind::Tuple(items) => TypeSet::single(StaticType::Tuple(
-                items
-                    .iter()
-                    .map(|item| self.expression(item, scope))
-                    .collect(),
-            )),
-            ExprKind::Map(entries) => {
-                let (keys, values): (Vec<_>, Vec<_>) = entries
-                    .iter()
-                    .map(|(key, value)| {
-                        (self.expression(key, scope), self.expression(value, scope))
-                    })
-                    .unzip();
-                TypeSet::single(StaticType::Map(
-                    Box::new(TypeSet::union(keys)),
-                    Box::new(TypeSet::union(values)),
+            ExprKind::List(items) => {
+                let exp_elem = expected.and_then(expected_list_element);
+                if items.is_empty() {
+                    list_of(exp_elem.unwrap_or_else(TypeSet::any))
+                } else {
+                    let item_types: Vec<TypeSet> = items
+                        .iter()
+                        .map(|item| self.expression_with_expected(item, exp_elem.as_ref(), scope))
+                        .collect();
+                    if let Some(target) = exp_elem
+                        && !target.is_any()
+                        && item_types
+                            .iter()
+                            .all(|ty| self.type_set_accepts(&target, ty))
+                    {
+                        list_of(target)
+                    } else {
+                        list_of(TypeSet::union(item_types))
+                    }
+                }
+            }
+            ExprKind::Tuple(items) => {
+                let exp_items = expected.and_then(|exp| expected_tuple_items(exp, items.len()));
+                TypeSet::single(StaticType::Tuple(
+                    items
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, item)| {
+                            let hint = exp_items.as_ref().and_then(|v| v.get(idx));
+                            self.expression_with_expected(item, hint, scope)
+                        })
+                        .collect(),
                 ))
+            }
+            ExprKind::Map(entries) => {
+                let exp_kv = expected.and_then(expected_map_kv);
+                if entries.is_empty() {
+                    match exp_kv {
+                        Some((ek, ev)) => map_of(ek, ev),
+                        None => map_of(TypeSet::any(), TypeSet::any()),
+                    }
+                } else {
+                    let (exp_k, exp_v) = match &exp_kv {
+                        Some((k, v)) => (Some(k), Some(v)),
+                        None => (None, None),
+                    };
+                    let (keys, values): (Vec<_>, Vec<_>) = entries
+                        .iter()
+                        .map(|(key, value)| {
+                            (
+                                self.expression_with_expected(key, exp_k, scope),
+                                self.expression_with_expected(value, exp_v, scope),
+                            )
+                        })
+                        .unzip();
+                    let final_k = match &exp_kv {
+                        Some((ek, _))
+                            if !ek.is_any()
+                                && keys.iter().all(|k| self.type_set_accepts(ek, k)) =>
+                        {
+                            ek.clone()
+                        }
+                        _ => TypeSet::union(keys),
+                    };
+                    let final_v = match &exp_kv {
+                        Some((_, ev))
+                            if !ev.is_any()
+                                && values.iter().all(|v| self.type_set_accepts(ev, v)) =>
+                        {
+                            ev.clone()
+                        }
+                        _ => TypeSet::union(values),
+                    };
+                    map_of(final_k, final_v)
+                }
             }
             ExprKind::Unary { operator, right } => {
                 let right_type = self.expression(right, scope);
@@ -3153,7 +3330,7 @@ impl Checker {
             }
             ExprKind::TypeTest { value, type_ref } => {
                 self.expression(value, scope);
-                self.type_set_from_ref(type_ref);
+                self.type_set_from_ref_allowing_bare(type_ref);
                 TypeSet::named("理")
             }
             ExprKind::TypeApply { target, type_args } => {
@@ -3208,7 +3385,13 @@ impl Checker {
                 if scoped.is_none()
                     && let Some(scheme) = builtin_name.and_then(builtin_scheme)
                 {
-                    return self.check_builtin_call(&scheme, arguments, &expression.span, scope);
+                    return self.check_builtin_call(
+                        &scheme,
+                        arguments,
+                        expected,
+                        &expression.span,
+                        scope,
+                    );
                 }
                 let function = if let Some(binding) = scoped {
                     binding.function
@@ -3436,7 +3619,7 @@ impl Checker {
                             results.push(TypeSet::any());
                             expected_indices.push(TypeSet::any());
                         }
-                        StaticType::List(element) => {
+                        StaticType::List(element) | StaticType::ReadOnlyList(element) => {
                             results.push(element.as_ref().clone());
                             expected_indices.push(TypeSet::named("数"));
                         }
@@ -3468,7 +3651,7 @@ impl Checker {
                             results.push(TypeSet::named("文"));
                         }
                         StaticType::Named(NamedType::Builtin(name))
-                            if name == "列" || name == "元" =>
+                            if name == "列" || name == "只读列" || name == "元" =>
                         {
                             expected_indices.push(TypeSet::named("数"));
                             results.push(TypeSet::any());
@@ -3513,12 +3696,14 @@ impl Checker {
                 }
                 let has_any = ty.variants.iter().any(|v| matches!(v, StaticType::Any));
                 let has_sliceable = ty.variants.iter().any(|v| {
-                    matches!(v, StaticType::List(_) | StaticType::Tuple(_))
-                        || matches!(
-                            v,
-                            StaticType::Named(NamedType::Builtin(name))
-                                if matches!(name.as_str(), "文" | "列" | "元")
-                        )
+                    matches!(
+                        v,
+                        StaticType::List(_) | StaticType::ReadOnlyList(_) | StaticType::Tuple(_)
+                    ) || matches!(
+                        v,
+                        StaticType::Named(NamedType::Builtin(name))
+                            if matches!(name.as_str(), "文" | "列" | "只读列" | "元")
+                    )
                 });
                 if !has_any && !has_sliceable && !ty.variants.is_empty() {
                     self.error(format!("不可对 {ty} 切片"), expression.span.clone());
@@ -4397,6 +4582,17 @@ impl Checker {
             })
     }
 
+    fn type_set_invariant(&self, expected: &TypeSet, actual: &TypeSet) -> bool {
+        if expected.is_any()
+            || actual.is_any()
+            || type_set_has_type_var(expected)
+            || type_set_has_type_var(actual)
+        {
+            return self.type_set_accepts(expected, actual);
+        }
+        self.type_set_accepts(expected, actual) && self.type_set_accepts(actual, expected)
+    }
+
     fn static_type_accepts(&self, expected: &StaticType, actual: &StaticType) -> bool {
         match (expected, actual) {
             (StaticType::Any, _) | (_, StaticType::Any) => true,
@@ -4431,6 +4627,10 @@ impl Checker {
             (StaticType::Named(expected), StaticType::Named(actual)) => expected == actual,
             (StaticType::Named(NamedType::Builtin(name)), StaticType::List(_))
             | (StaticType::List(_), StaticType::Named(NamedType::Builtin(name))) => name == "列",
+            (StaticType::Named(NamedType::Builtin(name)), StaticType::ReadOnlyList(_))
+            | (StaticType::ReadOnlyList(_), StaticType::Named(NamedType::Builtin(name))) => {
+                name == "列" || name == "只读列"
+            }
             (StaticType::Named(NamedType::Builtin(name)), StaticType::Tuple(_))
             | (StaticType::Tuple(_), StaticType::Named(NamedType::Builtin(name))) => name == "元",
             (StaticType::Named(NamedType::Builtin(name)), StaticType::Map(_, _))
@@ -4446,8 +4646,12 @@ impl Checker {
             (StaticType::Named(NamedType::Builtin(name)), StaticType::Task(_))
             | (StaticType::Task(_), StaticType::Named(NamedType::Builtin(name))) => name == "任务",
             (StaticType::List(expected), StaticType::List(actual)) => {
-                self.type_set_accepts(expected, actual)
+                self.type_set_invariant(expected, actual)
             }
+            (
+                StaticType::ReadOnlyList(expected),
+                StaticType::List(actual) | StaticType::ReadOnlyList(actual),
+            ) => self.type_set_accepts(expected, actual),
             (StaticType::Iterator(expected), StaticType::Iterator(actual)) => {
                 self.type_set_accepts(expected, actual)
             }
@@ -4457,8 +4661,8 @@ impl Checker {
                 StaticType::Map(expected_key, expected_value),
                 StaticType::Map(actual_key, actual_value),
             ) => {
-                self.type_set_accepts(expected_key, actual_key)
-                    && self.type_set_accepts(expected_value, actual_value)
+                self.type_set_invariant(expected_key, actual_key)
+                    && self.type_set_invariant(expected_value, actual_value)
             }
             (StaticType::Tuple(expected), StaticType::Tuple(actual)) => {
                 expected.len() == actual.len()
@@ -4521,7 +4725,7 @@ impl Checker {
                 self.narrow_condition(right, scope, false);
             }
             ExprKind::TypeTest { value, type_ref } => {
-                let expected = self.type_set_from_ref(type_ref);
+                let expected = self.type_set_from_ref_allowing_bare(type_ref);
                 self.narrow_target(value, scope, &expected, truthy);
             }
             _ => self.narrow_value_condition(condition, scope, truthy),
@@ -4609,6 +4813,7 @@ impl Checker {
         &mut self,
         scheme: &BuiltinScheme,
         arguments: &[Expr],
+        expected_return: Option<&TypeSet>,
         span: &Span,
         scope: &Scope,
     ) -> TypeSet {
@@ -4623,14 +4828,22 @@ impl Checker {
             );
         }
         let mut actuals = vec![TypeSet::any(); arguments.len()];
+        let mut hint_map: BTreeMap<String, TypeSet> = BTreeMap::new();
+        if let Some(exp_ret) = expected_return {
+            let mut raw_hints: BTreeMap<String, TypeVarBinding> = BTreeMap::new();
+            bind_type_vars(&scheme.result, exp_ret, &mut raw_hints, true, false);
+            for (name, binding) in raw_hints {
+                hint_map.insert(name, binding.ty);
+            }
+        }
         let mut bindings: BTreeMap<String, TypeVarBinding> = BTreeMap::new();
         // Pass 1: infer type variables from non-lambda arguments first.
         for (idx, argument) in arguments.iter().enumerate() {
             if !matches!(argument.kind, ExprKind::Lambda { .. }) {
-                let resolved_so_far: BTreeMap<String, TypeSet> = bindings
-                    .iter()
-                    .map(|(name, binding)| (name.clone(), binding.ty.clone()))
-                    .collect();
+                let mut resolved_so_far = hint_map.clone();
+                for (name, binding) in &bindings {
+                    resolved_so_far.insert(name.clone(), binding.ty.clone());
+                }
                 let expected = scheme
                     .params
                     .get(idx)
@@ -4645,10 +4858,10 @@ impl Checker {
         // Pass 2: check lambda arguments with bidirectional expected function types.
         for (idx, argument) in arguments.iter().enumerate() {
             if matches!(argument.kind, ExprKind::Lambda { .. }) {
-                let resolved_so_far: BTreeMap<String, TypeSet> = bindings
-                    .iter()
-                    .map(|(name, binding)| (name.clone(), binding.ty.clone()))
-                    .collect();
+                let mut resolved_so_far = hint_map.clone();
+                for (name, binding) in &bindings {
+                    resolved_so_far.insert(name.clone(), binding.ty.clone());
+                }
                 let expected = scheme
                     .params
                     .get(idx)
@@ -4755,6 +4968,7 @@ fn collect_declared_types(types: &TypeSet, output: &mut Vec<TypeId>) {
                 }
             }
             StaticType::List(element)
+            | StaticType::ReadOnlyList(element)
             | StaticType::Iterator(element)
             | StaticType::Iterable(element)
             | StaticType::Task(element) => {
@@ -4803,6 +5017,8 @@ fn is_builtin_type(name: &str) -> bool {
             | "理"
             | "空"
             | "列"
+            | "只读列"
+            | "可遍"
             | "元"
             | "典"
             | "遍器"
@@ -4981,7 +5197,7 @@ fn standard_module_shape(name: &str) -> Option<ObjectShape> {
             insert_std_function(
                 &mut shape,
                 "从数列",
-                vec![number_list.clone()],
+                vec![readonly_list_of(TypeSet::named("数"))],
                 TypeSet::named("字节串"),
             );
             insert_std_function(
@@ -5631,7 +5847,7 @@ fn standard_module_shape(name: &str) -> Option<ObjectShape> {
             );
         }
         "统计" => {
-            let number_list = TypeSet::single(StaticType::List(Box::new(TypeSet::named("数"))));
+            let number_list = readonly_list_of(TypeSet::named("数"));
             for function in ["总和", "平均", "中位数", "方差", "标准差"] {
                 insert_std_function(
                     &mut shape,
@@ -5644,13 +5860,14 @@ fn standard_module_shape(name: &str) -> Option<ObjectShape> {
         "CSV" | "csv" => {
             let text_list = TypeSet::single(StaticType::List(Box::new(TypeSet::named("文"))));
             let table = TypeSet::single(StaticType::List(Box::new(text_list)));
+            let readonly_table = readonly_list_of(readonly_list_of(TypeSet::named("文")));
+            insert_std_function(&mut shape, "解析", vec![TypeSet::named("文")], table);
             insert_std_function(
                 &mut shape,
-                "解析",
-                vec![TypeSet::named("文")],
-                table.clone(),
+                "序列化",
+                vec![readonly_table],
+                TypeSet::named("文"),
             );
-            insert_std_function(&mut shape, "序列化", vec![table], TypeSet::named("文"));
         }
         "随机" => {
             insert_std_function(
@@ -5977,9 +6194,7 @@ fn standard_module_shape(name: &str) -> Option<ObjectShape> {
             insert_std_function(
                 &mut shape,
                 "竞候",
-                vec![TypeSet::single(StaticType::List(Box::new(TypeSet::named(
-                    "任务",
-                ))))],
+                vec![readonly_list_of(TypeSet::named("任务"))],
                 TypeSet::any(),
             );
         }
@@ -6201,6 +6416,77 @@ fn list_of(element: TypeSet) -> TypeSet {
     TypeSet::single(StaticType::List(Box::new(element)))
 }
 
+fn readonly_list_of(element: TypeSet) -> TypeSet {
+    TypeSet::single(StaticType::ReadOnlyList(Box::new(element)))
+}
+
+fn type_set_has_type_var(ty: &TypeSet) -> bool {
+    ty.variants.iter().any(static_type_has_type_var)
+}
+
+fn static_type_has_type_var(ty: &StaticType) -> bool {
+    match ty {
+        StaticType::TypeVar(_) => true,
+        StaticType::Any
+        | StaticType::Named(NamedType::Builtin(_))
+        | StaticType::GenericParam(_) => false,
+        StaticType::Named(NamedType::Declared(_, args)) => args.iter().any(type_set_has_type_var),
+        StaticType::List(el)
+        | StaticType::ReadOnlyList(el)
+        | StaticType::Iterator(el)
+        | StaticType::Iterable(el)
+        | StaticType::Task(el) => type_set_has_type_var(el),
+        StaticType::Map(k, v) => type_set_has_type_var(k) || type_set_has_type_var(v),
+        StaticType::Tuple(items) => items.iter().any(type_set_has_type_var),
+        StaticType::Function(f) => {
+            f.params.iter().any(type_set_has_type_var)
+                || f.variadic.as_ref().is_some_and(type_set_has_type_var)
+                || type_set_has_type_var(&f.result)
+        }
+    }
+}
+
+fn expected_list_element(expected: &TypeSet) -> Option<TypeSet> {
+    let mut elements = Vec::new();
+    for variant in &expected.variants {
+        match variant {
+            StaticType::List(el) | StaticType::ReadOnlyList(el) | StaticType::Iterable(el)
+                if !type_set_has_type_var(el) =>
+            {
+                elements.push(el.as_ref().clone());
+            }
+            _ => {}
+        }
+    }
+    (!elements.is_empty()).then(|| TypeSet::union(elements))
+}
+
+fn expected_tuple_items(expected: &TypeSet, len: usize) -> Option<Vec<TypeSet>> {
+    expected.variants.iter().find_map(|variant| match variant {
+        StaticType::Tuple(items)
+            if items.len() == len && !items.iter().any(type_set_has_type_var) =>
+        {
+            Some(items.clone())
+        }
+        _ => None,
+    })
+}
+
+fn expected_map_kv(expected: &TypeSet) -> Option<(TypeSet, TypeSet)> {
+    let mut keys = Vec::new();
+    let mut vals = Vec::new();
+    for variant in &expected.variants {
+        if let StaticType::Map(k, v) = variant
+            && !type_set_has_type_var(k)
+            && !type_set_has_type_var(v)
+        {
+            keys.push(k.as_ref().clone());
+            vals.push(v.as_ref().clone());
+        }
+    }
+    (!keys.is_empty()).then(|| (TypeSet::union(keys), TypeSet::union(vals)))
+}
+
 fn map_of(key: TypeSet, value: TypeSet) -> TypeSet {
     TypeSet::single(StaticType::Map(Box::new(key), Box::new(value)))
 }
@@ -6324,7 +6610,7 @@ fn builtin_scheme(name: &str) -> Option<BuiltinScheme> {
         ),
         "取消" => (&["甲"], vec![task_of(a())], TypeSet::named("理")),
         "任务状态" => (&["甲"], vec![task_of(a())], TypeSet::named("文")),
-        "并候" => (&["甲"], vec![list_of(task_of(a()))], list_of(a())),
+        "并候" => (&["甲"], vec![readonly_list_of(task_of(a()))], list_of(a())),
         _ => return None,
     };
     let canonical_name = BUILTIN_NAMES.iter().copied().find(|&n| n == name)?;
@@ -6414,6 +6700,27 @@ fn bind_type_vars(
                 .collect::<Vec<_>>();
             if !elements.is_empty() {
                 bind_type_vars(elem_pat, &TypeSet::union(elements), bindings, false, true);
+            }
+        }
+        StaticType::ReadOnlyList(elem_pat) => {
+            let elements = actual
+                .variants
+                .iter()
+                .filter_map(|ty| match ty {
+                    StaticType::List(element) | StaticType::ReadOnlyList(element) => {
+                        Some(element.as_ref().clone())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            if !elements.is_empty() {
+                bind_type_vars(
+                    elem_pat,
+                    &TypeSet::union(elements),
+                    bindings,
+                    allow_widen,
+                    lock_var,
+                );
             }
         }
         StaticType::Iterator(elem_pat) => {
@@ -6539,6 +6846,9 @@ fn substitute_static_type(ty: &StaticType, bindings: &BTreeMap<String, TypeSet>)
                 .collect(),
         ),
         StaticType::List(element) => list_of(substitute_type_vars(element, bindings)),
+        StaticType::ReadOnlyList(element) => {
+            readonly_list_of(substitute_type_vars(element, bindings))
+        }
         StaticType::Iterator(element) => iterator_of(substitute_type_vars(element, bindings)),
         StaticType::Iterable(element) => iterable_of(substitute_type_vars(element, bindings)),
         StaticType::Map(key, value) => map_of(
@@ -6612,6 +6922,9 @@ fn substitute_generic_static_type(ty: &StaticType, subst: &BTreeMap<String, Type
                 .collect(),
         ),
         StaticType::List(element) => list_of(substitute_generic_params(element, subst)),
+        StaticType::ReadOnlyList(element) => {
+            readonly_list_of(substitute_generic_params(element, subst))
+        }
         StaticType::Iterator(element) => iterator_of(substitute_generic_params(element, subst)),
         StaticType::Iterable(element) => iterable_of(substitute_generic_params(element, subst)),
         StaticType::Map(key, value) => map_of(
@@ -6668,6 +6981,9 @@ fn generic_params_to_type_vars(ty: &TypeSet, names: &HashSet<String>) -> TypeSet
                     .collect(),
             ),
             StaticType::List(element) => list_of(generic_params_to_type_vars(element, names)),
+            StaticType::ReadOnlyList(element) => {
+                readonly_list_of(generic_params_to_type_vars(element, names))
+            }
             StaticType::Iterator(element) => {
                 iterator_of(generic_params_to_type_vars(element, names))
             }
@@ -7247,11 +7563,11 @@ mod tests {
             ),
             (
                 "定 错 为 并候（【1，2】）；",
-                "参数应为 列<任务<任意>>，实为 列<整>",
+                "参数应为 只读列<任务<任意>>，实为 列<整>",
             ),
             (
                 "异 法 产数（）：数 则 归 1；终\n定 坏列：列<任务<数>|数> 为【产数（），1】；\n定 错 为 并候（坏列）；",
-                "参数应为 列<任务<数>>，实为 列<数|任务<数>>",
+                "参数应为 只读列<任务<数>>，实为 列<数|任务<数>>",
             ),
             ("定 错 为 包含（123，1）；", "参数应为 可遍<任意>，实为 整"),
         ];

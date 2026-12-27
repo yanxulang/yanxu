@@ -4,7 +4,7 @@
 [![Release](https://img.shields.io/github/v/release/YanXuLang/yanxu?include_prereleases)](https://github.com/YanXuLang/yanxu/releases)
 [![License](https://img.shields.io/badge/license-MIT-c43b2f)](LICENSE)
 
-言序是一门面向现代软件工程的中文编程语言。它使用中文关键字、标识符与诊断信息，同时提供静态检查、模块与包、结构化错误、字节码虚拟机、自包含应用和可嵌入运行时。当前 `main` 分支处于演进式 V2 周期 **`2.0.0-alpha.5`**（稳定生产版本请使用 `release/1.5-lts` / **`v1.5.0 LTS`**）：在 M7 单 VM 与原生 ABI v2 收敛、M8 D1 现代控制流与位运算/复合赋值、M8 D2 原生 64 位整数 `整(i64)` 双轨数值模型及 M8 D3a Lambda/插值/默认变长参数/解构基础上，完成 **M8 D3b 代数数据类型枚举（`枚`）、穷尽模式匹配（`匹`/`案`）与完整用户自定义泛型（`<甲：协>`）**（详见 [`proposals/YXP-0001-evolutionary-v2.md`](proposals/YXP-0001-evolutionary-v2.md)、[`proposals/YXP-0002-control-flow-and-operators.md`](proposals/YXP-0002-control-flow-and-operators.md)、[`proposals/YXP-0003-native-int64-and-numeric-model.md`](proposals/YXP-0003-native-int64-and-numeric-model.md)、[`proposals/YXP-0004-modern-ergonomics.md`](proposals/YXP-0004-modern-ergonomics.md) 与 [`proposals/YXP-0005-enum-match-and-generics.md`](proposals/YXP-0005-enum-match-and-generics.md)）。
+言序是一门面向现代软件工程的中文编程语言。它使用中文关键字、标识符与诊断信息，同时提供静态检查、模块与包、结构化错误、字节码虚拟机、自包含应用和可嵌入运行时。当前 `main` 分支已进入演进式 V2 **`2.0.0-beta.1`**（稳定生产版本请使用 `release/1.5-lts` / **`v1.5.0 LTS`**）：圆满完成 M7 单 VM 与原生 ABI v2 收敛及 **M8 全套现代语言核心演进（D1–D4）**——现代控制流与位运算/复合赋值、原生 64 位整数 `整(i64)` 双轨数值模型、Lambda 与双向推断、显式 `插「...」` 字符串插值、默认/变长参数与解构赋值、ADT 枚举 `枚` 与穷尽模式匹配 `匹`/`案`、完整用户自定义泛型与协议约束、可变容器不变性与 `只读列`/`可遍` 协变视图、空字面量双向推断及 `yanxu 迁移` 自动迁移引擎（详见 [`proposals/YXP-0001-evolutionary-v2.md`](proposals/YXP-0001-evolutionary-v2.md)–[`proposals/YXP-0006-type-soundness-and-migration.md`](proposals/YXP-0006-type-soundness-and-migration.md) 与 [`benchmarks/v2-beta1-vs-v1.5-lts.md`](benchmarks/v2-beta1-vs-v1.5-lts.md)）。
 
 - [官方网站](https://yanxu.dev/)
 - [语言文档](https://docs.yanxu.dev/)
