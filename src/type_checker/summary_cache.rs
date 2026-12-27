@@ -14,7 +14,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(not(target_family = "wasm"))]
-const SUMMARY_CACHE_SCHEMA_VERSION: u32 = 1;
+const SUMMARY_CACHE_SCHEMA_VERSION: u32 = 2;
 #[cfg(not(target_family = "wasm"))]
 const SUMMARY_CACHE_DIR_NAME: &str = "type-summary-v1";
 #[cfg(not(target_family = "wasm"))]
@@ -237,13 +237,17 @@ impl CachedTypeSet {
     }
 
     fn to_type_set(&self) -> TypeSet {
-        TypeSet {
-            variants: self
-                .variants
+        TypeSet::union(
+            self.variants
                 .iter()
-                .map(CachedStaticType::to_static)
+                .map(|ty| match ty {
+                    CachedStaticType::Named(CachedNamedType::Builtin(name)) if name == "数" => {
+                        TypeSet::named("数")
+                    }
+                    other => TypeSet::single(other.to_static()),
+                })
                 .collect(),
-        }
+        )
     }
 }
 

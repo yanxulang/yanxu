@@ -2005,6 +2005,10 @@
     "named": false
   },
   {
+    "type": "整除",
+    "named": false
+  },
+  {
     "type": "是",
     "named": false
   },

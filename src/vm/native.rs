@@ -5,6 +5,8 @@ pub(super) enum NativeKind {
     Clock,
     Length,
     Type,
+    ToInt,
+    ToFloat,
     Append,
     Pop,
     HasKey,

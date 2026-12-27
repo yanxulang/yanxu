@@ -166,6 +166,7 @@ pub struct FieldDecl {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum Literal {
+    Int(i64),
     Number(f64),
     String(String),
     Bool(bool),

@@ -134,6 +134,10 @@ impl<W: Write> BinWriter<W> {
         self.write_all(&canonical.to_le_bytes())
     }
 
+    fn write_i64(&mut self, value: i64) -> Result<(), ApplicationError> {
+        self.write_all(&value.to_le_bytes())
+    }
+
     fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), ApplicationError> {
         self.write_usize(bytes.len())?;
         self.write_all(bytes)
@@ -328,6 +332,10 @@ impl<W: Write> BinWriter<W> {
                 self.write_bool(*b)
             }
             Constant::Nil => self.write_u8(3),
+            Constant::Int(n) => {
+                self.write_u8(4)?;
+                self.write_i64(*n)
+            }
         }
     }
 
@@ -483,6 +491,7 @@ impl<W: Write> BinWriter<W> {
                 self.write_usize(*target_finally_depth)?;
                 self.write_usize(*pop_stack)
             }
+            Instruction::FloorDiv => self.write_u8(61),
         }
     }
 
@@ -826,6 +835,13 @@ impl<'a> BinReader<'a> {
         Ok(value)
     }
 
+    fn read_i64(&mut self) -> Result<i64, ApplicationError> {
+        let bytes = self.read_exact(8)?;
+        Ok(i64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]))
+    }
+
     fn read_bytes(&mut self, max: usize) -> Result<&'a [u8], ApplicationError> {
         let len = self.read_usize(max.min(self.remaining()))?;
         self.read_exact(len)
@@ -1013,6 +1029,7 @@ impl<'a> BinReader<'a> {
             1 => Ok(Constant::String(self.read_str()?)),
             2 => Ok(Constant::Bool(self.read_bool()?)),
             3 => Ok(Constant::Nil),
+            4 => Ok(Constant::Int(self.read_i64()?)),
             _ => Err(application_error("二进制归档常量标记非法")),
         }
     }
@@ -1093,6 +1110,7 @@ impl<'a> BinReader<'a> {
                 target_finally_depth: self.read_usize(usize::MAX)?,
                 pop_stack: self.read_usize(usize::MAX)?,
             }),
+            61 => Ok(Instruction::FloorDiv),
             _ => Err(application_error("二进制归档字节码指令非法")),
         }
     }

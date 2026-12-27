@@ -102,6 +102,8 @@ pub(super) type FastMap<K, V> = HashMap<K, V, FastBuildHasher>;
 #[derive(Clone)]
 pub(super) enum FastType {
     Any,
+    Int,
+    Float,
     Number,
     String,
     Bytes,
@@ -133,6 +135,8 @@ impl FastType {
             {
                 match link.source.single_name().unwrap() {
                     "任意" => Self::Any,
+                    "整" => Self::Int,
+                    "浮" => Self::Float,
                     "数" => Self::Number,
                     "文" => Self::String,
                     "字节串" => Self::Bytes,
@@ -164,7 +168,9 @@ impl FastType {
     pub(super) fn fast_matches(&self, value: &VmValue) -> Option<bool> {
         Some(match self {
             Self::Any => true,
-            Self::Number => matches!(value, VmValue::Number(_)),
+            Self::Int => matches!(value, VmValue::Int(_)),
+            Self::Float => matches!(value, VmValue::Number(_)),
+            Self::Number => matches!(value, VmValue::Int(_) | VmValue::Number(_)),
             Self::String => matches!(value, VmValue::String(_)),
             Self::Bytes => matches!(value, VmValue::Bytes(_)),
             Self::Bool => matches!(value, VmValue::Bool(_)),
@@ -196,6 +202,8 @@ impl FastType {
     pub(super) fn display_expected(&self) -> Cow<'static, str> {
         match self {
             Self::Any => Cow::Borrowed("任意"),
+            Self::Int => Cow::Borrowed("整"),
+            Self::Float => Cow::Borrowed("浮"),
             Self::Number => Cow::Borrowed("数"),
             Self::String => Cow::Borrowed("文"),
             Self::Bytes => Cow::Borrowed("字节串"),
@@ -320,6 +328,7 @@ pub(super) enum ExecOp {
     Subtract,
     Multiply,
     Divide,
+    FloorDiv,
     Modulo,
     BitAnd,
     BitOr,
@@ -501,6 +510,7 @@ impl ExecChunk {
             .constants
             .iter()
             .map(|constant| match constant {
+                Constant::Int(value) => VmValue::Int(*value),
                 Constant::Number(value) => VmValue::Number(*value),
                 Constant::String(value) => VmValue::String(value.clone()),
                 Constant::Bool(value) => VmValue::Bool(*value),
@@ -830,6 +840,7 @@ fn lower_common_op(
         Instruction::Subtract => ExecOp::Subtract,
         Instruction::Multiply => ExecOp::Multiply,
         Instruction::Divide => ExecOp::Divide,
+        Instruction::FloorDiv => ExecOp::FloorDiv,
         Instruction::Modulo => ExecOp::Modulo,
         Instruction::BitAnd => ExecOp::BitAnd,
         Instruction::BitOr => ExecOp::BitOr,
