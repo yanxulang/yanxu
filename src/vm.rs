@@ -4459,7 +4459,7 @@ impl Vm {
                     return self.matches_object_link(value, base, environment, span);
                 };
                 match (base_name, value) {
-                    ("列", VmValue::List(items)) if arguments.len() == 1 => {
+                    ("列" | "只读列", VmValue::List(items)) if arguments.len() == 1 => {
                         for item in items.borrow().iter() {
                             if !self.value_matches_type(
                                 item,
@@ -4471,6 +4471,56 @@ impl Vm {
                             }
                         }
                         Ok(true)
+                    }
+                    ("可遍", VmValue::List(items)) if arguments.len() == 1 => {
+                        for item in items.borrow().iter() {
+                            if !self.value_matches_type(
+                                item,
+                                &arguments[0],
+                                environment.clone(),
+                                span,
+                            )? {
+                                return Ok(false);
+                            }
+                        }
+                        Ok(true)
+                    }
+                    ("可遍", VmValue::Tuple(items)) if arguments.len() == 1 => {
+                        for item in items.iter() {
+                            if !self.value_matches_type(
+                                item,
+                                &arguments[0],
+                                environment.clone(),
+                                span,
+                            )? {
+                                return Ok(false);
+                            }
+                        }
+                        Ok(true)
+                    }
+                    ("可遍", VmValue::Map(map)) if arguments.len() == 1 => {
+                        for (key, _) in &map.borrow().entries {
+                            if !self.value_matches_type(
+                                key,
+                                &arguments[0],
+                                environment.clone(),
+                                span,
+                            )? {
+                                return Ok(false);
+                            }
+                        }
+                        Ok(true)
+                    }
+                    ("可遍", VmValue::String(_)) if arguments.len() == 1 => self
+                        .value_matches_type(
+                            &VmValue::String(String::new()),
+                            &arguments[0],
+                            environment,
+                            span,
+                        ),
+                    ("可遍", VmValue::Iterator(_)) if arguments.len() == 1 => Ok(true),
+                    ("可遍", VmValue::Instance(instance)) if arguments.len() == 1 => {
+                        Ok(instance.borrow().class.method("遍").is_some())
                     }
                     ("典", VmValue::Map(map)) if arguments.len() == 2 => {
                         for (key, item) in &map.borrow().entries {
@@ -4506,7 +4556,11 @@ impl Vm {
                     ("遍器", VmValue::Iterator(_)) if arguments.len() == 1 => Ok(true),
                     ("任务", VmValue::Task(_)) if arguments.len() == 1 => Ok(true),
                     ("套接字", VmValue::Socket(_)) if arguments.is_empty() => Ok(true),
-                    _ if !matches!(base_name, "列" | "典" | "元" | "遍器" | "任务" | "套接字") => {
+                    _ if !matches!(
+                        base_name,
+                        "列" | "只读列" | "可遍" | "典" | "元" | "遍器" | "任务" | "套接字"
+                    ) =>
+                    {
                         self.matches_object_link(value, base, environment, span)
                     }
                     _ => Ok(false),
@@ -4539,7 +4593,16 @@ impl Vm {
                         "枚" => Some(matches!(value, VmValue::Enum(_))),
                         "模块" => Some(matches!(value, VmValue::Module(_))),
                         "对象" => Some(matches!(value, VmValue::Instance(_))),
-                        "列" => Some(matches!(value, VmValue::List(_))),
+                        "列" | "只读列" => Some(matches!(value, VmValue::List(_))),
+                        "可遍" => Some(match value {
+                            VmValue::List(_)
+                            | VmValue::Tuple(_)
+                            | VmValue::Map(_)
+                            | VmValue::String(_)
+                            | VmValue::Iterator(_) => true,
+                            VmValue::Instance(inst) => inst.borrow().class.method("遍").is_some(),
+                            _ => false,
+                        }),
                         "元" => Some(matches!(value, VmValue::Tuple(_))),
                         "典" => Some(matches!(value, VmValue::Map(_))),
                         "遍器" => Some(matches!(value, VmValue::Iterator(_))),

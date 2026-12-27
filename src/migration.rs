@@ -1,6 +1,17 @@
-//! 1.x 弃用登记与可重复的源码迁移。
+//! 1.x 弃用登记与 V2 源码自动迁移引擎（`yanxu 迁移` / `yanxu 迁` / `yanxu migrate`）。
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+use crate::ast::{
+    Expr, ExprKind, FieldDecl, InterpolationPart, LambdaBody, Literal, MatchArmBody, Parameter,
+    Stmt, StmtKind, TypeKind,
+};
+use crate::source::Span;
+use crate::token::TokenKind;
+use serde::Serialize;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum DiagnosticLevel {
     Note,
     Warning,
@@ -103,6 +114,970 @@ pub fn migrate(source: &str) -> (String, Vec<Finding>) {
     (migrated, findings)
 }
 
+/// V2 演进迁移报告中的单条发现或改写记录。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct V2MigrationItem {
+    pub rule: &'static str,
+    pub level: DiagnosticLevel,
+    pub line: usize,
+    pub column: usize,
+    pub auto_fixable: bool,
+    pub original: String,
+    pub replacement: Option<String>,
+    pub message: String,
+}
+
+impl V2MigrationItem {
+    pub fn render(&self, path: &str) -> String {
+        if let Some(replacement) = &self.replacement {
+            format!(
+                "{}[{}] {path}:{}:{}：{}（“{}” -> “{}”）",
+                self.level.label(),
+                self.rule,
+                self.line,
+                self.column,
+                self.message,
+                self.original,
+                replacement
+            )
+        } else {
+            format!(
+                "{}[{}] {path}:{}:{}：{}",
+                self.level.label(),
+                self.rule,
+                self.line,
+                self.column,
+                self.message
+            )
+        }
+    }
+}
+
+/// 对单个源码文本执行 V2 迁移后的完整计划与结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct V2MigrationPlan {
+    pub migrated: String,
+    pub changed: bool,
+    pub items: Vec<V2MigrationItem>,
+}
+
+impl V2MigrationPlan {
+    pub fn has_auto_fixes(&self) -> bool {
+        self.items.iter().any(|item| item.auto_fixable)
+    }
+}
+
+/// 仅分析源码中的 V2 迁移与建议项（不修改源码）。
+pub fn analyze_v2(source: &str) -> Vec<V2MigrationItem> {
+    migrate_v2(source).items
+}
+
+/// 对源码执行全部安全可重复的 V2 自动迁移，并返回改写结果及全部提示项。
+pub fn migrate_v2(source: &str) -> V2MigrationPlan {
+    let mut current = source.to_owned();
+    let mut items = Vec::new();
+
+    // 1. YXD001：既有 1.x 弃用标准模块名迁移（标准:csv -> 标准:CSV）
+    let (after_dep, dep_findings) = migrate(&current);
+    for finding in dep_findings {
+        items.push(V2MigrationItem {
+            rule: finding.deprecation.id,
+            level: finding.deprecation.level,
+            line: finding.line,
+            column: finding.column,
+            auto_fixable: true,
+            original: finding.deprecation.old.to_owned(),
+            replacement: Some(finding.deprecation.replacement.to_owned()),
+            message: finding.deprecation.message.to_owned(),
+        });
+    }
+    current = after_dep;
+
+    // 2. YXM002：裸容器类型（列 / 典）按初始化表达式或安全默认值自动参数化
+    let (after_bare, bare_items) = rewrite_bare_containers(&current);
+    items.extend(bare_items);
+    current = after_bare;
+
+    // 3. YXM003：展平 1.x 嵌套 `否则 / 若 ... 终 / 终` 为现代 `否则若`
+    let (after_else_if, else_if_items) = flatten_nested_else_if(&current);
+    items.extend(else_if_items);
+    current = after_else_if;
+
+    // 4. YXM004 / YXM005：1.x 兼容模块迁移建议（原生 整 / 位运算）
+    items.extend(collect_v2_advisories(&current));
+
+    items.sort_by_key(|item| (item.line, item.column, item.rule));
+    let changed = current != source;
+    V2MigrationPlan {
+        migrated: current,
+        changed,
+        items,
+    }
+}
+
+/// 递归收集路径下的 `.yx` 源码文件（支持单文件或目录，忽略构建与版本控制目录）。
+pub fn collect_yx_files(path: &Path) -> Result<Vec<PathBuf>, String> {
+    if path.is_file() {
+        return Ok(vec![path.to_path_buf()]);
+    }
+    if !path.is_dir() {
+        return Err(format!("路径不存在或不可读：{}", path.display()));
+    }
+    let mut files = Vec::new();
+    collect_yx_files_recursive(path, &mut files)?;
+    files.sort();
+    Ok(files)
+}
+
+fn collect_yx_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries =
+        fs::read_dir(dir).map_err(|err| format!("不能读取目录“{}”：{err}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|err| format!("遍历目录失败：{err}"))?;
+        let path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if path.is_dir() {
+            if matches!(
+                name_str.as_ref(),
+                ".git" | "target" | "node_modules" | ".yanxu" | ".yanbao"
+            ) {
+                continue;
+            }
+            collect_yx_files_recursive(&path, out)?;
+        } else if path.extension().and_then(|ext| ext.to_str()) == Some("yx") {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+/// 生成简洁的逐行差异文本，支持行数变化（如 `否则 / 若` 展平删除多余 `终` 行）。
+pub fn render_diff(path: &str, before: &str, after: &str) -> String {
+    if before == after {
+        return String::new();
+    }
+    let old_lines: Vec<&str> = before.lines().collect();
+    let new_lines: Vec<&str> = after.lines().collect();
+    let mut out = format!("--- {path}\n+++ {path}（迁移后）\n");
+
+    let n = old_lines.len();
+    let m = new_lines.len();
+    let mut dp = vec![vec![0usize; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            dp[i][j] = if old_lines[i] == new_lines[j] {
+                dp[i + 1][j + 1] + 1
+            } else {
+                dp[i + 1][j].max(dp[i][j + 1])
+            };
+        }
+    }
+    let mut i = 0;
+    let mut j = 0;
+    while i < n && j < m {
+        if old_lines[i] == new_lines[j] {
+            i += 1;
+            j += 1;
+        } else if dp[i + 1][j] >= dp[i][j + 1] {
+            out.push_str(&format!("-{}\n", old_lines[i]));
+            i += 1;
+        } else {
+            out.push_str(&format!("+{}\n", new_lines[j]));
+            j += 1;
+        }
+    }
+    while i < n {
+        out.push_str(&format!("-{}\n", old_lines[i]));
+        i += 1;
+    }
+    while j < m {
+        out.push_str(&format!("+{}\n", new_lines[j]));
+        j += 1;
+    }
+    out
+}
+
+struct LineIndex {
+    line_starts: Vec<usize>,
+}
+
+impl LineIndex {
+    fn new(source: &str) -> Self {
+        let mut line_starts = vec![0usize];
+        for (idx, byte) in source.bytes().enumerate() {
+            if byte == b'\n' {
+                line_starts.push(idx + 1);
+            }
+        }
+        Self { line_starts }
+    }
+
+    fn byte_offset(&self, source: &str, line: usize, col: usize) -> Option<usize> {
+        let line_idx = line.checked_sub(1)?;
+        let start = *self.line_starts.get(line_idx)?;
+        let line_end = self
+            .line_starts
+            .get(line_idx + 1)
+            .copied()
+            .unwrap_or(source.len());
+        let slice = &source[start..line_end];
+        let target_chars = col.checked_sub(1)?;
+        if target_chars == 0 {
+            return Some(start);
+        }
+        let mut chars = slice.char_indices();
+        for _ in 0..target_chars {
+            chars.next()?;
+        }
+        match chars.next() {
+            Some((rel, _)) => Some(start + rel),
+            None => Some(line_end),
+        }
+    }
+
+    fn span_bytes(&self, source: &str, span: &Span) -> Option<(usize, usize)> {
+        let start = self.byte_offset(source, span.line, span.column)?;
+        let end = self.byte_offset(source, span.end_line, span.end_column)?;
+        (start <= end && end <= source.len()).then_some((start, end))
+    }
+
+    fn line_bounds(&self, source: &str, line: usize) -> Option<(usize, usize)> {
+        let line_idx = line.checked_sub(1)?;
+        let start = *self.line_starts.get(line_idx)?;
+        let end = self
+            .line_starts
+            .get(line_idx + 1)
+            .copied()
+            .unwrap_or(source.len());
+        Some((start, end))
+    }
+}
+
+struct TextEdit {
+    start: usize,
+    end: usize,
+    replacement: String,
+    item: V2MigrationItem,
+}
+
+fn rewrite_bare_containers(source: &str) -> (String, Vec<V2MigrationItem>) {
+    let Ok(statements) = crate::parse(source) else {
+        return (source.to_owned(), Vec::new());
+    };
+    let line_index = LineIndex::new(source);
+    let mut edits = Vec::new();
+    for stmt in &statements {
+        collect_bare_in_stmt(stmt, source, &line_index, &mut edits);
+    }
+    if edits.is_empty() {
+        return (source.to_owned(), Vec::new());
+    }
+    edits.sort_by_key(|edit| (edit.start, edit.end));
+    edits.dedup_by(|a, b| a.start == b.start && a.end == b.end);
+
+    let mut migrated = source.to_owned();
+    let mut items = Vec::with_capacity(edits.len());
+    for edit in edits.iter().rev() {
+        if edit.start <= edit.end && edit.end <= migrated.len() {
+            migrated.replace_range(edit.start..edit.end, &edit.replacement);
+        }
+    }
+    for edit in edits {
+        items.push(edit.item);
+    }
+    if crate::parse(&migrated).is_ok() {
+        (migrated, items)
+    } else {
+        (source.to_owned(), Vec::new())
+    }
+}
+
+fn collect_bare_in_stmt(
+    stmt: &Stmt,
+    source: &str,
+    line_index: &LineIndex,
+    edits: &mut Vec<TextEdit>,
+) {
+    match &stmt.kind {
+        StmtKind::Let {
+            type_ref, value, ..
+        } => {
+            if let Some(tr) = type_ref {
+                collect_bare_in_type_kind(&tr.kind, Some(value), source, line_index, edits);
+            }
+            collect_bare_in_expr(value, source, line_index, edits);
+        }
+        StmtKind::Destructure { value, .. }
+        | StmtKind::Print(value)
+        | StmtKind::Expression(value)
+        | StmtKind::Throw(value) => {
+            collect_bare_in_expr(value, source, line_index, edits);
+        }
+        StmtKind::Set { target, value } | StmtKind::CompoundSet { target, value, .. } => {
+            collect_bare_in_expr(target, source, line_index, edits);
+            collect_bare_in_expr(value, source, line_index, edits);
+        }
+        StmtKind::If {
+            condition,
+            then_branch,
+            else_if_branches,
+            else_branch,
+        } => {
+            collect_bare_in_expr(condition, source, line_index, edits);
+            for s in then_branch {
+                collect_bare_in_stmt(s, source, line_index, edits);
+            }
+            for (cond, body) in else_if_branches {
+                collect_bare_in_expr(cond, source, line_index, edits);
+                for s in body {
+                    collect_bare_in_stmt(s, source, line_index, edits);
+                }
+            }
+            for s in else_branch {
+                collect_bare_in_stmt(s, source, line_index, edits);
+            }
+        }
+        StmtKind::Match { subject, arms } => {
+            collect_bare_in_expr(subject, source, line_index, edits);
+            for arm in arms {
+                if let Some(guard) = &arm.guard {
+                    collect_bare_in_expr(guard, source, line_index, edits);
+                }
+                match &arm.body {
+                    MatchArmBody::Expr(expr) => {
+                        collect_bare_in_expr(expr, source, line_index, edits)
+                    }
+                    MatchArmBody::Stmt(s) => collect_bare_in_stmt(s, source, line_index, edits),
+                    MatchArmBody::Block(stmts) => {
+                        for s in stmts {
+                            collect_bare_in_stmt(s, source, line_index, edits);
+                        }
+                    }
+                }
+            }
+        }
+        StmtKind::While { condition, body } => {
+            collect_bare_in_expr(condition, source, line_index, edits);
+            for s in body {
+                collect_bare_in_stmt(s, source, line_index, edits);
+            }
+        }
+        StmtKind::For { iterable, body, .. } => {
+            collect_bare_in_expr(iterable, source, line_index, edits);
+            for s in body {
+                collect_bare_in_stmt(s, source, line_index, edits);
+            }
+        }
+        StmtKind::Try {
+            try_branch,
+            catch_branch,
+            finally_branch,
+            ..
+        } => {
+            for s in try_branch {
+                collect_bare_in_stmt(s, source, line_index, edits);
+            }
+            for s in catch_branch {
+                collect_bare_in_stmt(s, source, line_index, edits);
+            }
+            if let Some(finally_stmts) = finally_branch {
+                for s in finally_stmts {
+                    collect_bare_in_stmt(s, source, line_index, edits);
+                }
+            }
+        }
+        StmtKind::Return(Some(expr)) => collect_bare_in_expr(expr, source, line_index, edits),
+        StmtKind::Function {
+            params,
+            return_type,
+            body,
+            ..
+        } => {
+            collect_bare_in_params(params, source, line_index, edits);
+            if let Some(ret) = return_type {
+                collect_bare_in_type_kind(&ret.kind, None, source, line_index, edits);
+            }
+            for s in body {
+                collect_bare_in_stmt(s, source, line_index, edits);
+            }
+        }
+        StmtKind::Class {
+            superclass_args,
+            protocol_args,
+            fields,
+            methods,
+            ..
+        } => {
+            for tr in superclass_args {
+                collect_bare_in_type_kind(&tr.kind, None, source, line_index, edits);
+            }
+            for args in protocol_args {
+                for tr in args {
+                    collect_bare_in_type_kind(&tr.kind, None, source, line_index, edits);
+                }
+            }
+            collect_bare_in_fields(fields, source, line_index, edits);
+            for m in methods {
+                collect_bare_in_stmt(m, source, line_index, edits);
+            }
+        }
+        StmtKind::Enum {
+            variants, methods, ..
+        } => {
+            for variant in variants {
+                for field in &variant.fields {
+                    collect_bare_in_type_kind(
+                        &field.type_ref.kind,
+                        None,
+                        source,
+                        line_index,
+                        edits,
+                    );
+                }
+            }
+            for m in methods {
+                collect_bare_in_stmt(m, source, line_index, edits);
+            }
+        }
+        StmtKind::Protocol {
+            fields, methods, ..
+        } => {
+            collect_bare_in_fields(fields, source, line_index, edits);
+            for m in methods {
+                collect_bare_in_stmt(m, source, line_index, edits);
+            }
+        }
+        StmtKind::Return(None)
+        | StmtKind::Break
+        | StmtKind::Continue
+        | StmtKind::Import { .. }
+        | StmtKind::ImportMembers { .. } => {}
+    }
+}
+
+fn collect_bare_in_params(
+    params: &[Parameter],
+    source: &str,
+    line_index: &LineIndex,
+    edits: &mut Vec<TextEdit>,
+) {
+    for param in params {
+        if let Some(tr) = &param.type_ref {
+            collect_bare_in_type_kind(&tr.kind, param.default.as_ref(), source, line_index, edits);
+        }
+        if let Some(default) = &param.default {
+            collect_bare_in_expr(default, source, line_index, edits);
+        }
+    }
+}
+
+fn collect_bare_in_fields(
+    fields: &[FieldDecl],
+    source: &str,
+    line_index: &LineIndex,
+    edits: &mut Vec<TextEdit>,
+) {
+    for field in fields {
+        collect_bare_in_type_kind(
+            &field.type_ref.kind,
+            field.initial.as_ref(),
+            source,
+            line_index,
+            edits,
+        );
+        if let Some(initial) = &field.initial {
+            collect_bare_in_expr(initial, source, line_index, edits);
+        }
+    }
+}
+
+fn collect_bare_in_expr(
+    expr: &Expr,
+    source: &str,
+    line_index: &LineIndex,
+    edits: &mut Vec<TextEdit>,
+) {
+    match &expr.kind {
+        ExprKind::StringInterpolation(parts) => {
+            for part in parts {
+                if let InterpolationPart::Expr(inner) = part {
+                    collect_bare_in_expr(inner, source, line_index, edits);
+                }
+            }
+        }
+        ExprKind::List(items) | ExprKind::Tuple(items) => {
+            for item in items {
+                collect_bare_in_expr(item, source, line_index, edits);
+            }
+        }
+        ExprKind::Map(entries) => {
+            for (k, v) in entries {
+                collect_bare_in_expr(k, source, line_index, edits);
+                collect_bare_in_expr(v, source, line_index, edits);
+            }
+        }
+        ExprKind::Unary { right, .. } | ExprKind::Await { task: right } => {
+            collect_bare_in_expr(right, source, line_index, edits);
+        }
+        ExprKind::Binary { left, right, .. } => {
+            collect_bare_in_expr(left, source, line_index, edits);
+            collect_bare_in_expr(right, source, line_index, edits);
+        }
+        // Runtime `值 是 列` / `值 是 典` checks remain valid in V2; only recurse into `value`.
+        ExprKind::TypeTest { value, .. } => {
+            collect_bare_in_expr(value, source, line_index, edits);
+        }
+        ExprKind::TypeApply { target, type_args } => {
+            collect_bare_in_expr(target, source, line_index, edits);
+            for arg in type_args {
+                collect_bare_in_type_kind(&arg.kind, None, source, line_index, edits);
+            }
+        }
+        ExprKind::Call { callee, arguments } => {
+            collect_bare_in_expr(callee, source, line_index, edits);
+            for arg in arguments {
+                collect_bare_in_expr(arg, source, line_index, edits);
+            }
+        }
+        ExprKind::Get { object, .. } => collect_bare_in_expr(object, source, line_index, edits),
+        ExprKind::Index { object, index } => {
+            collect_bare_in_expr(object, source, line_index, edits);
+            collect_bare_in_expr(index, source, line_index, edits);
+        }
+        ExprKind::Slice { object, start, end } => {
+            collect_bare_in_expr(object, source, line_index, edits);
+            if let Some(s) = start {
+                collect_bare_in_expr(s, source, line_index, edits);
+            }
+            if let Some(e) = end {
+                collect_bare_in_expr(e, source, line_index, edits);
+            }
+        }
+        ExprKind::Lambda {
+            params,
+            return_type,
+            body,
+            ..
+        } => {
+            collect_bare_in_params(params, source, line_index, edits);
+            if let Some(ret) = return_type {
+                collect_bare_in_type_kind(&ret.kind, None, source, line_index, edits);
+            }
+            match body {
+                LambdaBody::Expr(inner) => collect_bare_in_expr(inner, source, line_index, edits),
+                LambdaBody::Block(stmts) => {
+                    for s in stmts {
+                        collect_bare_in_stmt(s, source, line_index, edits);
+                    }
+                }
+            }
+        }
+        ExprKind::Match { subject, arms } => {
+            collect_bare_in_expr(subject, source, line_index, edits);
+            for arm in arms {
+                if let Some(guard) = &arm.guard {
+                    collect_bare_in_expr(guard, source, line_index, edits);
+                }
+                match &arm.body {
+                    MatchArmBody::Expr(inner) => {
+                        collect_bare_in_expr(inner, source, line_index, edits)
+                    }
+                    MatchArmBody::Stmt(s) => collect_bare_in_stmt(s, source, line_index, edits),
+                    MatchArmBody::Block(stmts) => {
+                        for s in stmts {
+                            collect_bare_in_stmt(s, source, line_index, edits);
+                        }
+                    }
+                }
+            }
+        }
+        ExprKind::Literal(_) | ExprKind::Variable(_) | ExprKind::This | ExprKind::Super { .. } => {}
+    }
+}
+
+fn collect_bare_in_type_kind(
+    kind: &TypeKind,
+    init_expr: Option<&Expr>,
+    source: &str,
+    line_index: &LineIndex,
+    edits: &mut Vec<TextEdit>,
+) {
+    match kind {
+        TypeKind::Named(path) => {
+            let Some(name) = path.single_name() else {
+                return;
+            };
+            if name != "列" && name != "典" {
+                return;
+            }
+            let Some((start, end)) = line_index.span_bytes(source, &path.span) else {
+                return;
+            };
+            if &source[start..end] != name {
+                return;
+            }
+            let replacement = if name == "列" {
+                infer_list_annotation(init_expr)
+            } else {
+                infer_map_annotation(init_expr)
+            };
+            edits.push(TextEdit {
+                start,
+                end,
+                replacement: replacement.clone(),
+                item: V2MigrationItem {
+                    rule: "YXM002",
+                    level: DiagnosticLevel::Warning,
+                    line: path.span.line,
+                    column: path.span.column,
+                    auto_fixable: true,
+                    original: name.to_owned(),
+                    replacement: Some(replacement),
+                    message: format!("裸容器类型“{name}”在 2.0 中须显式参数化"),
+                },
+            });
+        }
+        TypeKind::Union(variants) => {
+            for v in variants {
+                collect_bare_in_type_kind(v, None, source, line_index, edits);
+            }
+        }
+        TypeKind::Nullable(inner) => {
+            collect_bare_in_type_kind(inner, init_expr, source, line_index, edits);
+        }
+        TypeKind::Generic { arguments, .. } => {
+            for arg in arguments {
+                collect_bare_in_type_kind(arg, None, source, line_index, edits);
+            }
+        }
+        TypeKind::Function { parameters, result } => {
+            for p in parameters {
+                collect_bare_in_type_kind(p, None, source, line_index, edits);
+            }
+            collect_bare_in_type_kind(result, None, source, line_index, edits);
+        }
+    }
+}
+
+fn infer_list_annotation(init_expr: Option<&Expr>) -> String {
+    if let Some(expr) = init_expr
+        && let ExprKind::List(items) = &expr.kind
+        && !items.is_empty()
+        && let Some(elem) = infer_union_expr_type(items)
+    {
+        return format!("列<{elem}>");
+    }
+    "列<任意>".to_owned()
+}
+
+fn infer_map_annotation(init_expr: Option<&Expr>) -> String {
+    if let Some(expr) = init_expr
+        && let ExprKind::Map(entries) = &expr.kind
+        && !entries.is_empty()
+    {
+        let keys: Vec<Expr> = entries.iter().map(|(k, _)| k.clone()).collect();
+        let vals: Vec<Expr> = entries.iter().map(|(_, v)| v.clone()).collect();
+        let key_ty = infer_union_expr_type(&keys).unwrap_or_else(|| "文".to_owned());
+        let val_ty = infer_union_expr_type(&vals).unwrap_or_else(|| "任意".to_owned());
+        return format!("典<{key_ty}，{val_ty}>");
+    }
+    "典<文，任意>".to_owned()
+}
+
+fn infer_union_expr_type(exprs: &[Expr]) -> Option<String> {
+    let mut types = Vec::new();
+    for expr in exprs {
+        let ty = infer_simple_expr_type(expr)?;
+        if !types.contains(&ty) {
+            types.push(ty);
+        }
+    }
+    if types.is_empty() {
+        return None;
+    }
+    if types.contains(&"整".to_owned()) && types.contains(&"浮".to_owned()) {
+        types.retain(|t| t != "整" && t != "浮");
+        if !types.contains(&"数".to_owned()) {
+            types.push("数".to_owned());
+        }
+    }
+    Some(types.join("|"))
+}
+
+fn infer_simple_expr_type(expr: &Expr) -> Option<String> {
+    match &expr.kind {
+        ExprKind::Literal(Literal::Int(_)) => Some("整".to_owned()),
+        ExprKind::Literal(Literal::Number(_)) => Some("浮".to_owned()),
+        ExprKind::Literal(Literal::String(_)) | ExprKind::StringInterpolation(_) => {
+            Some("文".to_owned())
+        }
+        ExprKind::Literal(Literal::Bool(_)) => Some("理".to_owned()),
+        ExprKind::Literal(Literal::Nil) => Some("空".to_owned()),
+        ExprKind::Unary {
+            operator: TokenKind::Minus,
+            right,
+        } => match &right.kind {
+            ExprKind::Literal(Literal::Int(_)) => Some("整".to_owned()),
+            ExprKind::Literal(Literal::Number(_)) => Some("浮".to_owned()),
+            _ => None,
+        },
+        ExprKind::List(items) if !items.is_empty() => {
+            Some(format!("列<{}>", infer_union_expr_type(items)?))
+        }
+        ExprKind::Tuple(items) if !items.is_empty() => {
+            let mut parts = Vec::with_capacity(items.len());
+            for item in items {
+                parts.push(infer_simple_expr_type(item)?);
+            }
+            Some(format!("元<{}>", parts.join("，")))
+        }
+        ExprKind::Map(entries) if !entries.is_empty() => {
+            let keys: Vec<Expr> = entries.iter().map(|(k, _)| k.clone()).collect();
+            let vals: Vec<Expr> = entries.iter().map(|(_, v)| v.clone()).collect();
+            Some(format!(
+                "典<{}，{}>",
+                infer_union_expr_type(&keys)?,
+                infer_union_expr_type(&vals)?
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn flatten_nested_else_if(source: &str) -> (String, Vec<V2MigrationItem>) {
+    let mut current = source.to_owned();
+    let mut items = Vec::new();
+    for _ in 0..32 {
+        let Some((next, item)) = flatten_one_nested_else_if(&current) else {
+            break;
+        };
+        items.push(item);
+        current = next;
+    }
+    (current, items)
+}
+
+fn flatten_one_nested_else_if(source: &str) -> Option<(String, V2MigrationItem)> {
+    let statements = crate::parse(source).ok()?;
+    let tokens = crate::lexer::scan(source).ok()?;
+    let line_index = LineIndex::new(source);
+    let (outer_span, inner_span) = find_first_nested_else_if(&statements)?;
+    let (outer_start, outer_end) = line_index.span_bytes(source, &outer_span)?;
+    let (inner_start, inner_end) = line_index.span_bytes(source, &inner_span)?;
+
+    // Locate the `否则` token immediately preceding `inner_span` inside `outer_span`.
+    let mut else_token_bytes: Option<(usize, usize, usize, usize)> = None;
+    let mut outer_end_token_bytes: Option<(usize, usize, usize)> = None;
+    for tok in &tokens {
+        let Some((ts, te)) = line_index.span_bytes(source, &tok.span) else {
+            continue;
+        };
+        if ts < outer_start || te > outer_end {
+            continue;
+        }
+        if matches!(tok.kind, TokenKind::Else) && te <= inner_start {
+            else_token_bytes = Some((ts, te, tok.line, tok.column));
+        }
+        if matches!(tok.kind, TokenKind::End) && ts >= inner_end {
+            outer_end_token_bytes = Some((ts, te, tok.line));
+        }
+    }
+    let (else_start, else_end, else_line, else_col) = else_token_bytes?;
+    let (end_start, end_end, end_line) = outer_end_token_bytes?;
+
+    // Ensure there are no comments or non-whitespace tokens between `否则` and inner `若`,
+    // nor between inner `终` and outer `终`.
+    let between_else_if = &source[else_end..inner_start];
+    if !between_else_if.chars().all(char::is_whitespace) {
+        return None;
+    }
+    let between_ends = &source[inner_end..end_start];
+    if !between_ends
+        .chars()
+        .all(|c| c.is_whitespace() || c == ';' || c == '；')
+    {
+        return None;
+    }
+    // Verify the outer `终` occupies its own line without trailing comments.
+    let (end_line_start, end_line_end) = line_index.line_bounds(source, end_line)?;
+    let before_end_on_line = &source[end_line_start..end_start];
+    let after_end_on_line = &source[end_end..end_line_end];
+    if !before_end_on_line.chars().all(char::is_whitespace)
+        || !after_end_on_line
+            .chars()
+            .all(|c| c.is_whitespace() || c == ';' || c == '；')
+    {
+        return None;
+    }
+    if !source[inner_start..].starts_with('若') {
+        return None;
+    }
+    let if_char_len = '若'.len_utf8();
+
+    // Build rewritten text:
+    // 1) prefix before `否则` + `"否则若"` + remainder of inner `if` header line
+    // 2) dedent lines inside inner `if` (from inner_span.line + 1 through inner_span.end_line)
+    // 3) skip the redundant outer `终` line
+    // 4) suffix after outer `终` line
+    let mut candidate = String::with_capacity(source.len());
+    candidate.push_str(&source[..else_start]);
+    candidate.push_str("否则若");
+    let (_, inner_header_line_end) = line_index.line_bounds(source, inner_span.line)?;
+    let header_rest_start = inner_start + if_char_len;
+    let header_rest_end = inner_header_line_end.min(end_line_start);
+    candidate.push_str(&source[header_rest_start..header_rest_end]);
+
+    if inner_span.end_line > inner_span.line {
+        for line_no in (inner_span.line + 1)..=inner_span.end_line {
+            if line_no >= end_line {
+                break;
+            }
+            let (ls, le) = line_index.line_bounds(source, line_no)?;
+            let slice = &source[ls..le];
+            if let Some(stripped) = slice.strip_prefix("    ") {
+                candidate.push_str(stripped);
+            } else if let Some(stripped) = slice.strip_prefix('\t') {
+                candidate.push_str(stripped);
+            } else {
+                candidate.push_str(slice);
+            }
+        }
+    }
+    // Preserve any blank lines strictly between inner_span.end_line and end_line.
+    if inner_span.end_line + 1 < end_line {
+        let (gap_start, _) = line_index.line_bounds(source, inner_span.end_line + 1)?;
+        candidate.push_str(&source[gap_start..end_line_start]);
+    }
+    candidate.push_str(&source[end_line_end..]);
+
+    // Safety check: rewritten file must still parse cleanly!
+    if crate::parse(&candidate).is_err() {
+        return None;
+    }
+
+    Some((
+        candidate,
+        V2MigrationItem {
+            rule: "YXM003",
+            level: DiagnosticLevel::Note,
+            line: else_line,
+            column: else_col,
+            auto_fixable: true,
+            original: "否则 / 若".to_owned(),
+            replacement: Some("否则若".to_owned()),
+            message: "嵌套的“否则 / 若”可展平为现代“否则若”分支".to_owned(),
+        },
+    ))
+}
+
+fn find_first_nested_else_if(stmts: &[Stmt]) -> Option<(Span, Span)> {
+    for stmt in stmts {
+        if let Some(found) = find_nested_else_if_in_stmt(stmt) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn find_nested_else_if_in_stmt(stmt: &Stmt) -> Option<(Span, Span)> {
+    match &stmt.kind {
+        StmtKind::If {
+            then_branch,
+            else_if_branches,
+            else_branch,
+            ..
+        } => {
+            if else_branch.len() == 1 && matches!(else_branch[0].kind, StmtKind::If { .. }) {
+                return Some((stmt.span.clone(), else_branch[0].span.clone()));
+            }
+            if let Some(found) = find_first_nested_else_if(then_branch) {
+                return Some(found);
+            }
+            for (_, body) in else_if_branches {
+                if let Some(found) = find_first_nested_else_if(body) {
+                    return Some(found);
+                }
+            }
+            find_first_nested_else_if(else_branch)
+        }
+        StmtKind::While { body, .. }
+        | StmtKind::For { body, .. }
+        | StmtKind::Function { body, .. } => find_first_nested_else_if(body),
+        StmtKind::Try {
+            try_branch,
+            catch_branch,
+            finally_branch,
+            ..
+        } => find_first_nested_else_if(try_branch)
+            .or_else(|| find_first_nested_else_if(catch_branch))
+            .or_else(|| {
+                finally_branch
+                    .as_deref()
+                    .and_then(find_first_nested_else_if)
+            }),
+        StmtKind::Class { methods, .. } | StmtKind::Enum { methods, .. } => {
+            find_first_nested_else_if(methods)
+        }
+        StmtKind::Match { arms, .. } => {
+            for arm in arms {
+                match &arm.body {
+                    MatchArmBody::Stmt(s) => {
+                        if let Some(found) = find_nested_else_if_in_stmt(s) {
+                            return Some(found);
+                        }
+                    }
+                    MatchArmBody::Block(stmts) => {
+                        if let Some(found) = find_first_nested_else_if(stmts) {
+                            return Some(found);
+                        }
+                    }
+                    MatchArmBody::Expr(_) => {}
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn collect_v2_advisories(source: &str) -> Vec<V2MigrationItem> {
+    let Ok(statements) = crate::parse(source) else {
+        return Vec::new();
+    };
+    let mut items = Vec::new();
+    for stmt in &statements {
+        let path = match &stmt.kind {
+            StmtKind::Import { path, .. } | StmtKind::ImportMembers { path, .. } => path.as_str(),
+            _ => continue,
+        };
+        if path == "标准:整64" {
+            items.push(V2MigrationItem {
+                rule: "YXM004",
+                level: DiagnosticLevel::Note,
+                line: stmt.span.line,
+                column: stmt.span.column,
+                auto_fixable: false,
+                original: "标准:整64".to_owned(),
+                replacement: None,
+                message: "言序 2.0 已内置原生 64 位整数“整”与精确“整除”，有符号算术热点可逐步迁移至原生“整”（若依赖 64 位回绕或无符号语义可保留 标准:整64）".to_owned(),
+            });
+        } else if path == "标准:位运算" {
+            items.push(V2MigrationItem {
+                rule: "YXM005",
+                level: DiagnosticLevel::Note,
+                line: stmt.span.line,
+                column: stmt.span.column,
+                auto_fixable: false,
+                original: "标准:位运算".to_owned(),
+                replacement: None,
+                message: "言序 2.0 已内置原生 64 位位运算符（& | ^ ~ << >> >>>），可直接替代 标准:位运算 包装调用".to_owned(),
+            });
+        }
+    }
+    items
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -115,5 +1090,74 @@ mod tests {
         assert!(migrated.contains("定 文本 为「标准:csv」"));
         assert!(migrated.contains("引「标准:CSV」为 表"));
         assert_eq!(findings[0].deprecation.id, "YXD001");
+    }
+
+    #[test]
+    fn v2_migrates_bare_containers_flattens_else_if_and_emits_advisories_idempotently() {
+        let source = r#"引「标准:csv」为 表；
+引「标准:整64」为 整64；
+引「标准:位运算」为 位运算；
+定 名录：列 为【「子路」，「颜回」】；
+令 成绩：典 为 {「子路」：95，「颜回」：98}；
+法 加工（入：列）：典 则
+    归 {「原」：入}；
+终
+若 成绩【「子路」】 大于 90 则
+    言 「优」；
+否则
+    若 成绩【「子路」】 大于 60 则
+        言 「良」；
+    否则
+        言 「待提升」；
+    终
+终
+定 检查：理 为 名录 是 列；
+"#;
+        let first = migrate_v2(source);
+        assert!(first.changed);
+        assert!(first.migrated.contains("引「标准:CSV」为 表；"));
+        assert!(
+            first
+                .migrated
+                .contains("定 名录：列<文> 为【「子路」，「颜回」】；")
+        );
+        assert!(
+            first
+                .migrated
+                .contains("令 成绩：典<文，整> 为 {「子路」：95，「颜回」：98}；")
+        );
+        assert!(
+            first
+                .migrated
+                .contains("法 加工（入：列<任意>）：典<文，任意> 则")
+        );
+        assert!(
+            first
+                .migrated
+                .contains("否则若 成绩【「子路」】 大于 60 则")
+        );
+        // Runtime type test `名录 是 列` MUST stay untouched.
+        assert!(first.migrated.contains("定 检查：理 为 名录 是 列；"));
+        assert!(first.items.iter().any(|i| i.rule == "YXD001"));
+        assert!(first.items.iter().any(|i| i.rule == "YXM002"));
+        assert!(first.items.iter().any(|i| i.rule == "YXM003"));
+        assert!(
+            first
+                .items
+                .iter()
+                .any(|i| i.rule == "YXM004" && !i.auto_fixable)
+        );
+        assert!(
+            first
+                .items
+                .iter()
+                .any(|i| i.rule == "YXM005" && !i.auto_fixable)
+        );
+
+        // Second pass must be 100% idempotent with zero auto-fixable items left.
+        let second = migrate_v2(&first.migrated);
+        assert!(!second.changed);
+        assert!(!second.has_auto_fixes());
+        assert_eq!(second.migrated, first.migrated);
     }
 }

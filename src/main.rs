@@ -68,7 +68,7 @@ fn main() -> ExitCode {
     }
     if args
         .first()
-        .is_some_and(|command| command == "迁" || command == "migrate")
+        .is_some_and(|command| command == "迁" || command == "迁移" || command == "migrate")
     {
         return migration_command(&args[1..]);
     }
@@ -586,11 +586,13 @@ enum MigrationMode {
 fn migration_command(arguments: &[String]) -> ExitCode {
     let mut path = None;
     let mut mode = MigrationMode::Diff;
+    let mut json = false;
     for argument in arguments {
         match argument.as_str() {
             "--检查" | "--check" => mode = MigrationMode::Check,
             "--差异" | "--diff" => mode = MigrationMode::Diff,
             "--写" | "--write" => mode = MigrationMode::Write,
+            "--json" => json = true,
             argument if argument.starts_with('-') => {
                 return fail(format!("不识迁移选项“{argument}”"));
             }
@@ -599,38 +601,137 @@ fn migration_command(arguments: &[String]) -> ExitCode {
         }
     }
     let Some(path) = path else {
-        return fail("迁移须给出 .yx 文卷路径");
+        return fail("迁移须给出 .yx 文卷或目录路径");
     };
-    let (canonical, source) = match module_source_file(Path::new(path)) {
-        Ok(source) => source,
-        Err(error) => return fail(error),
+    let target = Path::new(path);
+    let files: Vec<PathBuf> = if target.is_dir() {
+        match yanxu::migration::collect_yx_files(target) {
+            Ok(files) if files.is_empty() => {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "schema_version": 2,
+                            "target": path,
+                            "files_scanned": 0,
+                            "files_changed": 0,
+                            "auto_fixable": 0,
+                            "advisories": 0,
+                            "files": []
+                        })
+                    );
+                } else {
+                    println!("未在“{path}”找到 .yx 文卷");
+                }
+                return ExitCode::SUCCESS;
+            }
+            Ok(files) => files,
+            Err(error) => return fail(error),
+        }
+    } else {
+        vec![target.to_path_buf()]
     };
-    let (migrated, findings) = yanxu::migration::migrate(&source);
-    if findings.is_empty() {
-        println!("无需迁移：{path}");
-        return ExitCode::SUCCESS;
-    }
-    for finding in &findings {
-        println!("{}", finding.render(path));
-    }
-    match mode {
-        MigrationMode::Check => ExitCode::from(1),
-        MigrationMode::Diff => {
-            println!("--- {path}\n+++ {path}（迁移后）");
-            for (before, after) in source.lines().zip(migrated.lines()) {
-                if before != after {
-                    println!("-{before}\n+{after}");
+
+    let mut json_files = Vec::new();
+    let mut total_auto_fixes = 0usize;
+    let mut total_advisories = 0usize;
+    let mut files_changed = 0usize;
+
+    for file_path in &files {
+        let display_path = if files.len() == 1 && !target.is_dir() {
+            path.to_owned()
+        } else {
+            file_path.display().to_string()
+        };
+        let (canonical, source) = match module_source_file(file_path) {
+            Ok(source) => source,
+            Err(error) => return fail(error),
+        };
+        let plan = yanxu::migration::migrate_v2(&source);
+        let auto_count = plan.items.iter().filter(|i| i.auto_fixable).count();
+        let adv_count = plan.items.len() - auto_count;
+        total_auto_fixes += auto_count;
+        total_advisories += adv_count;
+
+        if plan.changed {
+            files_changed += 1;
+        }
+        let diff_text = if plan.changed {
+            yanxu::migration::render_diff(&display_path, &source, &plan.migrated)
+        } else {
+            String::new()
+        };
+
+        if mode == MigrationMode::Write
+            && plan.changed
+            && let Err(error) = fs::write(&canonical, &plan.migrated)
+        {
+            return fail(format!("不能写入“{display_path}”：{error}"));
+        }
+
+        if json {
+            json_files.push(serde_json::json!({
+                "path": display_path,
+                "changed": plan.changed,
+                "written": mode == MigrationMode::Write && plan.changed,
+                "items": plan.items,
+                "diff": diff_text,
+            }));
+        } else {
+            for item in &plan.items {
+                println!("{}", item.render(&display_path));
+            }
+            match mode {
+                MigrationMode::Check => {}
+                MigrationMode::Diff => {
+                    if !diff_text.is_empty() {
+                        print!("{diff_text}");
+                    }
+                }
+                MigrationMode::Write => {
+                    if plan.changed {
+                        println!("已迁移：{display_path}");
+                    }
                 }
             }
-            ExitCode::SUCCESS
         }
-        MigrationMode::Write => match fs::write(&canonical, migrated) {
-            Ok(()) => {
-                println!("已迁移：{path}");
-                ExitCode::SUCCESS
-            }
-            Err(error) => fail(format!("不能写入“{path}”：{error}")),
-        },
+    }
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "schema_version": 2,
+                "target": path,
+                "mode": match mode {
+                    MigrationMode::Check => "check",
+                    MigrationMode::Diff => "diff",
+                    MigrationMode::Write => "write",
+                },
+                "files_scanned": files.len(),
+                "files_changed": files_changed,
+                "auto_fixable": total_auto_fixes,
+                "advisories": total_advisories,
+                "files": json_files,
+            }))
+            .expect("serialize migration json")
+        );
+    } else if total_auto_fixes == 0 && total_advisories == 0 {
+        println!("无需迁移：{path}");
+    } else if target.is_dir() {
+        println!(
+            "共扫描 {} 卷：{} 卷含自动迁移（{} 项可自动改写，{} 项建议）",
+            files.len(),
+            files_changed,
+            total_auto_fixes,
+            total_advisories
+        );
+    }
+
+    if mode == MigrationMode::Check && total_auto_fixes > 0 {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
     }
 }
 
@@ -1071,7 +1172,8 @@ fn help() {
   yanxu 试 [目录] [--筛 词] [--并发 N] [--超时 ms] [--json]
                          以字节码 VM 运行 .yx 规格测试
   yanxu 兼容 [目录] [--json]  验证兼容语料与字节码序列化回环一致性
-  yanxu 迁 [--检查|--差异|--写] <文卷>  检查或应用弃用迁移
+  yanxu 迁移 [--检查|--差异|--写] [--json] <文卷或目录>
+                         检查或自动迁移 1.x 源码至言序 2.0（同 `迁` / `migrate`）
   yanxu 版本 --json       显示版本、构建、格式、ABI 与权限能力
   yanxu 标准库 [--json]   显示版本化标准库 API 清单
   yanxu 原生 --json       显示原生扩展 ABI v2 能力
