@@ -1,6 +1,6 @@
 //! 从公开声明生成稳定 Markdown API 文档。
 
-use crate::ast::{Parameter, Stmt, StmtKind, TypeKind, TypePath, TypeRef, Visibility};
+use crate::ast::{Parameter, Stmt, StmtKind, TypeKind, TypeParam, TypePath, TypeRef, Visibility};
 use crate::type_model::{
     ModuleId, RuntimeType, RuntimeTypePath, TypeDeclarationKind, TypeId, TypeLink,
 };
@@ -215,6 +215,7 @@ fn api_declarations(
                         type_id.map(|id| match id.kind {
                             TypeDeclarationKind::Class => "class".to_owned(),
                             TypeDeclarationKind::Protocol => "protocol".to_owned(),
+                            TypeDeclarationKind::Enum => "enum".to_owned(),
                         })
                     })
                     .unwrap_or_else(|| "constant".to_owned());
@@ -252,6 +253,7 @@ fn rename_declaration_stmt(statement: &Stmt, alias: &str) -> Stmt {
         StmtKind::Let { name, .. }
         | StmtKind::Function { name, .. }
         | StmtKind::Class { name, .. }
+        | StmtKind::Enum { name, .. }
         | StmtKind::Protocol { name, .. } => {
             *name = alias.to_owned();
         }
@@ -300,6 +302,7 @@ fn api_declaration(
             protocols,
             fields,
             methods,
+            ..
         } => {
             let type_id = TypeId::new(module_id.clone(), name.clone(), TypeDeclarationKind::Class);
             Some(json!({
@@ -336,10 +339,48 @@ fn api_declaration(
                     .collect::<Vec<_>>(),
             }))
         }
+        StmtKind::Enum {
+            name,
+            variants,
+            methods,
+            ..
+        } => {
+            let type_id = TypeId::new(module_id.clone(), name.clone(), TypeDeclarationKind::Enum);
+            Some(json!({
+                "kind": "enum",
+                "declaration_kind": "enum",
+                "name": name,
+                "type_id": type_id,
+                "owner_module": module_id,
+                "original_module": module_id,
+                "qualified_name": type_id.qualified_name(),
+                "exposed_path": [module_name, name],
+                "documentation": documentation,
+                "variants": variants.iter().map(|variant| json!({
+                    "name": variant.name,
+                    "fields": variant.fields.iter().map(|field| json!({
+                        "name": field.name,
+                        "type": api_type(&field.type_ref.kind, module_id, index),
+                        "display_type": field.type_ref.name,
+                    })).collect::<Vec<_>>(),
+                    "documentation": comment_before(&variant.span).unwrap_or_default(),
+                })).collect::<Vec<_>>(),
+                "methods": methods.iter()
+                    .filter(|method| method.member_visibility == Visibility::Public)
+                    .map(|method| api_function(
+                        method,
+                        "method",
+                        comment_before(&method.span).unwrap_or_default(),
+                        &context.with_owner(name),
+                    ))
+                    .collect::<Vec<_>>(),
+            }))
+        }
         StmtKind::Protocol {
             name,
             fields,
             methods,
+            ..
         } => {
             let type_id = TypeId::new(
                 module_id.clone(),
@@ -929,6 +970,7 @@ impl DocIndex {
         let kind_label = match type_id.kind {
             TypeDeclarationKind::Class => "类",
             TypeDeclarationKind::Protocol => "协",
+            TypeDeclarationKind::Enum => "枚",
         };
         if self.documented_modules.contains(&type_id.module) {
             let module = self.modules.get(&type_id.module)?;
@@ -967,6 +1009,7 @@ impl DocModule {
             let declaration = match &statement.kind {
                 StmtKind::Class { name, .. } => Some((name, TypeDeclarationKind::Class)),
                 StmtKind::Protocol { name, .. } => Some((name, TypeDeclarationKind::Protocol)),
+                StmtKind::Enum { name, .. } => Some((name, TypeDeclarationKind::Enum)),
                 _ => None,
             };
             if let Some((name, kind)) = declaration {
@@ -985,6 +1028,7 @@ impl DocModule {
                     }
                     StmtKind::Function { name, .. } => Some((name, "function")),
                     StmtKind::Class { name, .. } => Some((name, "class")),
+                    StmtKind::Enum { name, .. } => Some((name, "enum")),
                     StmtKind::Protocol { name, .. } => Some((name, "protocol")),
                     _ => None,
                 };
@@ -1149,6 +1193,7 @@ fn render_declaration(output: &mut String, statement: &Stmt, context: &TypeLinks
         }
         StmtKind::Function {
             name,
+            type_params,
             params,
             return_type,
             is_async,
@@ -1162,8 +1207,9 @@ fn render_declaration(output: &mut String, statement: &Stmt, context: &TypeLinks
                 context,
             );
             output.push_str(&format!(
-                "```yanxu\n公 {}法 {name}（{}）{}；\n```\n\n",
+                "```yanxu\n公 {}法 {name}{}（{}）{}；\n```\n\n",
                 if *is_async { "异 " } else { "" },
+                render_type_params_plain(type_params),
                 params
                     .iter()
                     .map(render_parameter_plain)
@@ -1184,12 +1230,15 @@ fn render_declaration(output: &mut String, statement: &Stmt, context: &TypeLinks
         }
         StmtKind::Class {
             name,
+            type_params,
             superclass,
             protocols,
             fields,
             methods,
+            ..
         } => {
             heading(output, "类", name, statement, context);
+            let tp = render_type_params_plain(type_params);
             let inheritance = superclass
                 .as_ref()
                 .map_or_else(String::new, |parent| format!(" 承 {parent}"));
@@ -1206,7 +1255,7 @@ fn render_declaration(output: &mut String, statement: &Stmt, context: &TypeLinks
                 )
             };
             output.push_str(&format!(
-                "```yanxu\n公 类 {name}{inheritance}{conformance}\n```\n\n"
+                "```yanxu\n公 类 {name}{tp}{inheritance}{conformance}\n```\n\n"
             ));
             if let Some(parent) = superclass {
                 output.push_str(&format!(
@@ -1281,12 +1330,81 @@ fn render_declaration(output: &mut String, statement: &Stmt, context: &TypeLinks
                 }
             }
         }
+        StmtKind::Enum {
+            name,
+            type_params,
+            variants,
+            methods,
+        } => {
+            heading(output, "枚", name, statement, context);
+            let tp = render_type_params_plain(type_params);
+            output.push_str(&format!("```yanxu\n公 枚 {name}{tp}\n```\n\n"));
+            if !variants.is_empty() {
+                output.push_str("变体：\n\n");
+                for variant in variants {
+                    if variant.fields.is_empty() {
+                        output.push_str(&format!("- `{}`\n", variant.name));
+                    } else {
+                        let fields = variant
+                            .fields
+                            .iter()
+                            .map(|f| match &f.name {
+                                Some(fname) => {
+                                    format!("`{fname}`：{}", context.render(&f.type_ref.kind))
+                                }
+                                None => context.render(&f.type_ref.kind),
+                            })
+                            .collect::<Vec<_>>()
+                            .join("，");
+                        output.push_str(&format!("- `{}`（{fields}）\n", variant.name));
+                    }
+                }
+                output.push('\n');
+            }
+            for method in methods
+                .iter()
+                .filter(|method| method.member_visibility == Visibility::Public)
+            {
+                if let StmtKind::Function {
+                    name: method_name,
+                    params,
+                    return_type,
+                    is_async,
+                    ..
+                } = &method.kind
+                {
+                    let anchor = context.declaration_anchor(&format!("枚-{name}-法"), method_name);
+                    output.push_str(&format!(
+                        "<a id=\"{anchor}\"></a>\n\n### 法 `{method_name}`\n\n"
+                    ));
+                    render_comment(output, comment_before(&method.span));
+                    output.push_str(&format!(
+                        "类型：`法`（{}） → {}\n\n",
+                        params
+                            .iter()
+                            .map(|parameter| context.render_optional(parameter.type_ref.as_ref()))
+                            .collect::<Vec<_>>()
+                            .join("，"),
+                        if *is_async {
+                            format!("任务<{}>", context.render_optional(return_type.as_ref()))
+                        } else {
+                            context.render_optional(return_type.as_ref())
+                        }
+                    ));
+                }
+            }
+        }
         StmtKind::Protocol {
             name,
+            type_params,
             fields,
             methods,
         } => {
             heading(output, "协", name, statement, context);
+            let tp = render_type_params_plain(type_params);
+            if !tp.is_empty() {
+                output.push_str(&format!("```yanxu\n公 协 {name}{tp}\n```\n\n"));
+            }
             for field in fields {
                 output.push_str(&format!(
                     "- 域 `{}`：{}\n",
@@ -1347,6 +1465,30 @@ fn render_declaration(output: &mut String, statement: &Stmt, context: &TypeLinks
         }
         _ => {}
     }
+}
+
+fn render_type_params_plain(type_params: &[TypeParam]) -> String {
+    if type_params.is_empty() {
+        return String::new();
+    }
+    let parts = type_params
+        .iter()
+        .map(|tp| {
+            if tp.bounds.is_empty() {
+                tp.name.clone()
+            } else {
+                let bounds = tp
+                    .bounds
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(" + ");
+                format!("{}：{bounds}", tp.name)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("，");
+    format!("<{parts}>")
 }
 
 fn heading(output: &mut String, kind: &str, name: &str, statement: &Stmt, context: &TypeLinks<'_>) {
@@ -1434,6 +1576,12 @@ fn declaration_summary(
             context.declaration_anchor("类", name),
             context.render_local_named(name),
         ),
+        StmtKind::Enum { name, .. } => (
+            name.clone(),
+            "枚",
+            context.declaration_anchor("枚", name),
+            context.render_local_named(name),
+        ),
         StmtKind::Protocol { name, .. } => (
             name.clone(),
             "协",
@@ -1455,6 +1603,7 @@ fn declaration_name(statement: &Stmt) -> Option<&str> {
         StmtKind::Let { name, .. }
         | StmtKind::Function { name, .. }
         | StmtKind::Class { name, .. }
+        | StmtKind::Enum { name, .. }
         | StmtKind::Protocol { name, .. } => Some(name),
         StmtKind::Import { .. } => statement.namespace_import().map(|(_, alias)| alias),
         _ => None,
@@ -1476,6 +1625,9 @@ impl<'a> TypeLinks<'a> {
             .filter_map(|statement| match &statement.kind {
                 StmtKind::Class { name, .. } if statement.public => {
                     Some((name.clone(), stable_anchor("类", name)))
+                }
+                StmtKind::Enum { name, .. } if statement.public => {
+                    Some((name.clone(), stable_anchor("枚", name)))
                 }
                 StmtKind::Protocol { name, .. } if statement.public => {
                     Some((name.clone(), stable_anchor("协", name)))

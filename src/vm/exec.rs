@@ -1,7 +1,7 @@
 use super::{EnvRef, VmClosure, VmValue};
 use crate::ast::Visibility;
 use crate::bytecode::{
-    Chunk, ClassPrototype, Constant, FieldPrototype, FunctionPrototype, Instruction,
+    Chunk, ClassPrototype, Constant, EnumPrototype, FieldPrototype, FunctionPrototype, Instruction,
     ProtocolPrototype,
 };
 use crate::source::Span;
@@ -112,6 +112,7 @@ pub(super) enum FastType {
     NamedFunction,
     Class,
     Protocol,
+    Enum,
     Module,
     Object,
     List,
@@ -145,6 +146,7 @@ impl FastType {
                     "法" => Self::NamedFunction,
                     "类" => Self::Class,
                     "协" => Self::Protocol,
+                    "枚" => Self::Enum,
                     "模块" => Self::Module,
                     "对象" => Self::Object,
                     "列" => Self::List,
@@ -179,11 +181,14 @@ impl FastType {
                 value,
                 VmValue::Closure(_)
                     | VmValue::BoundMethod(_, _)
+                    | VmValue::BoundEnumMethod(_, _)
+                    | VmValue::EnumVariantCtor(_, _)
                     | VmValue::Native(_)
                     | VmValue::Class(_)
             ),
             Self::Class => matches!(value, VmValue::Class(_)),
             Self::Protocol => matches!(value, VmValue::Protocol(_)),
+            Self::Enum => matches!(value, VmValue::Enum(_)),
             Self::Module => matches!(value, VmValue::Module(_)),
             Self::Object => matches!(value, VmValue::Instance(_)),
             Self::List => matches!(value, VmValue::List(_)),
@@ -212,6 +217,7 @@ impl FastType {
             Self::NamedFunction => Cow::Borrowed("法"),
             Self::Class => Cow::Borrowed("类"),
             Self::Protocol => Cow::Borrowed("协"),
+            Self::Enum => Cow::Borrowed("枚"),
             Self::Module => Cow::Borrowed("模块"),
             Self::Object => Cow::Borrowed("对象"),
             Self::List => Cow::Borrowed("列"),
@@ -395,6 +401,14 @@ pub(super) enum ExecOp {
     IteratorNext(u32),
     DefineClass(u32),
     DefineProtocol(u32),
+    DeclareEnum(u32),
+    TestEnumVariant(u32),
+    ExtractEnumField(u32),
+    TestLen {
+        is_tuple: bool,
+        min: u32,
+        exact: bool,
+    },
     Import {
         path: u32,
         alias: u32,
@@ -447,6 +461,24 @@ pub(super) struct CompiledClassPrototype {
     pub(super) methods: Vec<Rc<ExecFunction>>,
 }
 
+pub(super) struct CompiledEnumVariant {
+    pub(super) name: String,
+    pub(super) field_names: Vec<Option<String>>,
+    pub(super) field_types: Vec<FastType>,
+}
+
+pub(super) struct CompiledEnumPrototype {
+    pub(super) type_id: TypeId,
+    pub(super) variants: Vec<CompiledEnumVariant>,
+    pub(super) method_indices: Vec<usize>,
+}
+
+pub(super) struct EnumVariantTestSpec {
+    pub(super) enum_link: Option<TypeLink>,
+    pub(super) variant: Rc<str>,
+    pub(super) arity: usize,
+}
+
 pub(super) struct ExecChunk {
     pub(super) format_version: u32,
     pub(super) module_id: ModuleId,
@@ -460,6 +492,8 @@ pub(super) struct ExecChunk {
     pub(super) functions: Vec<Rc<ExecFunction>>,
     pub(super) classes: Vec<Rc<CompiledClassPrototype>>,
     pub(super) protocols: Vec<ProtocolPrototype>,
+    pub(super) enums: Vec<Rc<CompiledEnumPrototype>>,
+    pub(super) enum_tests: Vec<EnumVariantTestSpec>,
     pub(super) local_meta: Vec<LocalSlotMeta>,
     pub(super) uses_fast_slots: bool,
     pub(super) has_this_slot: bool,
@@ -604,6 +638,8 @@ impl ExecChunk {
         let mut name_map = FastMap::<String, u32>::default();
         let mut types = Vec::<FastType>::new();
         let mut loop_exits = Vec::<LoopExitSpec>::new();
+        let mut enums = Vec::<Rc<CompiledEnumPrototype>>::new();
+        let mut enum_tests = Vec::<EnumVariantTestSpec>::new();
         let mut env_ic_count = 0_u32;
         let mut prop_ic_count = 0_u32;
 
@@ -758,6 +794,8 @@ impl ExecChunk {
                             &mut intern_name,
                             &mut push_type,
                             &mut loop_exits,
+                            &mut enums,
+                            &mut enum_tests,
                             &mut prop_ic_count,
                         ),
                     };
@@ -771,6 +809,8 @@ impl ExecChunk {
                 } else {
                     local_meta.clear();
                     loop_exits.clear();
+                    enums.clear();
+                    enum_tests.clear();
                     env_ic_count = 0;
                     prop_ic_count = 0;
                 }
@@ -782,6 +822,8 @@ impl ExecChunk {
         if !uses_fast_slots {
             ops.clear();
             loop_exits.clear();
+            enums.clear();
+            enum_tests.clear();
             let mut push_type = |rt: Option<&RuntimeType>| -> u32 {
                 match rt {
                     Some(rt) => {
@@ -836,6 +878,8 @@ impl ExecChunk {
                         &mut intern_name,
                         &mut push_type,
                         &mut loop_exits,
+                        &mut enums,
+                        &mut enum_tests,
                         &mut prop_ic_count,
                     ),
                 };
@@ -856,6 +900,8 @@ impl ExecChunk {
             functions,
             classes,
             protocols: chunk.protocols.clone(),
+            enums,
+            enum_tests,
             local_meta,
             uses_fast_slots,
             has_this_slot,
@@ -863,6 +909,27 @@ impl ExecChunk {
             prop_ics: RefCell::new(vec![PropIc::default(); prop_ic_count as usize]),
         })
     }
+}
+
+fn compile_enum_prototype(proto: &EnumPrototype) -> Rc<CompiledEnumPrototype> {
+    let variants = proto
+        .variants
+        .iter()
+        .map(|variant| CompiledEnumVariant {
+            name: variant.name.clone(),
+            field_names: variant.field_names.clone(),
+            field_types: variant
+                .field_types
+                .iter()
+                .map(FastType::from_runtime)
+                .collect(),
+        })
+        .collect();
+    Rc::new(CompiledEnumPrototype {
+        type_id: proto.type_id.clone(),
+        variants,
+        method_indices: proto.method_indices.clone(),
+    })
 }
 
 fn compile_class_prototype(proto: &ClassPrototype) -> Rc<CompiledClassPrototype> {
@@ -898,6 +965,8 @@ fn lower_common_op(
     intern_name: &mut impl FnMut(&str) -> u32,
     push_type: &mut impl FnMut(Option<&RuntimeType>) -> u32,
     loop_exits: &mut Vec<LoopExitSpec>,
+    enums: &mut Vec<Rc<CompiledEnumPrototype>>,
+    enum_tests: &mut Vec<EnumVariantTestSpec>,
     prop_ic_count: &mut u32,
 ) -> ExecOp {
     match instruction {
@@ -990,6 +1059,34 @@ fn lower_common_op(
         Instruction::IteratorNext(target) => ExecOp::IteratorNext(*target as u32),
         Instruction::DefineClass(index) => ExecOp::DefineClass(*index as u32),
         Instruction::DefineProtocol(index) => ExecOp::DefineProtocol(*index as u32),
+        Instruction::DeclareEnum(proto) => {
+            let idx = enums.len() as u32;
+            enums.push(compile_enum_prototype(proto));
+            ExecOp::DeclareEnum(idx)
+        }
+        Instruction::TestEnumVariant {
+            enum_link,
+            variant,
+            arity,
+        } => {
+            let idx = enum_tests.len() as u32;
+            enum_tests.push(EnumVariantTestSpec {
+                enum_link: enum_link.clone(),
+                variant: Rc::from(variant.as_str()),
+                arity: *arity,
+            });
+            ExecOp::TestEnumVariant(idx)
+        }
+        Instruction::ExtractEnumField(index) => ExecOp::ExtractEnumField(*index as u32),
+        Instruction::TestLen {
+            is_tuple,
+            min,
+            exact,
+        } => ExecOp::TestLen {
+            is_tuple: *is_tuple,
+            min: *min as u32,
+            exact: *exact,
+        },
         Instruction::Import { path, alias } => ExecOp::Import {
             path: intern_name(path),
             alias: intern_name(alias),
@@ -1035,6 +1132,7 @@ fn can_use_fast_slots(code: &[Instruction]) -> bool {
             Instruction::MakeClosure(_)
             | Instruction::DefineClass(_)
             | Instruction::DefineProtocol(_)
+            | Instruction::DeclareEnum(_)
             | Instruction::Import { .. }
             | Instruction::FinallyBegin(_)
             | Instruction::FinallyNormal
@@ -1209,6 +1307,7 @@ fn find_empty_scope_pairs(code: &[Instruction]) -> Vec<bool> {
             Instruction::Define { .. }
             | Instruction::DefineClass(_)
             | Instruction::DefineProtocol(_)
+            | Instruction::DeclareEnum(_)
             | Instruction::Import { .. }
             | Instruction::BindError(_)
             | Instruction::MakeClosure(_)

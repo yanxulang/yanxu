@@ -26,6 +26,8 @@ const KEYWORDS: &[&str] = &[
     "否则若",
     "或若",
     "否则",
+    "匹",
+    "案",
     "终",
     "当",
     "逐",
@@ -37,6 +39,7 @@ const KEYWORDS: &[&str] = &[
     "法",
     "归",
     "类",
+    "枚",
     "承",
     "父",
     "协",
@@ -366,6 +369,7 @@ fn package_member_completion_items(
             crate::ast::StmtKind::Let { name, .. }
             | crate::ast::StmtKind::Function { name, .. }
             | crate::ast::StmtKind::Class { name, .. }
+            | crate::ast::StmtKind::Enum { name, .. }
             | crate::ast::StmtKind::Protocol { name, .. } => vec![name.as_str()],
             crate::ast::StmtKind::Destructure { pattern, .. } => pattern
                 .bound_names()
@@ -749,6 +753,9 @@ fn parse_module_surface(
             StmtKind::Function { name, .. } => (name, SymbolKind::Function, None),
             StmtKind::Class { name, .. } => {
                 (name, SymbolKind::Class, Some(TypeDeclarationKind::Class))
+            }
+            StmtKind::Enum { name, .. } => {
+                (name, SymbolKind::Enum, Some(TypeDeclarationKind::Enum))
             }
             StmtKind::Protocol { name, .. } => (
                 name,
@@ -2690,6 +2697,46 @@ fn qualified_hover_markdown(modules: &BTreeMap<ModuleId, LspModule>, export: &Ls
                 markdown.push_str(&format!("\n- 公开成员：{}", members.join("，")));
             }
         }
+        StmtKind::Enum {
+            variants, methods, ..
+        } => {
+            let variant_list = variants
+                .iter()
+                .map(|variant| {
+                    if variant.fields.is_empty() {
+                        variant.name.clone()
+                    } else {
+                        let fields = variant
+                            .fields
+                            .iter()
+                            .map(|f| match &f.name {
+                                Some(fname) => format!("{fname}：{}", f.type_ref.name),
+                                None => f.type_ref.name.clone(),
+                            })
+                            .collect::<Vec<_>>()
+                            .join("，");
+                        format!("{}（{fields}）", variant.name)
+                    }
+                })
+                .collect::<Vec<_>>();
+            if !variant_list.is_empty() {
+                markdown.push_str(&format!("\n- 变体：{}", variant_list.join("，")));
+            }
+            let public_methods = methods
+                .iter()
+                .filter_map(|method| match &method.kind {
+                    StmtKind::Function { name, .. }
+                        if method.member_visibility == Visibility::Public =>
+                    {
+                        Some(format!("{name}（法）"))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            if !public_methods.is_empty() {
+                markdown.push_str(&format!("\n- 公开方法：{}", public_methods.join("，")));
+            }
+        }
         StmtKind::Protocol {
             fields, methods, ..
         } => {
@@ -3370,11 +3417,11 @@ fn encode_semantic_tokens(source: &str, uri: &str, index: Option<&SemanticIndex>
             if let Some(symbol) = index.symbols().get(occurrence.symbol_id) {
                 let token_type = match symbol.kind {
                     SymbolKind::Module => 12,
-                    SymbolKind::Class => 2,
+                    SymbolKind::Class | SymbolKind::Enum => 2,
                     SymbolKind::Protocol => 3,
                     SymbolKind::Function => 4,
                     SymbolKind::Method => 5,
-                    SymbolKind::Field => 6,
+                    SymbolKind::Field | SymbolKind::EnumVariant => 6,
                     SymbolKind::Parameter => 8,
                     SymbolKind::Variable | SymbolKind::Constant => 7,
                 };
@@ -3382,7 +3429,7 @@ fn encode_semantic_tokens(source: &str, uri: &str, index: Option<&SemanticIndex>
                 if occurrence.declaration {
                     modifiers |= 1; // declaration
                 }
-                if symbol.kind == SymbolKind::Constant {
+                if matches!(symbol.kind, SymbolKind::Constant | SymbolKind::EnumVariant) {
                     modifiers |= 2; // readonly
                 }
                 symbol_at.insert(
@@ -3509,6 +3556,8 @@ fn classify_semantic_token(
         | TokenKind::Then
         | TokenKind::ElseIf
         | TokenKind::Else
+        | TokenKind::Match
+        | TokenKind::Case
         | TokenKind::End
         | TokenKind::While
         | TokenKind::For
@@ -3520,6 +3569,7 @@ fn classify_semantic_token(
         | TokenKind::Function
         | TokenKind::Return
         | TokenKind::Class
+        | TokenKind::Enum
         | TokenKind::Inherit
         | TokenKind::Super
         | TokenKind::Protocol

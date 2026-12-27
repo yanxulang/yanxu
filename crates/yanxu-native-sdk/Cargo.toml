@@ -1,6 +1,6 @@
 [package]
 name = "yanxu-native-sdk"
-version = "2.0.0-alpha.4"
+version = "2.0.0-alpha.5"
 edition = "2024"
 rust-version = "1.89"
 description = "言序原生扩展 ABI v2 的安全 Rust SDK 与导出宏"

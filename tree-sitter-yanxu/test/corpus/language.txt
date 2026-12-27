@@ -553,3 +553,152 @@ Lambda、字符串插值、默认变长参数与解构
             (identifier))
           (expression
             (identifier)))))))
+
+==================
+枚举、模式匹配与完整泛型
+==================
+
+协 可名 则
+    法 名称（）：文；
+终
+公 枚 结果<值，误> 则
+    成（值）；
+    败（原因：误）；
+    法 是否成功（）：理 则
+        归 匹 此 则
+            案 .成（_） => 真；
+            案 _ => 假；
+        终；
+    终
+终
+法 展示<甲：可名>（项：甲）：文 则
+    归 项.名称（）；
+终
+定 解 为 展示<结果<整，文>>（结果<整，文>.成（42））；
+
+---
+
+(source_file
+  (protocol_declaration
+    name: (identifier)
+    (protocol_method
+      name: (identifier)
+      (type_annotation
+        (type
+          (named_type
+            (type_path
+              (identifier)))))))
+  (enum_declaration
+    name: (identifier)
+    (type_params
+      (type_param
+        name: (identifier))
+      (type_param
+        name: (identifier)))
+    (enum_member
+      (enum_variant
+        name: (identifier)
+        (enum_variant_field
+          (type
+            (named_type
+              (type_path
+                (identifier)))))))
+    (enum_member
+      (enum_variant
+        name: (identifier)
+        (enum_variant_field
+          name: (identifier)
+          (type
+            (named_type
+              (type_path
+                (identifier)))))))
+    (enum_member
+      (method_declaration
+        name: (identifier)
+        (type_annotation
+          (type
+            (named_type
+              (type_path
+                (identifier)))))
+        (return_statement
+          (expression
+            (match_expression
+              (expression)
+              (match_arm
+                (match_pattern
+                  (match_variant_pattern
+                    variant: (identifier)
+                    (match_pattern
+                      (identifier))))
+                (expression_statement
+                  (expression)))
+              (match_arm
+                (match_pattern
+                  (identifier))
+                (expression_statement
+                  (expression)))))))))
+  (function_declaration
+    name: (identifier)
+    (type_params
+      (type_param
+        name: (identifier)
+        (type_path
+          (identifier))))
+    (parameter
+      (identifier)
+      (type_annotation
+        (type
+          (named_type
+            (type_path
+              (identifier))))))
+    (type_annotation
+      (type
+        (named_type
+          (type_path
+            (identifier)))))
+    (return_statement
+      (expression
+        (call_expression
+          (expression
+            (member_expression
+              (expression
+                (identifier))
+              (identifier)))))))
+  (declaration
+    (identifier)
+    (expression
+      (call_expression
+        (type_apply_expression
+          (identifier)
+          (type_args
+            (type
+              (generic_type
+                (type_path
+                  (identifier))
+                (type
+                  (named_type
+                    (type_path
+                      (identifier))))
+                (type
+                  (named_type
+                    (type_path
+                      (identifier))))))))
+        (expression
+          (call_expression
+            (expression
+              (member_expression
+                (type_apply_expression
+                  (identifier)
+                  (type_args
+                    (type
+                      (named_type
+                        (type_path
+                          (identifier))))
+                    (type
+                      (named_type
+                        (type_path
+                          (identifier))))))
+                (identifier)))
+            (expression
+              (number))))))))
+

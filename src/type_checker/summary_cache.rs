@@ -1,6 +1,6 @@
 use super::{
-    Binding, ExportedSymbol, FunctionType, MemberType, ModuleSummary, NamedType, ObjectShape,
-    StaticType, TypeSet,
+    Binding, EnumInfo, EnumVariantInfo, ExportedSymbol, FunctionType, MemberType, ModuleSummary,
+    NamedType, ObjectShape, StaticType, TypeParamInfo, TypeSet,
 };
 use crate::ast::Visibility;
 use crate::source::{SourceFile, Span};
@@ -14,7 +14,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(not(target_family = "wasm"))]
-const SUMMARY_CACHE_SCHEMA_VERSION: u32 = 3;
+const SUMMARY_CACHE_SCHEMA_VERSION: u32 = 4;
 #[cfg(not(target_family = "wasm"))]
 const SUMMARY_CACHE_DIR_NAME: &str = "type-summary-v1";
 #[cfg(not(target_family = "wasm"))]
@@ -70,9 +70,32 @@ impl CachedSpan {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedTypeParamInfo {
+    name: String,
+    #[serde(default)]
+    bounds: Vec<TypeId>,
+}
+
+impl CachedTypeParamInfo {
+    fn from_info(info: &TypeParamInfo) -> Self {
+        Self {
+            name: info.name.clone(),
+            bounds: info.bounds.clone(),
+        }
+    }
+
+    fn to_info(&self) -> TypeParamInfo {
+        TypeParamInfo {
+            name: self.name.clone(),
+            bounds: self.bounds.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 enum CachedNamedType {
     Builtin(String),
-    Declared(TypeId),
+    Declared(TypeId, #[serde(default)] Vec<CachedTypeSet>),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -86,6 +109,7 @@ enum CachedStaticType {
     Iterable(Box<CachedTypeSet>),
     Function(Box<CachedFunctionType>),
     Task(Box<CachedTypeSet>),
+    GenericParam(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -95,6 +119,8 @@ struct CachedTypeSet {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CachedFunctionType {
+    #[serde(default)]
+    type_params: Vec<CachedTypeParamInfo>,
     params: Vec<CachedTypeSet>,
     #[serde(default)]
     min_arity: Option<usize>,
@@ -120,11 +146,28 @@ struct CachedObjectShape {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedEnumVariantInfo {
+    name: String,
+    field_names: Vec<Option<String>>,
+    field_types: Vec<CachedTypeSet>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedEnumInfo {
+    type_id: TypeId,
+    type_params: Vec<CachedTypeParamInfo>,
+    variants: Vec<CachedEnumVariantInfo>,
+    methods: BTreeMap<String, CachedMemberType>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct CachedBinding {
     ty: CachedTypeSet,
     mutable: bool,
     function: Option<CachedFunctionType>,
     class_id: Option<TypeId>,
+    #[serde(default)]
+    enum_id: Option<TypeId>,
     module: Option<Box<CachedModuleSummary>>,
 }
 
@@ -136,14 +179,23 @@ enum CachedExportedSymbol {
     },
     Class {
         type_id: TypeId,
+        #[serde(default)]
+        type_params: Vec<CachedTypeParamInfo>,
         constructor: CachedFunctionType,
         shape: CachedObjectShape,
         superclass: Option<TypeId>,
         protocols: Vec<TypeId>,
         declaration: CachedSpan,
     },
+    Enum {
+        type_id: TypeId,
+        info: CachedEnumInfo,
+        declaration: CachedSpan,
+    },
     Protocol {
         type_id: TypeId,
+        #[serde(default)]
+        type_params: Vec<CachedTypeParamInfo>,
         shape: CachedObjectShape,
         declaration: CachedSpan,
     },
@@ -168,8 +220,12 @@ impl CachedStaticType {
             StaticType::Named(NamedType::Builtin(name)) => {
                 Self::Named(CachedNamedType::Builtin(name.clone()))
             }
-            StaticType::Named(NamedType::Declared(type_id)) => {
-                Self::Named(CachedNamedType::Declared(type_id.clone()))
+            StaticType::Named(NamedType::Declared(type_id, args)) => {
+                let cached_args = args
+                    .iter()
+                    .map(CachedTypeSet::from_type_set)
+                    .collect::<Option<Vec<_>>>()?;
+                Self::Named(CachedNamedType::Declared(type_id.clone(), cached_args))
             }
             StaticType::List(inner) => Self::List(Box::new(CachedTypeSet::from_type_set(inner)?)),
             StaticType::Tuple(items) => Self::Tuple(
@@ -192,8 +248,8 @@ impl CachedStaticType {
                 Self::Function(Box::new(CachedFunctionType::from_function(function)?))
             }
             StaticType::Task(inner) => Self::Task(Box::new(CachedTypeSet::from_type_set(inner)?)),
-            // Type variables are internal to generic builtin schemes and never belong
-            // in persisted module interfaces; fail closed if encountered.
+            StaticType::GenericParam(name) => Self::GenericParam(name.clone()),
+            // Internal unification variables never belong in persisted module interfaces.
             StaticType::TypeVar(_) => return None,
         })
     }
@@ -204,8 +260,11 @@ impl CachedStaticType {
             Self::Named(CachedNamedType::Builtin(name)) => {
                 StaticType::Named(NamedType::Builtin(name.clone()))
             }
-            Self::Named(CachedNamedType::Declared(type_id)) => {
-                StaticType::Named(NamedType::Declared(type_id.clone()))
+            Self::Named(CachedNamedType::Declared(type_id, args)) => {
+                StaticType::Named(NamedType::Declared(
+                    type_id.clone(),
+                    args.iter().map(CachedTypeSet::to_type_set).collect(),
+                ))
             }
             Self::List(inner) => StaticType::List(Box::new(inner.to_type_set())),
             Self::Tuple(items) => {
@@ -218,6 +277,7 @@ impl CachedStaticType {
             Self::Iterable(inner) => StaticType::Iterable(Box::new(inner.to_type_set())),
             Self::Function(function) => StaticType::Function(Box::new(function.to_function())),
             Self::Task(inner) => StaticType::Task(Box::new(inner.to_type_set())),
+            Self::GenericParam(name) => StaticType::GenericParam(name.clone()),
         }
     }
 }
@@ -255,6 +315,11 @@ impl CachedFunctionType {
             None => None,
         };
         Some(Self {
+            type_params: function
+                .type_params
+                .iter()
+                .map(CachedTypeParamInfo::from_info)
+                .collect(),
             params: function
                 .params
                 .iter()
@@ -270,6 +335,11 @@ impl CachedFunctionType {
         let params: Vec<TypeSet> = self.params.iter().map(CachedTypeSet::to_type_set).collect();
         let min_arity = self.min_arity.unwrap_or(params.len()).min(params.len());
         FunctionType {
+            type_params: self
+                .type_params
+                .iter()
+                .map(CachedTypeParamInfo::to_info)
+                .collect(),
             params,
             min_arity,
             variadic: self.variadic.as_ref().map(CachedTypeSet::to_type_set),
@@ -335,6 +405,66 @@ impl CachedObjectShape {
     }
 }
 
+impl CachedEnumInfo {
+    fn from_enum(info: &EnumInfo) -> Option<Self> {
+        let mut variants = Vec::with_capacity(info.variants.len());
+        for variant in &info.variants {
+            variants.push(CachedEnumVariantInfo {
+                name: variant.name.clone(),
+                field_names: variant.field_names.clone(),
+                field_types: variant
+                    .field_types
+                    .iter()
+                    .map(CachedTypeSet::from_type_set)
+                    .collect::<Option<Vec<_>>>()?,
+            });
+        }
+        let mut methods = BTreeMap::new();
+        for (name, member) in &info.methods {
+            methods.insert(name.clone(), CachedMemberType::from_member(member)?);
+        }
+        Some(Self {
+            type_id: info.type_id.clone(),
+            type_params: info
+                .type_params
+                .iter()
+                .map(CachedTypeParamInfo::from_info)
+                .collect(),
+            variants,
+            methods,
+        })
+    }
+
+    fn to_enum(&self) -> EnumInfo {
+        EnumInfo {
+            type_id: self.type_id.clone(),
+            type_params: self
+                .type_params
+                .iter()
+                .map(CachedTypeParamInfo::to_info)
+                .collect(),
+            variants: self
+                .variants
+                .iter()
+                .map(|variant| EnumVariantInfo {
+                    name: variant.name.clone(),
+                    field_names: variant.field_names.clone(),
+                    field_types: variant
+                        .field_types
+                        .iter()
+                        .map(CachedTypeSet::to_type_set)
+                        .collect(),
+                })
+                .collect(),
+            methods: self
+                .methods
+                .iter()
+                .map(|(name, member)| (name.clone(), member.to_member()))
+                .collect(),
+        }
+    }
+}
+
 impl CachedBinding {
     fn from_binding(binding: &Binding) -> Option<Self> {
         let function = match &binding.function {
@@ -350,6 +480,7 @@ impl CachedBinding {
             mutable: binding.mutable,
             function,
             class_id: binding.class_id.clone(),
+            enum_id: binding.enum_id.clone(),
             module,
         })
     }
@@ -361,6 +492,7 @@ impl CachedBinding {
             mutable: self.mutable,
             function: self.function.as_ref().map(CachedFunctionType::to_function),
             class_id: self.class_id.clone(),
+            enum_id: self.enum_id.clone(),
             module: self.module.as_ref().map(|summary| summary.to_summary(None)),
         }
     }
@@ -385,6 +517,7 @@ impl CachedModuleSummary {
                 },
                 ExportedSymbol::Class {
                     type_id,
+                    type_params,
                     constructor,
                     shape,
                     superclass,
@@ -392,18 +525,36 @@ impl CachedModuleSummary {
                     declaration,
                 } => CachedExportedSymbol::Class {
                     type_id: type_id.clone(),
+                    type_params: type_params
+                        .iter()
+                        .map(CachedTypeParamInfo::from_info)
+                        .collect(),
                     constructor: CachedFunctionType::from_function(constructor)?,
                     shape: CachedObjectShape::from_shape(shape)?,
                     superclass: superclass.clone(),
                     protocols: protocols.clone(),
                     declaration: CachedSpan::from_span(declaration),
                 },
+                ExportedSymbol::Enum {
+                    type_id,
+                    info,
+                    declaration,
+                } => CachedExportedSymbol::Enum {
+                    type_id: type_id.clone(),
+                    info: CachedEnumInfo::from_enum(info)?,
+                    declaration: CachedSpan::from_span(declaration),
+                },
                 ExportedSymbol::Protocol {
                     type_id,
+                    type_params,
                     shape,
                     declaration,
                 } => CachedExportedSymbol::Protocol {
                     type_id: type_id.clone(),
+                    type_params: type_params
+                        .iter()
+                        .map(CachedTypeParamInfo::from_info)
+                        .collect(),
                     shape: CachedObjectShape::from_shape(shape)?,
                     declaration: CachedSpan::from_span(declaration),
                 },
@@ -440,6 +591,7 @@ impl CachedModuleSummary {
                 },
                 CachedExportedSymbol::Class {
                     type_id,
+                    type_params,
                     constructor,
                     shape,
                     superclass,
@@ -447,18 +599,36 @@ impl CachedModuleSummary {
                     declaration,
                 } => ExportedSymbol::Class {
                     type_id: type_id.clone(),
+                    type_params: type_params
+                        .iter()
+                        .map(CachedTypeParamInfo::to_info)
+                        .collect(),
                     constructor: constructor.to_function(),
                     shape: shape.to_shape(),
                     superclass: superclass.clone(),
                     protocols: protocols.clone(),
                     declaration: declaration.to_span(&source),
                 },
+                CachedExportedSymbol::Enum {
+                    type_id,
+                    info,
+                    declaration,
+                } => ExportedSymbol::Enum {
+                    type_id: type_id.clone(),
+                    info: info.to_enum(),
+                    declaration: declaration.to_span(&source),
+                },
                 CachedExportedSymbol::Protocol {
                     type_id,
+                    type_params,
                     shape,
                     declaration,
                 } => ExportedSymbol::Protocol {
                     type_id: type_id.clone(),
+                    type_params: type_params
+                        .iter()
+                        .map(CachedTypeParamInfo::to_info)
+                        .collect(),
                     shape: shape.to_shape(),
                     declaration: declaration.to_span(&source),
                 },

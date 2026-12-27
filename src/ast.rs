@@ -160,6 +160,42 @@ pub enum LambdaBody {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct TypeParam {
+    pub name: String,
+    pub bounds: Vec<TypePath>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnumVariantField {
+    pub name: Option<String>,
+    pub type_ref: TypeRef,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnumVariantDecl {
+    pub name: String,
+    pub fields: Vec<EnumVariantField>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum MatchArmBody {
+    Expr(Box<Expr>),
+    Stmt(Box<Stmt>),
+    Block(Vec<Stmt>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MatchArm {
+    pub pattern: Pattern,
+    pub guard: Option<Expr>,
+    pub body: MatchArmBody,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct Pattern {
     pub kind: PatternKind,
     pub span: Span,
@@ -178,7 +214,7 @@ impl Pattern {
 
     fn collect_bound_names<'a>(&'a self, out: &mut Vec<(&'a str, &'a Span)>) {
         match &self.kind {
-            PatternKind::Wildcard => {}
+            PatternKind::Wildcard | PatternKind::WildcardTyped(_) | PatternKind::Literal(_) => {}
             PatternKind::Identifier { name, .. } => out.push((name.as_str(), &self.span)),
             PatternKind::Tuple(items) => {
                 for item in items {
@@ -200,6 +236,16 @@ impl Pattern {
                     item.collect_bound_names(out);
                 }
             }
+            PatternKind::Variant { args, .. } => {
+                for arg in args {
+                    arg.collect_bound_names(out);
+                }
+            }
+            PatternKind::Or(alts) => {
+                if let Some(first) = alts.first() {
+                    first.collect_bound_names(out);
+                }
+            }
         }
     }
 }
@@ -208,6 +254,8 @@ impl Pattern {
 #[non_exhaustive]
 pub enum PatternKind {
     Wildcard,
+    WildcardTyped(TypeRef),
+    Literal(Literal),
     Identifier {
         name: String,
         type_ref: Option<TypeRef>,
@@ -218,6 +266,12 @@ pub enum PatternKind {
         rest: Option<Box<Pattern>>,
         suffix: Vec<Pattern>,
     },
+    Variant {
+        enum_path: Option<TypePath>,
+        variant: String,
+        args: Vec<Pattern>,
+    },
+    Or(Vec<Pattern>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -279,6 +333,10 @@ pub enum ExprKind {
         body: LambdaBody,
         is_async: bool,
     },
+    Match {
+        subject: Box<Expr>,
+        arms: Vec<MatchArm>,
+    },
     Unary {
         operator: TokenKind,
         right: Box<Expr>,
@@ -291,6 +349,10 @@ pub enum ExprKind {
     TypeTest {
         value: Box<Expr>,
         type_ref: TypeRef,
+    },
+    TypeApply {
+        target: Box<Expr>,
+        type_args: Vec<TypeRef>,
     },
     Call {
         callee: Box<Expr>,
@@ -368,6 +430,10 @@ pub enum StmtKind {
         else_if_branches: Vec<(Expr, Vec<Stmt>)>,
         else_branch: Vec<Stmt>,
     },
+    Match {
+        subject: Expr,
+        arms: Vec<MatchArm>,
+    },
     While {
         condition: Expr,
         body: Vec<Stmt>,
@@ -382,6 +448,7 @@ pub enum StmtKind {
     Continue,
     Function {
         name: String,
+        type_params: Vec<TypeParam>,
         params: Vec<Parameter>,
         return_type: Option<TypeRef>,
         body: Vec<Stmt>,
@@ -389,13 +456,23 @@ pub enum StmtKind {
     },
     Class {
         name: String,
+        type_params: Vec<TypeParam>,
         superclass: Option<TypePath>,
+        superclass_args: Vec<TypeRef>,
         protocols: Vec<TypePath>,
+        protocol_args: Vec<Vec<TypeRef>>,
         fields: Vec<FieldDecl>,
+        methods: Vec<Stmt>,
+    },
+    Enum {
+        name: String,
+        type_params: Vec<TypeParam>,
+        variants: Vec<EnumVariantDecl>,
         methods: Vec<Stmt>,
     },
     Protocol {
         name: String,
+        type_params: Vec<TypeParam>,
         fields: Vec<FieldDecl>,
         methods: Vec<Stmt>,
     },
