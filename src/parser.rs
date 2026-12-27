@@ -122,6 +122,8 @@ impl Parser {
                     | TokenKind::If
                     | TokenKind::While
                     | TokenKind::For
+                    | TokenKind::Break
+                    | TokenKind::Continue
                     | TokenKind::Try
                     | TokenKind::Return
                     | TokenKind::Print
@@ -494,6 +496,16 @@ impl Parser {
         if self.matches(&TokenKind::For) {
             return self.for_statement(self.previous().span.clone());
         }
+        if self.matches(&TokenKind::Break) {
+            let start = self.previous().span.clone();
+            self.end_statement()?;
+            return Ok(self.stmt(start, StmtKind::Break));
+        }
+        if self.matches(&TokenKind::Continue) {
+            let start = self.previous().span.clone();
+            self.end_statement()?;
+            return Ok(self.stmt(start, StmtKind::Continue));
+        }
         if self.matches(&TokenKind::Try) {
             return self.try_statement(self.previous().span.clone());
         }
@@ -505,8 +517,45 @@ impl Parser {
         }
         let start = self.peek().span.clone();
         let expression = self.expression()?;
+        if let Some(operator) = self.take_compound_assign_operator() {
+            if !matches!(
+                expression.kind,
+                ExprKind::Variable(_) | ExprKind::Get { .. } | ExprKind::Index { .. }
+            ) {
+                return Err(self.error_previous("复合赋值只能改写变量、字段或下标"));
+            }
+            let value = self.expression()?;
+            self.end_statement()?;
+            return Ok(self.stmt(
+                start,
+                StmtKind::CompoundSet {
+                    target: expression,
+                    operator,
+                    value,
+                },
+            ));
+        }
         self.end_statement()?;
         Ok(self.stmt(start, StmtKind::Expression(expression)))
+    }
+
+    fn take_compound_assign_operator(&mut self) -> Option<TokenKind> {
+        let operator = match &self.peek().kind {
+            TokenKind::PlusEqual => TokenKind::Plus,
+            TokenKind::MinusEqual => TokenKind::Minus,
+            TokenKind::StarEqual => TokenKind::Star,
+            TokenKind::SlashEqual => TokenKind::Slash,
+            TokenKind::PercentEqual => TokenKind::Percent,
+            TokenKind::AmpersandEqual => TokenKind::Ampersand,
+            TokenKind::PipeEqual => TokenKind::Pipe,
+            TokenKind::CaretEqual => TokenKind::Caret,
+            TokenKind::LessLessEqual => TokenKind::LessLess,
+            TokenKind::GreaterGreaterEqual => TokenKind::GreaterGreater,
+            TokenKind::GreaterGreaterGreaterEqual => TokenKind::GreaterGreaterGreater,
+            _ => return None,
+        };
+        self.advance();
+        Some(operator)
     }
 
     fn set_statement(&mut self, start: Span) -> Result<Stmt, ParseError> {
@@ -532,7 +581,16 @@ impl Parser {
     fn if_statement(&mut self, start: Span) -> Result<Stmt, ParseError> {
         let condition = self.expression()?;
         self.consume(&TokenKind::Then, "条件之后须有“则”")?;
-        let then_branch = self.block_until(&[TokenKind::Else, TokenKind::End])?;
+        let then_branch =
+            self.block_until(&[TokenKind::ElseIf, TokenKind::Else, TokenKind::End])?;
+        let mut else_if_branches = Vec::new();
+        while self.matches(&TokenKind::ElseIf) {
+            let elif_condition = self.expression()?;
+            self.consume(&TokenKind::Then, "条件之后须有“则”")?;
+            let elif_body =
+                self.block_until(&[TokenKind::ElseIf, TokenKind::Else, TokenKind::End])?;
+            else_if_branches.push((elif_condition, elif_body));
+        }
         let else_branch = if self.matches(&TokenKind::Else) {
             self.block_until(&[TokenKind::End])?
         } else {
@@ -545,6 +603,7 @@ impl Parser {
             StmtKind::If {
                 condition,
                 then_branch,
+                else_if_branches,
                 else_branch,
             },
         ))
@@ -581,11 +640,25 @@ impl Parser {
 
     fn try_statement(&mut self, start: Span) -> Result<Stmt, ParseError> {
         self.consume(&TokenKind::Then, "“试”之后须有“则”")?;
-        let try_branch = self.block_until(&[TokenKind::Catch])?;
-        self.consume(&TokenKind::Catch, "“试”必须有“救”分支")?;
-        let (error_name, _) = self.identifier_token("“救”之后须有错误变量名")?;
-        self.consume(&TokenKind::Then, "错误变量之后须有“则”")?;
-        let catch_branch = self.block_until(&[TokenKind::End])?;
+        let try_branch =
+            self.block_until(&[TokenKind::Catch, TokenKind::Finally, TokenKind::End])?;
+        let (error_name, catch_branch) = if self.matches(&TokenKind::Catch) {
+            let (error_name, _) = self.identifier_token("“救”之后须有错误变量名")?;
+            self.consume(&TokenKind::Then, "错误变量之后须有“则”")?;
+            let catch_branch = self.block_until(&[TokenKind::Finally, TokenKind::End])?;
+            (Some(error_name), catch_branch)
+        } else {
+            (None, Vec::new())
+        };
+        let finally_branch = if self.matches(&TokenKind::Finally) {
+            self.consume(&TokenKind::Then, "“终了”之后须有“则”")?;
+            Some(self.block_until(&[TokenKind::End])?)
+        } else {
+            None
+        };
+        if error_name.is_none() && finally_branch.is_none() {
+            return Err(self.error_here("“试”必须有“救”或“终了”分支"));
+        }
         self.consume(&TokenKind::End, "“试”语句末尾须有“终”")?;
         self.matches(&TokenKind::Semicolon);
         Ok(self.stmt(
@@ -594,6 +667,7 @@ impl Parser {
                 try_branch,
                 error_name,
                 catch_branch,
+                finally_branch,
             },
         ))
     }
@@ -632,106 +706,42 @@ impl Parser {
     }
 
     fn parsed_expression(&mut self) -> Result<ParsedExpr, ParseError> {
-        self.with_expression_depth(Self::or)
+        self.with_expression_depth(|parser| parser.parse_precedence(1))
     }
 
-    fn or(&mut self) -> Result<ParsedExpr, ParseError> {
-        let mut expr = self.and()?;
-        while self.matches(&TokenKind::Or) {
-            let operator = self.previous().kind.clone();
-            let right = self.and()?;
-            let span = expr.expr.span.through(&right.expr.span);
-            let depth = expr.depth.max(right.depth).saturating_add(1);
-            expr = self.parsed_chain_expr(
-                ExprKind::Binary {
-                    left: Box::new(expr.expr),
-                    operator,
-                    right: Box::new(right.expr),
-                },
-                span,
-                depth,
-            )?;
-        }
-        Ok(expr)
-    }
-
-    fn and(&mut self) -> Result<ParsedExpr, ParseError> {
-        let mut expr = self.equality()?;
-        while self.matches(&TokenKind::And) {
-            let operator = self.previous().kind.clone();
-            let right = self.equality()?;
-            let span = expr.expr.span.through(&right.expr.span);
-            let depth = expr.depth.max(right.depth).saturating_add(1);
-            expr = self.parsed_chain_expr(
-                ExprKind::Binary {
-                    left: Box::new(expr.expr),
-                    operator,
-                    right: Box::new(right.expr),
-                },
-                span,
-                depth,
-            )?;
-        }
-        Ok(expr)
-    }
-
-    fn equality(&mut self) -> Result<ParsedExpr, ParseError> {
-        self.binary(
-            Self::type_test,
-            &[TokenKind::EqualEqual, TokenKind::BangEqual],
-        )
-    }
-
-    fn type_test(&mut self) -> Result<ParsedExpr, ParseError> {
-        let mut expr = self.comparison()?;
-        while self.matches(&TokenKind::Is) {
-            let (kind, type_span) = self.type_union().map_err(|mut error| {
-                error.message = "“是”之后须有完整类型".into();
-                error
-            })?;
-            let span = expr.expr.span.through(&type_span);
-            let depth = expr.depth.saturating_add(1);
-            expr = self.parsed_expr(
-                ExprKind::TypeTest {
-                    value: Box::new(expr.expr),
-                    type_ref: TypeRef::new(kind, type_span),
-                },
-                span,
-                depth,
-            )?;
-        }
-        Ok(expr)
-    }
-
-    fn comparison(&mut self) -> Result<ParsedExpr, ParseError> {
-        self.binary(
-            Self::term,
-            &[
-                TokenKind::Greater,
-                TokenKind::GreaterEqual,
-                TokenKind::Less,
-                TokenKind::LessEqual,
-            ],
-        )
-    }
-
-    fn term(&mut self) -> Result<ParsedExpr, ParseError> {
-        self.binary(Self::factor, &[TokenKind::Plus, TokenKind::Minus])
-    }
-
-    fn factor(&mut self) -> Result<ParsedExpr, ParseError> {
-        self.binary(Self::unary, &[TokenKind::Star, TokenKind::Slash])
-    }
-
-    fn binary(
-        &mut self,
-        next: fn(&mut Self) -> Result<ParsedExpr, ParseError>,
-        operators: &[TokenKind],
-    ) -> Result<ParsedExpr, ParseError> {
-        let mut expr = next(self)?;
-        while operators.iter().any(|kind| self.check(kind)) {
+    fn parse_precedence(&mut self, min_prec: u8) -> Result<ParsedExpr, ParseError> {
+        let mut expr = self.unary()?;
+        loop {
+            if self.check(&TokenKind::Is) {
+                const TYPE_TEST_PREC: u8 = 4;
+                if TYPE_TEST_PREC < min_prec {
+                    break;
+                }
+                self.advance();
+                let (kind, type_span) = self.type_union().map_err(|mut error| {
+                    error.message = "“是”之后须有完整类型".into();
+                    error
+                })?;
+                let span = expr.expr.span.through(&type_span);
+                let depth = expr.depth.saturating_add(1);
+                expr = self.parsed_expr(
+                    ExprKind::TypeTest {
+                        value: Box::new(expr.expr),
+                        type_ref: TypeRef::new(kind, type_span),
+                    },
+                    span,
+                    depth,
+                )?;
+                continue;
+            }
+            let Some(prec) = Self::infix_precedence(&self.peek().kind) else {
+                break;
+            };
+            if prec < min_prec {
+                break;
+            }
             let operator = self.advance().kind.clone();
-            let right = next(self)?;
+            let right = self.parse_precedence(prec + 1)?;
             let span = expr.expr.span.through(&right.expr.span);
             let depth = expr.depth.max(right.depth).saturating_add(1);
             expr = self.parsed_chain_expr(
@@ -745,6 +755,25 @@ impl Parser {
             )?;
         }
         Ok(expr)
+    }
+
+    fn infix_precedence(kind: &TokenKind) -> Option<u8> {
+        Some(match kind {
+            TokenKind::Or => 1,
+            TokenKind::And => 2,
+            TokenKind::EqualEqual | TokenKind::BangEqual => 3,
+            TokenKind::Greater
+            | TokenKind::GreaterEqual
+            | TokenKind::Less
+            | TokenKind::LessEqual => 5,
+            TokenKind::Pipe => 6,
+            TokenKind::Caret => 7,
+            TokenKind::Ampersand => 8,
+            TokenKind::LessLess | TokenKind::GreaterGreater | TokenKind::GreaterGreaterGreater => 9,
+            TokenKind::Plus | TokenKind::Minus => 10,
+            TokenKind::Star | TokenKind::Slash | TokenKind::Percent => 11,
+            _ => return None,
+        })
     }
 
     fn unary(&mut self) -> Result<ParsedExpr, ParseError> {
@@ -764,6 +793,7 @@ impl Parser {
         if self.matches(&TokenKind::Bang)
             || self.matches(&TokenKind::Not)
             || self.matches(&TokenKind::Minus)
+            || self.matches(&TokenKind::Tilde)
         {
             let operator_token = self.previous().clone();
             let right = self.with_expression_depth(Self::unary)?;
@@ -1096,10 +1126,7 @@ impl Parser {
                             break;
                         }
                     }
-                    let close = self
-                        .consume(&TokenKind::Greater, "泛型类型末尾须有“>”")?
-                        .span
-                        .clone();
+                    let close = self.consume_type_close_angle()?;
                     (
                         TypeKind::Generic {
                             base: path,
@@ -1159,6 +1186,39 @@ impl Parser {
             kind = TypeKind::Nullable(Box::new(kind));
         }
         Ok((kind, span))
+    }
+
+    fn consume_type_close_angle(&mut self) -> Result<Span, ParseError> {
+        if self.matches(&TokenKind::Greater) {
+            return Ok(self.previous().span.clone());
+        }
+        let next_kind = match self.peek().kind {
+            TokenKind::GreaterGreater => Some(TokenKind::Greater),
+            TokenKind::GreaterGreaterGreater => Some(TokenKind::GreaterGreater),
+            _ => None,
+        };
+        if let Some(remainder_kind) = next_kind {
+            let token = &mut self.tokens[self.current];
+            let first_span = Span::new(
+                token.span.source.clone(),
+                token.span.line,
+                token.span.column,
+                token.span.line,
+                token.span.column + 1,
+            );
+            let next_col = token.span.column + 1;
+            token.kind = remainder_kind;
+            token.column = next_col;
+            token.span = Span::new(
+                token.span.source.clone(),
+                token.span.line,
+                next_col,
+                token.span.end_line,
+                token.span.end_column,
+            );
+            return Ok(first_span);
+        }
+        Err(self.error_here("泛型类型末尾须有“>”"))
     }
 
     fn type_path(&mut self, message: &str) -> Result<TypePath, ParseError> {

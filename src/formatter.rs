@@ -410,11 +410,15 @@ enum Precedence {
     Equality = 3,
     TypeTest = 4,
     Comparison = 5,
-    Term = 6,
-    Factor = 7,
-    Unary = 8,
-    Postfix = 9,
-    Primary = 10,
+    BitOr = 6,
+    BitXor = 7,
+    BitAnd = 8,
+    Shift = 9,
+    Term = 10,
+    Factor = 11,
+    Unary = 12,
+    Postfix = 13,
+    Primary = 14,
 }
 
 fn binary_precedence(operator: &TokenKind) -> Precedence {
@@ -425,8 +429,14 @@ fn binary_precedence(operator: &TokenKind) -> Precedence {
         TokenKind::Greater | TokenKind::GreaterEqual | TokenKind::Less | TokenKind::LessEqual => {
             Precedence::Comparison
         }
+        TokenKind::Pipe => Precedence::BitOr,
+        TokenKind::Caret => Precedence::BitXor,
+        TokenKind::Ampersand => Precedence::BitAnd,
+        TokenKind::LessLess | TokenKind::GreaterGreater | TokenKind::GreaterGreaterGreater => {
+            Precedence::Shift
+        }
         TokenKind::Plus | TokenKind::Minus => Precedence::Term,
-        TokenKind::Star | TokenKind::Slash => Precedence::Factor,
+        TokenKind::Star | TokenKind::Slash | TokenKind::Percent => Precedence::Factor,
         _ => Precedence::Lowest,
     }
 }
@@ -680,6 +690,39 @@ impl Formatter {
                 self.output.push('\n');
                 self.finish_with_hoisted(before_len, depth, hoist_mark);
             }
+            StmtKind::CompoundSet {
+                target,
+                operator,
+                value,
+            } => {
+                self.indent(depth);
+                self.expression(target, depth);
+                self.output.push(' ');
+                self.output.push_str(compound_operator_text(operator));
+                self.output.push(' ');
+                self.expression(value, depth);
+                self.output.push('；');
+                self.hoist_comments_before(stmt_end);
+                self.emit_trailing_inline_comment_at(stmt_end);
+                self.output.push('\n');
+                self.finish_with_hoisted(before_len, depth, hoist_mark);
+            }
+            StmtKind::Break => {
+                self.indent(depth);
+                self.output.push_str("跳出；");
+                self.hoist_comments_before(stmt_end);
+                self.emit_trailing_inline_comment_at(stmt_end);
+                self.output.push('\n');
+                self.finish_with_hoisted(before_len, depth, hoist_mark);
+            }
+            StmtKind::Continue => {
+                self.indent(depth);
+                self.output.push_str("继续；");
+                self.hoist_comments_before(stmt_end);
+                self.emit_trailing_inline_comment_at(stmt_end);
+                self.output.push('\n');
+                self.finish_with_hoisted(before_len, depth, hoist_mark);
+            }
             StmtKind::Print(expression) => {
                 self.indent(depth);
                 self.output.push_str("言 ");
@@ -764,6 +807,7 @@ impl Formatter {
             StmtKind::If {
                 condition,
                 then_branch,
+                else_if_branches,
                 else_branch,
             } => {
                 let then_span = self.trivia.as_ref().and_then(|trivia| {
@@ -775,13 +819,36 @@ impl Formatter {
                     .trivia
                     .as_ref()
                     .and_then(|trivia| trivia.find_closing_end(&statement.span).cloned());
-                let else_span = match (&self.trivia, &then_span, &end_span) {
-                    (Some(trivia), Some(then_span), Some(end_span)) => trivia
-                        .find_block_divider(
-                            span_end(then_span),
-                            span_start(end_span),
-                            &TokenKind::Else,
-                        )
+
+                let mut elif_spans: Vec<(Option<Span>, Option<Span>)> =
+                    Vec::with_capacity(else_if_branches.len());
+                let mut search_after = then_span.as_ref().map(span_end);
+                for (elif_cond, _) in else_if_branches {
+                    let kw_span = match (&self.trivia, search_after, &end_span) {
+                        (Some(trivia), Some(after), Some(end_span)) => trivia
+                            .find_block_divider(after, span_start(end_span), &TokenKind::ElseIf)
+                            .cloned(),
+                        _ => None,
+                    };
+                    let elif_then_span = match (&self.trivia, &end_span) {
+                        (Some(trivia), Some(end_span)) => trivia
+                            .find_first_keyword(
+                                span_end(&elif_cond.span),
+                                span_start(end_span),
+                                &TokenKind::Then,
+                            )
+                            .cloned(),
+                        _ => None,
+                    };
+                    if let Some(ts) = &elif_then_span {
+                        search_after = Some(span_end(ts));
+                    }
+                    elif_spans.push((kw_span, elif_then_span));
+                }
+
+                let else_span = match (&self.trivia, search_after, &end_span) {
+                    (Some(trivia), Some(after), Some(end_span)) => trivia
+                        .find_block_divider(after, span_start(end_span), &TokenKind::Else)
                         .cloned(),
                     _ => None,
                 };
@@ -797,11 +864,36 @@ impl Formatter {
                 self.output.push('\n');
                 self.finish_with_hoisted(before_len, depth, hoist_mark);
 
-                let then_limit = else_span
-                    .as_ref()
+                let then_limit = elif_spans
+                    .first()
+                    .and_then(|(kw, _)| kw.as_ref())
                     .map(span_start)
+                    .or_else(|| else_span.as_ref().map(span_start))
                     .or_else(|| end_span.as_ref().map(span_start));
                 self.block(then_branch, depth + 1, then_limit);
+
+                for (idx, (elif_cond, elif_body)) in else_if_branches.iter().enumerate() {
+                    let elif_before_len = self.output.len();
+                    let elif_hoist_mark = self.hoisted_comments.len();
+                    self.indent(depth);
+                    self.output.push_str("否则若 ");
+                    self.expression(elif_cond, depth);
+                    self.output.push_str(" 则");
+                    if let Some((_, Some(elif_then_span))) = elif_spans.get(idx) {
+                        self.hoist_comments_before(span_end(elif_then_span));
+                        self.emit_trailing_inline_comment_at(span_end(elif_then_span));
+                    }
+                    self.output.push('\n');
+                    self.finish_with_hoisted(elif_before_len, depth, elif_hoist_mark);
+
+                    let body_limit = elif_spans
+                        .get(idx + 1)
+                        .and_then(|(kw, _)| kw.as_ref())
+                        .map(span_start)
+                        .or_else(|| else_span.as_ref().map(span_start))
+                        .or_else(|| end_span.as_ref().map(span_start));
+                    self.block(elif_body, depth + 1, body_limit);
+                }
 
                 if !else_branch.is_empty() {
                     self.indent(depth);
@@ -1029,6 +1121,7 @@ impl Formatter {
                 try_branch,
                 error_name,
                 catch_branch,
+                finally_branch,
             } => {
                 let try_then_span = self.trivia.as_ref().and_then(|trivia| {
                     trivia
@@ -1059,6 +1152,26 @@ impl Formatter {
                         .cloned(),
                     _ => None,
                 };
+                let finally_search_after = catch_then_span
+                    .as_ref()
+                    .map(span_end)
+                    .or_else(|| try_then_span.as_ref().map(span_end));
+                let finally_span = match (&self.trivia, finally_search_after, &end_span) {
+                    (Some(trivia), Some(after), Some(end_span)) => trivia
+                        .find_block_divider(after, span_start(end_span), &TokenKind::Finally)
+                        .cloned(),
+                    _ => None,
+                };
+                let finally_then_span = match (&self.trivia, &finally_span, &end_span) {
+                    (Some(trivia), Some(finally_span), Some(end_span)) => trivia
+                        .find_first_keyword(
+                            span_end(finally_span),
+                            span_start(end_span),
+                            &TokenKind::Then,
+                        )
+                        .cloned(),
+                    _ => None,
+                };
 
                 self.indent(depth);
                 self.output.push_str("试 则");
@@ -1072,23 +1185,45 @@ impl Formatter {
                 let try_limit = catch_span
                     .as_ref()
                     .map(span_start)
+                    .or_else(|| finally_span.as_ref().map(span_start))
                     .or_else(|| end_span.as_ref().map(span_start));
                 self.block(try_branch, depth + 1, try_limit);
 
-                let catch_before_len = self.output.len();
-                let catch_hoist_mark = self.hoisted_comments.len();
-                self.indent(depth);
-                self.output.push_str("救 ");
-                self.output.push_str(error_name);
-                self.output.push_str(" 则");
-                if let Some(catch_then_span) = &catch_then_span {
-                    self.hoist_comments_before(span_end(catch_then_span));
-                    self.emit_trailing_inline_comment_at(span_end(catch_then_span));
-                }
-                self.output.push('\n');
-                self.finish_with_hoisted(catch_before_len, depth, catch_hoist_mark);
+                if let Some(error_name) = error_name {
+                    let catch_before_len = self.output.len();
+                    let catch_hoist_mark = self.hoisted_comments.len();
+                    self.indent(depth);
+                    self.output.push_str("救 ");
+                    self.output.push_str(error_name);
+                    self.output.push_str(" 则");
+                    if let Some(catch_then_span) = &catch_then_span {
+                        self.hoist_comments_before(span_end(catch_then_span));
+                        self.emit_trailing_inline_comment_at(span_end(catch_then_span));
+                    }
+                    self.output.push('\n');
+                    self.finish_with_hoisted(catch_before_len, depth, catch_hoist_mark);
 
-                self.block(catch_branch, depth + 1, end_span.as_ref().map(span_start));
+                    let catch_limit = finally_span
+                        .as_ref()
+                        .map(span_start)
+                        .or_else(|| end_span.as_ref().map(span_start));
+                    self.block(catch_branch, depth + 1, catch_limit);
+                }
+
+                if let Some(finally_branch) = finally_branch {
+                    let fin_before_len = self.output.len();
+                    let fin_hoist_mark = self.hoisted_comments.len();
+                    self.indent(depth);
+                    self.output.push_str("终了 则");
+                    if let Some(finally_then_span) = &finally_then_span {
+                        self.hoist_comments_before(span_end(finally_then_span));
+                        self.emit_trailing_inline_comment_at(span_end(finally_then_span));
+                    }
+                    self.output.push('\n');
+                    self.finish_with_hoisted(fin_before_len, depth, fin_hoist_mark);
+
+                    self.block(finally_branch, depth + 1, end_span.as_ref().map(span_start));
+                }
 
                 self.indent(depth);
                 self.output.push('终');
@@ -1359,7 +1494,9 @@ impl Formatter {
             }
             ExprKind::Unary { operator, right } => {
                 self.output.push_str(operator_text(operator));
-                self.output.push(' ');
+                if !matches!(operator, TokenKind::Tilde) {
+                    self.output.push(' ');
+                }
                 self.expression_with_prec(right, Precedence::Unary, depth);
             }
             ExprKind::Await { task } => {
@@ -1643,6 +1780,14 @@ fn operator_text(operator: &TokenKind) -> &'static str {
         TokenKind::Minus => "减",
         TokenKind::Star => "乘",
         TokenKind::Slash => "除",
+        TokenKind::Percent => "%",
+        TokenKind::Ampersand => "&",
+        TokenKind::Pipe => "|",
+        TokenKind::Caret => "^",
+        TokenKind::Tilde => "~",
+        TokenKind::LessLess => "<<",
+        TokenKind::GreaterGreater => ">>",
+        TokenKind::GreaterGreaterGreater => ">>>",
         TokenKind::Bang | TokenKind::Not => "非",
         TokenKind::EqualEqual => "等于",
         TokenKind::BangEqual => "不等于",
@@ -1653,6 +1798,23 @@ fn operator_text(operator: &TokenKind) -> &'static str {
         TokenKind::And => "且",
         TokenKind::Or => "或",
         _ => "?",
+    }
+}
+
+fn compound_operator_text(operator: &TokenKind) -> &'static str {
+    match operator {
+        TokenKind::Plus => "+=",
+        TokenKind::Minus => "-=",
+        TokenKind::Star => "*=",
+        TokenKind::Slash => "/=",
+        TokenKind::Percent => "%=",
+        TokenKind::Ampersand => "&=",
+        TokenKind::Pipe => "|=",
+        TokenKind::Caret => "^=",
+        TokenKind::LessLess => "<<=",
+        TokenKind::GreaterGreater => ">>=",
+        TokenKind::GreaterGreaterGreater => ">>>=",
+        _ => "?=",
     }
 }
 

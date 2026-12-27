@@ -78,10 +78,19 @@ impl Scanner {
                 ':' | '：' => TokenKind::Colon,
                 '.' => TokenKind::Dot,
                 ';' | '；' => TokenKind::Semicolon,
+                '|' if self.take_if('=') => TokenKind::PipeEqual,
                 '|' => TokenKind::Pipe,
+                '&' if self.take_if('=') => TokenKind::AmpersandEqual,
+                '&' => TokenKind::Ampersand,
+                '^' if self.take_if('=') => TokenKind::CaretEqual,
+                '^' => TokenKind::Caret,
+                '~' => TokenKind::Tilde,
                 '?' | '？' => TokenKind::Question,
+                '+' if self.take_if('=') => TokenKind::PlusEqual,
                 '+' => TokenKind::Plus,
+                '-' if self.take_if('=') => TokenKind::MinusEqual,
                 '-' => TokenKind::Minus,
+                '*' if self.take_if('=') => TokenKind::StarEqual,
                 '*' | '×' => TokenKind::Star,
                 '/' if self.peek() == Some('/') => {
                     while self.peek().is_some_and(|next| next != '\n') {
@@ -89,7 +98,10 @@ impl Scanner {
                     }
                     continue;
                 }
+                '/' if self.take_if('=') => TokenKind::SlashEqual,
                 '/' | '÷' => TokenKind::Slash,
+                '%' if self.take_if('=') => TokenKind::PercentEqual,
+                '%' => TokenKind::Percent,
                 '#' => {
                     while self.peek().is_some_and(|next| next != '\n') {
                         self.advance();
@@ -103,8 +115,28 @@ impl Scanner {
                     return Err(self.error(line, column, "赋值请用“令…为…”或“置…为…”"));
                 }
                 '>' if self.take_if('=') => TokenKind::GreaterEqual,
+                '>' if self.take_if('>') => {
+                    if self.take_if('>') {
+                        if self.take_if('=') {
+                            TokenKind::GreaterGreaterGreaterEqual
+                        } else {
+                            TokenKind::GreaterGreaterGreater
+                        }
+                    } else if self.take_if('=') {
+                        TokenKind::GreaterGreaterEqual
+                    } else {
+                        TokenKind::GreaterGreater
+                    }
+                }
                 '>' => TokenKind::Greater,
                 '<' if self.take_if('=') => TokenKind::LessEqual,
+                '<' if self.take_if('<') => {
+                    if self.take_if('=') {
+                        TokenKind::LessLessEqual
+                    } else {
+                        TokenKind::LessLess
+                    }
+                }
                 '<' => TokenKind::Less,
                 '"' => TokenKind::String(self.string('"', line, column)?),
                 '“' => TokenKind::String(self.string('”', line, column)?),
@@ -166,19 +198,139 @@ impl Scanner {
     }
 
     fn number(&mut self, first: char, line: usize, column: usize) -> Result<TokenKind, LexError> {
-        let mut text = first.to_string();
-        while self.peek().is_some_and(|c| c.is_ascii_digit()) {
-            text.push(self.advance());
+        if first == '0'
+            && let Some(prefix @ ('x' | 'X' | 'b' | 'B' | 'o' | 'O')) = self.peek()
+        {
+            self.advance();
+            let (radix, label): (u32, &str) = match prefix {
+                'x' | 'X' => (16, "十六进制"),
+                'b' | 'B' => (2, "二进制"),
+                'o' | 'O' => (8, "八进制"),
+                _ => unreachable!(),
+            };
+            let mut raw = format!("0{prefix}");
+            let mut digits = String::new();
+            let mut prev_underscore = false;
+            while let Some(c) = self.peek() {
+                if c == '_' {
+                    if digits.is_empty() || prev_underscore {
+                        return Err(self.error(line, column, format!("{label}数值下划线位置无效")));
+                    }
+                    prev_underscore = true;
+                    raw.push(self.advance());
+                } else if c.is_digit(radix) {
+                    prev_underscore = false;
+                    let ch = self.advance();
+                    raw.push(ch);
+                    digits.push(ch);
+                } else if c.is_ascii_alphanumeric() {
+                    raw.push(self.advance());
+                    return Err(self.error(
+                        line,
+                        column,
+                        format!("{label}数值“{raw}”包含非法数字"),
+                    ));
+                } else {
+                    break;
+                }
+            }
+            if digits.is_empty() || prev_underscore {
+                return Err(self.error(line, column, format!("{label}数值“{raw}”无效")));
+            }
+            let value = u64::from_str_radix(&digits, radix)
+                .map_err(|_| self.error(line, column, format!("{label}数值“{raw}”超出范围")))?;
+            return Ok(TokenKind::Number(value as f64));
         }
-        if self.peek() == Some('.') && self.peek_next().is_some_and(|c| c.is_ascii_digit()) {
-            text.push(self.advance());
-            while self.peek().is_some_and(|c| c.is_ascii_digit()) {
-                text.push(self.advance());
+
+        let mut raw = first.to_string();
+        let mut clean = first.to_string();
+        let mut prev_underscore = false;
+        while let Some(c) = self.peek() {
+            if c == '_' {
+                if prev_underscore {
+                    return Err(self.error(line, column, "数值字面量不可连续使用下划线"));
+                }
+                prev_underscore = true;
+                raw.push(self.advance());
+            } else if c.is_ascii_digit() {
+                prev_underscore = false;
+                let ch = self.advance();
+                raw.push(ch);
+                clean.push(ch);
+            } else {
+                break;
             }
         }
-        text.parse::<f64>()
-            .map(TokenKind::Number)
-            .map_err(|_| self.error(line, column, format!("数值“{text}”无效")))
+        if prev_underscore {
+            return Err(self.error(line, column, format!("数值“{raw}”不可以下划线结尾")));
+        }
+
+        if self.peek() == Some('.') && self.peek_next().is_some_and(|c| c.is_ascii_digit()) {
+            let dot = self.advance();
+            raw.push(dot);
+            clean.push(dot);
+            let mut frac_underscore = false;
+            while let Some(c) = self.peek() {
+                if c == '_' {
+                    if frac_underscore {
+                        return Err(self.error(line, column, "数值字面量不可连续使用下划线"));
+                    }
+                    frac_underscore = true;
+                    raw.push(self.advance());
+                } else if c.is_ascii_digit() {
+                    frac_underscore = false;
+                    let ch = self.advance();
+                    raw.push(ch);
+                    clean.push(ch);
+                } else {
+                    break;
+                }
+            }
+            if frac_underscore {
+                return Err(self.error(line, column, format!("数值“{raw}”不可以下划线结尾")));
+            }
+        }
+
+        if matches!(self.peek(), Some('e' | 'E')) {
+            let exp_char = self.advance();
+            raw.push(exp_char);
+            clean.push(exp_char);
+            if matches!(self.peek(), Some('+' | '-')) {
+                let sign = self.advance();
+                raw.push(sign);
+                clean.push(sign);
+            }
+            let mut exp_digits = 0usize;
+            let mut exp_underscore = false;
+            while let Some(c) = self.peek() {
+                if c == '_' {
+                    if exp_digits == 0 || exp_underscore {
+                        return Err(self.error(line, column, "科学计数法指数下划线位置无效"));
+                    }
+                    exp_underscore = true;
+                    raw.push(self.advance());
+                } else if c.is_ascii_digit() {
+                    exp_underscore = false;
+                    exp_digits += 1;
+                    let ch = self.advance();
+                    raw.push(ch);
+                    clean.push(ch);
+                } else {
+                    break;
+                }
+            }
+            if exp_digits == 0 || exp_underscore {
+                return Err(self.error(line, column, format!("数值“{raw}”指数部分无效")));
+            }
+        }
+
+        let value = clean
+            .parse::<f64>()
+            .map_err(|_| self.error(line, column, format!("数值“{raw}”无效")))?;
+        if !value.is_finite() {
+            return Err(self.error(line, column, format!("数值“{raw}”超出范围")));
+        }
+        Ok(TokenKind::Number(value))
     }
 
     fn identifier(&mut self, first: char) -> TokenKind {
@@ -258,6 +410,10 @@ fn is_identifier_char(c: char) -> bool {
                 | '×'
                 | '/'
                 | '÷'
+                | '%'
+                | '&'
+                | '^'
+                | '~'
                 | '!'
                 | '='
                 | '>'
@@ -283,11 +439,14 @@ fn keyword(text: &str) -> Option<TokenKind> {
         "言" => TokenKind::Print,
         "若" => TokenKind::If,
         "则" => TokenKind::Then,
+        "否则若" | "或若" => TokenKind::ElseIf,
         "否则" => TokenKind::Else,
         "终" => TokenKind::End,
         "当" => TokenKind::While,
         "逐" => TokenKind::For,
         "于" => TokenKind::In,
+        "跳出" => TokenKind::Break,
+        "继续" => TokenKind::Continue,
         "法" => TokenKind::Function,
         "异" => TokenKind::Async,
         "候" => TokenKind::Await,
@@ -308,6 +467,7 @@ fn keyword(text: &str) -> Option<TokenKind> {
         "归" => TokenKind::Return,
         "试" => TokenKind::Try,
         "救" => TokenKind::Catch,
+        "终了" => TokenKind::Finally,
         "抛" => TokenKind::Throw,
         "真" => TokenKind::True,
         "假" => TokenKind::False,

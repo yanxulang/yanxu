@@ -20,6 +20,7 @@ impl std::error::Error for SemanticError {}
 pub fn resolve(statements: &[Stmt]) -> Result<(), SemanticError> {
     Resolver {
         function_depth: 0,
+        loop_depth: 0,
         class_depth: 0,
         class_has_superclass: Vec::new(),
     }
@@ -28,6 +29,7 @@ pub fn resolve(statements: &[Stmt]) -> Result<(), SemanticError> {
 
 struct Resolver {
     function_depth: usize,
+    loop_depth: usize,
     class_depth: usize,
     class_has_superclass: Vec<bool>,
 }
@@ -51,7 +53,7 @@ impl Resolver {
             StmtKind::Let { value, .. } | StmtKind::Throw(value) | StmtKind::Print(value) => {
                 self.expression(value)
             }
-            StmtKind::Set { target, value } => {
+            StmtKind::Set { target, value } | StmtKind::CompoundSet { target, value, .. } => {
                 self.expression(target)?;
                 self.expression(value)
             }
@@ -59,15 +61,23 @@ impl Resolver {
             StmtKind::If {
                 condition,
                 then_branch,
+                else_if_branches,
                 else_branch,
             } => {
                 self.expression(condition)?;
                 self.scope(then_branch, &[])?;
+                for (elif_condition, elif_body) in else_if_branches {
+                    self.expression(elif_condition)?;
+                    self.scope(elif_body, &[])?;
+                }
                 self.scope(else_branch, &[])
             }
             StmtKind::While { condition, body } => {
                 self.expression(condition)?;
-                self.scope(body, &[])
+                self.loop_depth += 1;
+                let result = self.scope(body, &[]);
+                self.loop_depth -= 1;
+                result
             }
             StmtKind::For {
                 name,
@@ -76,7 +86,22 @@ impl Resolver {
                 ..
             } => {
                 self.expression(iterable)?;
-                self.scope(body, std::slice::from_ref(name))
+                self.loop_depth += 1;
+                let result = self.scope(body, std::slice::from_ref(name));
+                self.loop_depth -= 1;
+                result
+            }
+            StmtKind::Break => {
+                if self.loop_depth == 0 {
+                    return Err(self.error("“跳出”只能用于循环体内部", statement.span.clone()));
+                }
+                Ok(())
+            }
+            StmtKind::Continue => {
+                if self.loop_depth == 0 {
+                    return Err(self.error("“继续”只能用于循环体内部", statement.span.clone()));
+                }
+                Ok(())
             }
             StmtKind::Function {
                 params, body, name, ..
@@ -91,9 +116,12 @@ impl Resolver {
                     }
                 }
                 let params: Vec<String> = params.iter().map(|param| param.name.clone()).collect();
+                let saved_loop_depth = self.loop_depth;
+                self.loop_depth = 0;
                 self.function_depth += 1;
                 let result = self.scope(body, &params);
                 self.function_depth -= 1;
+                self.loop_depth = saved_loop_depth;
                 result
             }
             StmtKind::Class {
@@ -181,9 +209,16 @@ impl Resolver {
                 try_branch,
                 error_name,
                 catch_branch,
+                finally_branch,
             } => {
                 self.scope(try_branch, &[])?;
-                self.scope(catch_branch, std::slice::from_ref(error_name))
+                if let Some(error_name) = error_name {
+                    self.scope(catch_branch, std::slice::from_ref(error_name))?;
+                }
+                if let Some(finally_branch) = finally_branch {
+                    self.scope(finally_branch, &[])?;
+                }
+                Ok(())
             }
             StmtKind::Return(expression) => {
                 if self.function_depth == 0 {

@@ -360,3 +360,117 @@
           (expression
             (number)))))))
 
+==================
+现代控制流、复合赋值与位运算
+==================
+
+令 掩码：数 为 0xFF_00；
+掩码 &= ~0b1010 | 0o755 ^ (1_000 % 7 << 2 >>> 1)；
+掩码 += 1.5e-3；
+当 掩码 大于 0 则
+    试 则
+        若 掩码 等于 1 则
+            继续；
+        否则若 掩码 等于 2 则
+            跳出；
+        或若 掩码 等于 3 则
+            言 掩码；
+        否则
+            掩码 >>= 1；
+        终
+    终了 则
+        言 掩码；
+    终
+终
+
+---
+
+(source_file
+  (declaration
+    (identifier)
+    (type_annotation
+      (type
+        (named_type
+          (type_path
+            (identifier)))))
+    (expression
+      (number)))
+  (compound_assignment
+    (expression
+      (identifier))
+    (expression
+      (binary_expression
+        (expression
+          (unary_expression
+            (expression
+              (number))))
+        (expression
+          (binary_expression
+            (expression
+              (number))
+            (expression
+              (tuple
+                (expression
+                  (binary_expression
+                    (expression
+                      (binary_expression
+                        (expression
+                          (binary_expression
+                            (expression
+                              (number))
+                            (expression
+                              (number))))
+                        (expression
+                          (number))))
+                    (expression
+                      (number)))))))))))
+  (compound_assignment
+    (expression
+      (identifier))
+    (expression
+      (number)))
+  (while_statement
+    (expression
+      (binary_expression
+        (expression
+          (identifier))
+        (expression
+          (number))))
+    (try_statement
+      (if_statement
+        (expression
+          (binary_expression
+            (expression
+              (identifier))
+            (expression
+              (number))))
+        (continue_statement)
+        (else_if_clause
+          (expression
+            (binary_expression
+              (expression
+                (identifier))
+              (expression
+                (number))))
+          (break_statement))
+        (else_if_clause
+          (expression
+            (binary_expression
+              (expression
+                (identifier))
+              (expression
+                (number))))
+          (print_statement
+            (expression
+              (identifier))))
+        (compound_assignment
+          (expression
+            (identifier))
+          (expression
+            (number))))
+      (finally_clause
+        (print_statement
+          (expression
+            (identifier)))))))
+
+

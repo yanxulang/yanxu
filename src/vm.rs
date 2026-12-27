@@ -12,8 +12,8 @@ use crate::source::Span;
 use crate::type_model::{ModuleId, RuntimeType, TypeId, TypeLink};
 use crate::{host_events, host_handles, native_abi_v2};
 use exec::{
-    CompiledClassPrototype, EnvIc, ExecChunk, ExecFunction, ExecOp, FastMap, FastType, NO_TYPE,
-    PropIc, PropIcTarget,
+    CompiledClassPrototype, EnvIc, ExecChunk, ExecFunction, ExecOp, FastMap, FastType,
+    LoopExitSpec, NO_TYPE, PropIc, PropIcTarget,
 };
 pub use native::VmNative;
 use native::{NativeKind, StandardNative};
@@ -633,6 +633,8 @@ struct CallFrame {
     stack_base: usize,
     local_base: usize,
     handler_base: usize,
+    finally_base: usize,
+    env_depth: usize,
     current_env: EnvRef,
     last: VmValue,
     pending_error: Option<VmValue>,
@@ -656,6 +658,16 @@ struct Handler {
     target: usize,
     stack_len: usize,
     environment: EnvRef,
+    env_depth: usize,
+    finally_len: usize,
+    is_finally: bool,
+}
+
+enum FinallyCompletion {
+    Normal,
+    Throw(VmError),
+    Return(VmValue),
+    LoopExit(LoopExitSpec),
 }
 
 struct CachedChunk {
@@ -955,6 +967,7 @@ pub struct Vm {
     stack: Vec<VmValue>,
     locals: Vec<VmValue>,
     handlers: Vec<Handler>,
+    finally_completions: Vec<FinallyCompletion>,
     globals: EnvRef,
     output: Vec<String>,
     echo: bool,
@@ -1140,6 +1153,7 @@ impl Vm {
             stack: Vec::with_capacity(64),
             locals: Vec::with_capacity(64),
             handlers: Vec::new(),
+            finally_completions: Vec::new(),
             globals: globals.clone(),
             output: Vec::new(),
             echo,
@@ -1488,6 +1502,8 @@ impl Vm {
             stack_base: self.stack.len(),
             local_base: self.locals.len(),
             handler_base: self.handlers.len(),
+            finally_base: self.finally_completions.len(),
+            env_depth: 0,
             current_env: environment,
             last: VmValue::Nil,
             pending_error: None,
@@ -1791,6 +1807,7 @@ impl Vm {
                 }
                 ExecOp::EnterScope => {
                     current_env = self.child_env(current_env);
+                    self.frames.last_mut().expect("active frame").env_depth += 1;
                     Ok(())
                 }
                 ExecOp::ExitScope => {
@@ -1798,6 +1815,8 @@ impl Vm {
                     match parent {
                         Some(parent) => {
                             current_env = parent;
+                            let active = self.frames.last_mut().expect("active frame");
+                            active.env_depth = active.env_depth.saturating_sub(1);
                             Ok(())
                         }
                         None => Err(error(&exec.spans[offset], "不可退出根作用域")),
@@ -1810,6 +1829,25 @@ impl Vm {
                     }
                     None => Err(error(&exec.spans[offset], "值栈为空")),
                 },
+                ExecOp::Dup => match self.stack.last().cloned() {
+                    Some(value) => {
+                        self.stack.push(value);
+                        Ok(())
+                    }
+                    None => Err(error(&exec.spans[offset], "值栈为空")),
+                },
+                ExecOp::Dup2 => {
+                    let len = self.stack.len();
+                    if len < 2 {
+                        Err(error(&exec.spans[offset], "值栈为空"))
+                    } else {
+                        let first = self.stack[len - 2].clone();
+                        let second = self.stack[len - 1].clone();
+                        self.stack.push(first);
+                        self.stack.push(second);
+                        Ok(())
+                    }
+                }
                 ExecOp::Print => match self.stack.pop() {
                     Some(value) => {
                         let line = value.to_string();
@@ -1842,6 +1880,16 @@ impl Vm {
                         self.stack.push(VmValue::Bool(!value.truthy()));
                         Ok(())
                     }
+                    None => Err(error(&exec.spans[offset], "值栈为空")),
+                },
+                ExecOp::BitNot => match self.stack.pop() {
+                    Some(VmValue::Number(value)) => crate::stdlib_v15::bit_not(value)
+                        .map(|result| self.stack.push(VmValue::Number(result)))
+                        .map_err(|message| error(&exec.spans[offset], message)),
+                    Some(value) => Err(error(
+                        &exec.spans[offset],
+                        format!("不可按位取反于{}", value.type_name()),
+                    )),
                     None => Err(error(&exec.spans[offset], "值栈为空")),
                 },
                 ExecOp::Add => match (self.stack.pop(), self.stack.pop()) {
@@ -1893,6 +1941,102 @@ impl Vm {
                     (Some(right), Some(left)) => Err(error(
                         &exec.spans[offset],
                         format!("不可以{} 与 {} 相除", left.type_name(), right.type_name()),
+                    )),
+                    _ => Err(error(&exec.spans[offset], "值栈为空")),
+                },
+                ExecOp::Modulo => match (self.stack.pop(), self.stack.pop()) {
+                    (Some(VmValue::Number(0.0)), Some(VmValue::Number(_))) => {
+                        Err(error(&exec.spans[offset], "不可对零取模"))
+                    }
+                    (Some(VmValue::Number(right)), Some(VmValue::Number(left))) => {
+                        let rem = left % right;
+                        self.stack
+                            .push(VmValue::Number(if rem == 0.0 { 0.0 } else { rem }));
+                        Ok(())
+                    }
+                    (Some(right), Some(left)) => Err(error(
+                        &exec.spans[offset],
+                        format!("不可以{} 与 {} 取模", left.type_name(), right.type_name()),
+                    )),
+                    _ => Err(error(&exec.spans[offset], "值栈为空")),
+                },
+                ExecOp::BitAnd => match (self.stack.pop(), self.stack.pop()) {
+                    (Some(VmValue::Number(right)), Some(VmValue::Number(left))) => {
+                        crate::stdlib_v15::bit_and(left, right)
+                            .map(|result| self.stack.push(VmValue::Number(result)))
+                            .map_err(|message| error(&exec.spans[offset], message))
+                    }
+                    (Some(right), Some(left)) => Err(error(
+                        &exec.spans[offset],
+                        format!("不可以{} 与 {} 按位与", left.type_name(), right.type_name()),
+                    )),
+                    _ => Err(error(&exec.spans[offset], "值栈为空")),
+                },
+                ExecOp::BitOr => match (self.stack.pop(), self.stack.pop()) {
+                    (Some(VmValue::Number(right)), Some(VmValue::Number(left))) => {
+                        crate::stdlib_v15::bit_or(left, right)
+                            .map(|result| self.stack.push(VmValue::Number(result)))
+                            .map_err(|message| error(&exec.spans[offset], message))
+                    }
+                    (Some(right), Some(left)) => Err(error(
+                        &exec.spans[offset],
+                        format!("不可以{} 与 {} 按位或", left.type_name(), right.type_name()),
+                    )),
+                    _ => Err(error(&exec.spans[offset], "值栈为空")),
+                },
+                ExecOp::BitXor => match (self.stack.pop(), self.stack.pop()) {
+                    (Some(VmValue::Number(right)), Some(VmValue::Number(left))) => {
+                        crate::stdlib_v15::bit_xor(left, right)
+                            .map(|result| self.stack.push(VmValue::Number(result)))
+                            .map_err(|message| error(&exec.spans[offset], message))
+                    }
+                    (Some(right), Some(left)) => Err(error(
+                        &exec.spans[offset],
+                        format!(
+                            "不可以{} 与 {} 按位异或",
+                            left.type_name(),
+                            right.type_name()
+                        ),
+                    )),
+                    _ => Err(error(&exec.spans[offset], "值栈为空")),
+                },
+                ExecOp::ShiftLeft => match (self.stack.pop(), self.stack.pop()) {
+                    (Some(VmValue::Number(right)), Some(VmValue::Number(left))) => {
+                        crate::stdlib_v15::bit_shl(left, right)
+                            .map(|result| self.stack.push(VmValue::Number(result)))
+                            .map_err(|message| error(&exec.spans[offset], message))
+                    }
+                    (Some(right), Some(left)) => Err(error(
+                        &exec.spans[offset],
+                        format!("不可以{} 与 {} 左移", left.type_name(), right.type_name()),
+                    )),
+                    _ => Err(error(&exec.spans[offset], "值栈为空")),
+                },
+                ExecOp::ShiftRight => match (self.stack.pop(), self.stack.pop()) {
+                    (Some(VmValue::Number(right)), Some(VmValue::Number(left))) => {
+                        crate::stdlib_v15::bit_shr(left, right)
+                            .map(|result| self.stack.push(VmValue::Number(result)))
+                            .map_err(|message| error(&exec.spans[offset], message))
+                    }
+                    (Some(right), Some(left)) => Err(error(
+                        &exec.spans[offset],
+                        format!("不可以{} 与 {} 右移", left.type_name(), right.type_name()),
+                    )),
+                    _ => Err(error(&exec.spans[offset], "值栈为空")),
+                },
+                ExecOp::UnsignedShiftRight => match (self.stack.pop(), self.stack.pop()) {
+                    (Some(VmValue::Number(right)), Some(VmValue::Number(left))) => {
+                        crate::stdlib_v15::bit_ushr(left, right)
+                            .map(|result| self.stack.push(VmValue::Number(result)))
+                            .map_err(|message| error(&exec.spans[offset], message))
+                    }
+                    (Some(right), Some(left)) => Err(error(
+                        &exec.spans[offset],
+                        format!(
+                            "不可以{} 与 {} 无符号右移",
+                            left.type_name(),
+                            right.type_name()
+                        ),
                     )),
                     _ => Err(error(&exec.spans[offset], "值栈为空")),
                 },
@@ -2130,6 +2274,11 @@ impl Vm {
                 }
                 ExecOp::Return => match self.stack.pop() {
                     Some(return_value) => {
+                        let Some(return_value) =
+                            self.defer_return_to_finally(return_value, &mut ip, &mut current_env)
+                        else {
+                            continue;
+                        };
                         match self.finish_active_frame(
                             return_value,
                             target_depth,
@@ -2500,11 +2649,22 @@ impl Vm {
                             );
                         })
                 }
+                ExecOp::LoopExit(index) => match exec.loop_exits.get(index as usize).copied() {
+                    Some(spec) => {
+                        let span = exec.spans[offset].clone();
+                        self.execute_loop_exit(spec, &exec, &mut ip, &mut current_env, &span)
+                    }
+                    None => Err(error(&exec.spans[offset], "循环跳转表下标越界")),
+                },
                 ExecOp::TryBegin(target) => {
+                    let env_depth = self.frames.last().expect("active frame").env_depth;
                     self.handlers.push(Handler {
                         target: target as usize,
                         stack_len: self.stack.len(),
                         environment: current_env.clone(),
+                        env_depth,
+                        finally_len: self.finally_completions.len(),
+                        is_finally: false,
                     });
                     Ok(())
                 }
@@ -2514,6 +2674,87 @@ impl Vm {
                         self.handlers.pop();
                     }
                     Ok(())
+                }
+                ExecOp::FinallyBegin(target) => {
+                    let env_depth = self.frames.last().expect("active frame").env_depth;
+                    self.handlers.push(Handler {
+                        target: target as usize,
+                        stack_len: self.stack.len(),
+                        environment: current_env.clone(),
+                        env_depth,
+                        finally_len: self.finally_completions.len(),
+                        is_finally: true,
+                    });
+                    Ok(())
+                }
+                ExecOp::FinallyNormal => {
+                    let base = self.frames.last().expect("active frame").handler_base;
+                    if self.handlers.len() > base {
+                        self.handlers.pop();
+                    }
+                    self.finally_completions.push(FinallyCompletion::Normal);
+                    Ok(())
+                }
+                ExecOp::FinallyEnd => {
+                    let base = self.frames.last().expect("active frame").finally_base;
+                    if self.finally_completions.len() <= base {
+                        Err(error(&exec.spans[offset], "缺少匹配的终了状态"))
+                    } else {
+                        match self.finally_completions.pop().expect("finally completion") {
+                            FinallyCompletion::Normal => Ok(()),
+                            FinallyCompletion::Throw(err) => Err(err),
+                            FinallyCompletion::LoopExit(spec) => {
+                                let span = exec.spans[offset].clone();
+                                self.execute_loop_exit(
+                                    spec,
+                                    &exec,
+                                    &mut ip,
+                                    &mut current_env,
+                                    &span,
+                                )
+                            }
+                            FinallyCompletion::Return(return_value) => {
+                                let Some(return_value) = self.defer_return_to_finally(
+                                    return_value,
+                                    &mut ip,
+                                    &mut current_env,
+                                ) else {
+                                    continue;
+                                };
+                                match self.finish_active_frame(
+                                    return_value,
+                                    target_depth,
+                                    &mut exec,
+                                    &mut ip,
+                                    &mut local_base,
+                                    &mut current_env,
+                                    &mut last,
+                                    &mut pending_error,
+                                    &mut directory,
+                                ) {
+                                    Ok(Some(finished)) => return Ok(finished),
+                                    Ok(None) => continue,
+                                    Err(err) => {
+                                        if self.frames.len() == target_depth {
+                                            return Err(err);
+                                        }
+                                        self.handle_or_unwind(
+                                            err,
+                                            target_depth,
+                                            &mut exec,
+                                            &mut ip,
+                                            &mut local_base,
+                                            &mut current_env,
+                                            &mut last,
+                                            &mut pending_error,
+                                            &mut directory,
+                                        )?;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 ExecOp::BindError(name) => match pending_error.take() {
                     Some(value) => {
@@ -2573,6 +2814,85 @@ impl Vm {
         }
     }
 
+    fn defer_return_to_finally(
+        &mut self,
+        return_value: VmValue,
+        ip: &mut usize,
+        current_env: &mut EnvRef,
+    ) -> Option<VmValue> {
+        let handler_base = self.frames.last().expect("active frame").handler_base;
+        let has_finally = self.handlers[handler_base..]
+            .iter()
+            .any(|handler| handler.is_finally);
+        if !has_finally {
+            return Some(return_value);
+        }
+        while self.handlers.len() > handler_base {
+            let handler = self.handlers.pop().expect("handler");
+            if handler.is_finally {
+                self.stack.truncate(handler.stack_len);
+                *current_env = handler.environment;
+                self.frames.last_mut().expect("active frame").env_depth = handler.env_depth;
+                self.finally_completions.truncate(handler.finally_len);
+                self.finally_completions
+                    .push(FinallyCompletion::Return(return_value));
+                *ip = handler.target;
+                return None;
+            }
+        }
+        Some(return_value)
+    }
+
+    fn execute_loop_exit(
+        &mut self,
+        spec: LoopExitSpec,
+        exec: &ExecChunk,
+        ip: &mut usize,
+        current_env: &mut EnvRef,
+        span: &Span,
+    ) -> Result<(), VmError> {
+        let (handler_base, finally_base) = {
+            let active = self.frames.last().expect("active frame");
+            (active.handler_base, active.finally_base)
+        };
+        let target_abs_handlers = handler_base + spec.target_handler_depth;
+        while self.handlers.len() > target_abs_handlers {
+            let handler = self.handlers.pop().expect("handler");
+            if handler.is_finally {
+                self.stack.truncate(handler.stack_len);
+                *current_env = handler.environment;
+                self.frames.last_mut().expect("active frame").env_depth = handler.env_depth;
+                self.finally_completions.truncate(handler.finally_len);
+                self.finally_completions
+                    .push(FinallyCompletion::LoopExit(spec));
+                *ip = handler.target;
+                return Ok(());
+            }
+        }
+        self.finally_completions
+            .truncate(finally_base + spec.target_finally_depth);
+        if !exec.uses_fast_slots {
+            let active_depth = self.frames.last().expect("active frame").env_depth;
+            if active_depth > spec.target_env_depth {
+                for _ in 0..(active_depth - spec.target_env_depth) {
+                    let parent = current_env.borrow().parent.clone();
+                    match parent {
+                        Some(parent) => *current_env = parent,
+                        None => return Err(error(span, "不可退出根作用域")),
+                    }
+                }
+                self.frames.last_mut().expect("active frame").env_depth = spec.target_env_depth;
+            }
+        }
+        for _ in 0..spec.pop_stack {
+            if self.stack.pop().is_none() {
+                return Err(error(span, "值栈为空"));
+            }
+        }
+        *ip = spec.target;
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn finish_active_frame(
         &mut self,
@@ -2597,6 +2917,7 @@ impl Vm {
         self.invalidate_utf8_slots_from(popped.local_base);
         self.locals.truncate(popped.local_base);
         self.handlers.truncate(popped.handler_base);
+        self.finally_completions.truncate(popped.finally_base);
         if popped.charged_call_depth {
             self.resources.leave_call();
         }
@@ -2651,14 +2972,21 @@ impl Vm {
                 let handler = self.handlers.pop().expect("handler");
                 self.stack.truncate(handler.stack_len);
                 *current_env = handler.environment;
+                self.frames.last_mut().expect("active frame").env_depth = handler.env_depth;
+                self.finally_completions.truncate(handler.finally_len);
                 *ip = handler.target;
-                *pending_error = Some(VmValue::Error(Rc::new(VmErrorValue {
-                    code: runtime_error.code,
-                    category: runtime_error.category().into(),
-                    message: runtime_error.message,
-                    frames: runtime_error.frames,
-                    span: runtime_error.span,
-                })));
+                if handler.is_finally {
+                    self.finally_completions
+                        .push(FinallyCompletion::Throw(runtime_error));
+                } else {
+                    *pending_error = Some(VmValue::Error(Rc::new(VmErrorValue {
+                        code: runtime_error.code,
+                        category: runtime_error.category().into(),
+                        message: runtime_error.message,
+                        frames: runtime_error.frames,
+                        span: runtime_error.span,
+                    })));
+                }
                 return Ok(());
             }
             let popped = self.frames.pop().expect("active frame");
@@ -2675,6 +3003,7 @@ impl Vm {
             self.invalidate_utf8_slots_from(popped.local_base);
             self.locals.truncate(popped.local_base);
             self.handlers.truncate(popped.handler_base);
+            self.finally_completions.truncate(popped.finally_base);
             if popped.charged_call_depth {
                 self.resources.leave_call();
             }
@@ -3091,6 +3420,8 @@ impl Vm {
             stack_base: self.stack.len(),
             local_base: new_local_base,
             handler_base: self.handlers.len(),
+            finally_base: self.finally_completions.len(),
+            env_depth: 0,
             current_env: frame_env,
             last: VmValue::Nil,
             pending_error: None,
@@ -4067,6 +4398,8 @@ impl Vm {
             stack_base,
             local_base: new_local_base,
             handler_base: self.handlers.len(),
+            finally_base: self.finally_completions.len(),
+            env_depth: 0,
             current_env: frame_env,
             last: VmValue::Nil,
             pending_error: None,
@@ -5202,6 +5535,7 @@ impl Vm {
             stack: Vec<VmValue>,
             locals: Vec<VmValue>,
             handlers: Vec<Handler>,
+            finally_completions: Vec<FinallyCompletion>,
             frames: Vec<CallFrame>,
             state: FiberState,
         }
@@ -5209,6 +5543,7 @@ impl Vm {
         let saved_stack = std::mem::take(&mut self.stack);
         let saved_locals = std::mem::take(&mut self.locals);
         let saved_handlers = std::mem::take(&mut self.handlers);
+        let saved_finallies = std::mem::take(&mut self.finally_completions);
         let saved_frames = std::mem::take(&mut self.frames);
         let saved_utf8 = std::mem::take(&mut self.utf8_slot_cache);
         let prev_in_scheduler = self.in_fiber_scheduler;
@@ -5238,6 +5573,7 @@ impl Vm {
                     self.stack.clear();
                     self.locals.clear();
                     self.handlers.clear();
+                    self.finally_completions.clear();
                     self.frames.clear();
                     match self.push_closure_frame(closure, instance, arguments, span) {
                         Ok(()) => {
@@ -5246,6 +5582,7 @@ impl Vm {
                                 stack: std::mem::take(&mut self.stack),
                                 locals: std::mem::take(&mut self.locals),
                                 handlers: std::mem::take(&mut self.handlers),
+                                finally_completions: std::mem::take(&mut self.finally_completions),
                                 frames: std::mem::take(&mut self.frames),
                                 state: FiberState::Ready,
                             });
@@ -5260,6 +5597,7 @@ impl Vm {
                                 stack: Vec::new(),
                                 locals: Vec::new(),
                                 handlers: Vec::new(),
+                                finally_completions: Vec::new(),
                                 frames: Vec::new(),
                                 state: FiberState::Done(Err(err)),
                             });
@@ -5273,6 +5611,7 @@ impl Vm {
                         stack: Vec::new(),
                         locals: Vec::new(),
                         handlers: Vec::new(),
+                        finally_completions: Vec::new(),
                         frames: Vec::new(),
                         state: FiberState::Done(Ok(value)),
                     });
@@ -5287,6 +5626,7 @@ impl Vm {
                         stack: Vec::new(),
                         locals: Vec::new(),
                         handlers: Vec::new(),
+                        finally_completions: Vec::new(),
                         frames: Vec::new(),
                         state: FiberState::Done(Err(err)),
                     });
@@ -5302,6 +5642,7 @@ impl Vm {
                         stack: Vec::new(),
                         locals: Vec::new(),
                         handlers: Vec::new(),
+                        finally_completions: Vec::new(),
                         frames: Vec::new(),
                         state: FiberState::Done(Err(err)),
                     });
@@ -5317,6 +5658,7 @@ impl Vm {
                         stack: Vec::new(),
                         locals: Vec::new(),
                         handlers: Vec::new(),
+                        finally_completions: Vec::new(),
                         frames: Vec::new(),
                         state: FiberState::Done(Err(err)),
                     });
@@ -5452,6 +5794,10 @@ impl Vm {
                     std::mem::swap(&mut self.stack, &mut fibers[idx].stack);
                     std::mem::swap(&mut self.locals, &mut fibers[idx].locals);
                     std::mem::swap(&mut self.handlers, &mut fibers[idx].handlers);
+                    std::mem::swap(
+                        &mut self.finally_completions,
+                        &mut fibers[idx].finally_completions,
+                    );
                     std::mem::swap(&mut self.frames, &mut fibers[idx].frames);
                     self.utf8_slot_cache.clear();
 
@@ -5463,6 +5809,10 @@ impl Vm {
                     std::mem::swap(&mut self.stack, &mut fibers[idx].stack);
                     std::mem::swap(&mut self.locals, &mut fibers[idx].locals);
                     std::mem::swap(&mut self.handlers, &mut fibers[idx].handlers);
+                    std::mem::swap(
+                        &mut self.finally_completions,
+                        &mut fibers[idx].finally_completions,
+                    );
                     std::mem::swap(&mut self.frames, &mut fibers[idx].frames);
 
                     if let Some(suspension) = self.pending_suspension.take() {
@@ -5579,6 +5929,7 @@ impl Vm {
         self.stack = saved_stack;
         self.locals = saved_locals;
         self.handlers = saved_handlers;
+        self.finally_completions = saved_finallies;
         self.frames = saved_frames;
         self.utf8_slot_cache = saved_utf8;
         self.in_fiber_scheduler = prev_in_scheduler;
@@ -9066,6 +9417,11 @@ impl Vm {
         for handler in &self.handlers {
             mark_environment(&handler.environment, &mut marked);
         }
+        for completion in &self.finally_completions {
+            if let FinallyCompletion::Return(value) = completion {
+                mark_value(value, &mut marked);
+            }
+        }
         for module in self.module_cache.values() {
             mark_environment(&module.environment, &mut marked);
         }
@@ -9254,6 +9610,7 @@ impl Drop for Vm {
         self.stack.clear();
         self.locals.clear();
         self.handlers.clear();
+        self.finally_completions.clear();
         self.frames.clear();
         self.module_cache.clear();
         self.application_module_cache.clear();

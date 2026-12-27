@@ -90,7 +90,10 @@ impl LintAnalyzer {
                 break;
             }
             self.visit_statement(statement, in_function);
-            if matches!(statement.kind, StmtKind::Return(_) | StmtKind::Throw(_)) {
+            if matches!(
+                statement.kind,
+                StmtKind::Return(_) | StmtKind::Throw(_) | StmtKind::Break | StmtKind::Continue
+            ) {
                 terminated = true;
             }
         }
@@ -138,14 +141,38 @@ impl LintAnalyzer {
                     _ => self.visit_expr(target),
                 }
             }
+            StmtKind::CompoundSet { target, value, .. } => {
+                self.visit_expr(value);
+                match &target.kind {
+                    ExprKind::Variable(name) => {
+                        self.mark_used(name);
+                        self.mark_mutated(name);
+                    }
+                    ExprKind::Get { object, .. } => {
+                        self.mark_root_mutated(object);
+                        self.visit_expr(object);
+                    }
+                    ExprKind::Index { object, index } => {
+                        self.mark_root_mutated(object);
+                        self.visit_expr(object);
+                        self.visit_expr(index);
+                    }
+                    _ => self.visit_expr(target),
+                }
+            }
             StmtKind::Print(expr) | StmtKind::Expression(expr) | StmtKind::Throw(expr) => {
                 self.visit_expr(expr);
             }
             StmtKind::Return(Some(expr)) => self.visit_expr(expr),
-            StmtKind::Return(None) | StmtKind::Import { .. } | StmtKind::ImportMembers { .. } => {}
+            StmtKind::Return(None)
+            | StmtKind::Break
+            | StmtKind::Continue
+            | StmtKind::Import { .. }
+            | StmtKind::ImportMembers { .. } => {}
             StmtKind::If {
                 condition,
                 then_branch,
+                else_if_branches,
                 else_branch,
             } => {
                 if let ExprKind::Literal(crate::ast::Literal::Bool(value)) = &condition.kind {
@@ -159,6 +186,21 @@ impl LintAnalyzer {
                 }
                 self.visit_expr(condition);
                 self.visit_block(then_branch, in_function);
+                for (elif_condition, elif_body) in else_if_branches {
+                    if let ExprKind::Literal(crate::ast::Literal::Bool(value)) =
+                        &elif_condition.kind
+                    {
+                        let label = if *value { "恒真" } else { "恒假" };
+                        self.warnings.push(LintWarning {
+                            code: CODE_CONSTANT_CONDITION,
+                            message: format!("“否则若”条件为{label}字面量"),
+                            hint: "请简化冗余条件分支或改用动态表达式".into(),
+                            span: elif_condition.span.clone(),
+                        });
+                    }
+                    self.visit_expr(elif_condition);
+                    self.visit_block(elif_body, in_function);
+                }
                 if !else_branch.is_empty() {
                     self.visit_block(else_branch, in_function);
                 }
@@ -218,12 +260,18 @@ impl LintAnalyzer {
                 try_branch,
                 error_name,
                 catch_branch,
+                finally_branch,
             } => {
                 self.visit_block(try_branch, in_function);
-                self.scopes
-                    .push(HashMap::from([(error_name.clone(), ScopeSlot::Shadowed)]));
-                self.visit_block(catch_branch, in_function);
-                self.scopes.pop();
+                if let Some(error_name) = error_name {
+                    self.scopes
+                        .push(HashMap::from([(error_name.clone(), ScopeSlot::Shadowed)]));
+                    self.visit_block(catch_branch, in_function);
+                    self.scopes.pop();
+                }
+                if let Some(finally_branch) = finally_branch {
+                    self.visit_block(finally_branch, in_function);
+                }
             }
         }
     }

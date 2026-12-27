@@ -419,10 +419,14 @@ impl Builder<'_> {
                 }
                 StmtKind::If {
                     then_branch,
+                    else_if_branches,
                     else_branch,
                     ..
                 } => {
                     self.nested(then_branch, &statement.span, depth, container);
+                    for (_, elif_body) in else_if_branches {
+                        self.nested(elif_body, &statement.span, depth, container);
+                    }
                     self.nested(else_branch, &statement.span, depth, container);
                 }
                 StmtKind::While { body, .. } => {
@@ -432,23 +436,32 @@ impl Builder<'_> {
                     try_branch,
                     error_name,
                     catch_branch,
+                    finally_branch,
                 } => {
                     self.nested(try_branch, &statement.span, depth, container);
-                    let catch_scope = block_scope(catch_branch, &statement.span);
-                    self.add(
-                        error_name,
-                        SymbolKind::Constant,
-                        &statement.span,
-                        catch_scope,
-                        depth + 1,
-                        "误".into(),
-                        format!("救 {error_name}：误"),
-                        container,
-                        false,
-                    );
-                    self.statements(catch_branch, catch_scope, depth + 1, container, false);
+                    if let Some(error_name) = error_name {
+                        let catch_scope = block_scope(catch_branch, &statement.span);
+                        self.add(
+                            error_name,
+                            SymbolKind::Constant,
+                            &statement.span,
+                            catch_scope,
+                            depth + 1,
+                            "误".into(),
+                            format!("救 {error_name}：误"),
+                            container,
+                            false,
+                        );
+                        self.statements(catch_branch, catch_scope, depth + 1, container, false);
+                    }
+                    if let Some(finally_branch) = finally_branch {
+                        self.nested(finally_branch, &statement.span, depth, container);
+                    }
                 }
                 StmtKind::Set { .. }
+                | StmtKind::CompoundSet { .. }
+                | StmtKind::Break
+                | StmtKind::Continue
                 | StmtKind::Print(_)
                 | StmtKind::Expression(_)
                 | StmtKind::Throw(_)

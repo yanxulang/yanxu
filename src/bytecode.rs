@@ -88,13 +88,23 @@ pub enum Instruction {
     EnterScope,
     ExitScope,
     Pop,
+    Dup,
+    Dup2,
     Print,
     Negate,
     Not,
+    BitNot,
     Add,
     Subtract,
     Multiply,
     Divide,
+    Modulo,
+    BitAnd,
+    BitOr,
+    BitXor,
+    ShiftLeft,
+    ShiftRight,
+    UnsignedShiftRight,
     Equal,
     NotEqual,
     Greater,
@@ -114,6 +124,13 @@ pub enum Instruction {
     JumpIfFalse(usize),
     JumpIfTrue(usize),
     Jump(usize),
+    LoopExit {
+        target: usize,
+        target_env_depth: usize,
+        target_handler_depth: usize,
+        target_finally_depth: usize,
+        pop_stack: usize,
+    },
     MakeClosure(usize),
     Call(usize),
     Await,
@@ -128,6 +145,9 @@ pub enum Instruction {
     },
     TryBegin(usize),
     TryEnd,
+    FinallyBegin(usize),
+    FinallyNormal,
+    FinallyEnd,
     BindError(String),
     Throw,
     Halt,
@@ -425,10 +445,23 @@ pub fn compile_with_module_id(
     Ok(compiler.chunk)
 }
 
+struct LoopContext {
+    continue_target: usize,
+    break_patches: Vec<usize>,
+    env_depth: usize,
+    handler_depth: usize,
+    finally_depth: usize,
+    pop_stack_on_break: usize,
+}
+
 struct Compiler {
     chunk: Chunk,
     local_types: Rc<BTreeMap<String, TypeId>>,
     import_counter: usize,
+    env_depth: usize,
+    handler_depth: usize,
+    finally_depth: usize,
+    loops: Vec<LoopContext>,
 }
 
 impl Compiler {
@@ -437,7 +470,21 @@ impl Compiler {
             chunk: Chunk::empty(module_id),
             local_types,
             import_counter: 0,
+            env_depth: 0,
+            handler_depth: 0,
+            finally_depth: 0,
+            loops: Vec::new(),
         }
+    }
+
+    fn emit_enter_scope(&mut self, span: Span) {
+        self.env_depth += 1;
+        self.emit(Instruction::EnterScope, span);
+    }
+
+    fn emit_exit_scope(&mut self, span: Span) {
+        self.env_depth = self.env_depth.saturating_sub(1);
+        self.emit(Instruction::ExitScope, span);
     }
 
     fn runtime_type(&self, type_ref: &TypeRef) -> RuntimeType {
@@ -483,6 +530,29 @@ impl Compiler {
         })
     }
 
+    fn binary_instruction(operator: &TokenKind) -> Instruction {
+        match operator {
+            TokenKind::Plus => Instruction::Add,
+            TokenKind::Minus => Instruction::Subtract,
+            TokenKind::Star => Instruction::Multiply,
+            TokenKind::Slash => Instruction::Divide,
+            TokenKind::Percent => Instruction::Modulo,
+            TokenKind::Ampersand => Instruction::BitAnd,
+            TokenKind::Pipe => Instruction::BitOr,
+            TokenKind::Caret => Instruction::BitXor,
+            TokenKind::LessLess => Instruction::ShiftLeft,
+            TokenKind::GreaterGreater => Instruction::ShiftRight,
+            TokenKind::GreaterGreaterGreater => Instruction::UnsignedShiftRight,
+            TokenKind::EqualEqual => Instruction::Equal,
+            TokenKind::BangEqual => Instruction::NotEqual,
+            TokenKind::Greater => Instruction::Greater,
+            TokenKind::GreaterEqual => Instruction::GreaterEqual,
+            TokenKind::Less => Instruction::Less,
+            TokenKind::LessEqual => Instruction::LessEqual,
+            _ => unreachable!("parser limits binary operators"),
+        }
+    }
+
     fn statement(&mut self, statement: &Stmt) -> Result<(), CompileError> {
         match &statement.kind {
             StmtKind::Let {
@@ -522,6 +592,42 @@ impl Compiler {
                 }
                 _ => unreachable!("parser permits only assignable targets"),
             },
+            StmtKind::CompoundSet {
+                target,
+                operator,
+                value,
+            } => {
+                let op_instruction = Self::binary_instruction(operator);
+                match &target.kind {
+                    ExprKind::Variable(name) => {
+                        self.emit(Instruction::Load(name.clone()), target.span.clone());
+                        self.expression(value)?;
+                        self.emit(op_instruction, statement.span.clone());
+                        self.emit(Instruction::Store(name.clone()), statement.span.clone());
+                    }
+                    ExprKind::Get { object, name } => {
+                        self.expression(object)?;
+                        self.emit(Instruction::Dup, target.span.clone());
+                        self.emit(Instruction::GetProperty(name.clone()), target.span.clone());
+                        self.expression(value)?;
+                        self.emit(op_instruction, statement.span.clone());
+                        self.emit(
+                            Instruction::SetProperty(name.clone()),
+                            statement.span.clone(),
+                        );
+                    }
+                    ExprKind::Index { object, index } => {
+                        self.expression(object)?;
+                        self.expression(index)?;
+                        self.emit(Instruction::Dup2, target.span.clone());
+                        self.emit(Instruction::Index, target.span.clone());
+                        self.expression(value)?;
+                        self.emit(op_instruction, statement.span.clone());
+                        self.emit(Instruction::SetIndex, statement.span.clone());
+                    }
+                    _ => unreachable!("parser permits only assignable targets"),
+                }
+            }
             StmtKind::Print(expression) => {
                 self.expression(expression)?;
                 self.emit(Instruction::Print, statement.span.clone());
@@ -533,27 +639,54 @@ impl Compiler {
             StmtKind::If {
                 condition,
                 then_branch,
+                else_if_branches,
                 else_branch,
             } => {
+                let mut end_jumps = Vec::with_capacity(else_if_branches.len() + 1);
                 self.expression(condition)?;
                 let false_jump = self.emit_jump(false, statement.span.clone());
                 self.emit(Instruction::Pop, condition.span.clone());
                 self.scoped_block(then_branch, statement.span.clone())?;
-                let end_jump = self.emit_jump_always(statement.span.clone());
+                end_jumps.push(self.emit_jump_always(statement.span.clone()));
                 self.patch(false_jump);
                 self.emit(Instruction::Pop, condition.span.clone());
+
+                for (elif_condition, elif_body) in else_if_branches {
+                    self.expression(elif_condition)?;
+                    let elif_false = self.emit_jump(false, elif_condition.span.clone());
+                    self.emit(Instruction::Pop, elif_condition.span.clone());
+                    self.scoped_block(elif_body, elif_condition.span.clone())?;
+                    end_jumps.push(self.emit_jump_always(elif_condition.span.clone()));
+                    self.patch(elif_false);
+                    self.emit(Instruction::Pop, elif_condition.span.clone());
+                }
+
                 self.scoped_block(else_branch, statement.span.clone())?;
-                self.patch(end_jump);
+                for end_jump in end_jumps {
+                    self.patch(end_jump);
+                }
             }
             StmtKind::While { condition, body } => {
                 let loop_start = self.chunk.code.len();
                 self.expression(condition)?;
                 let exit_jump = self.emit_jump(false, statement.span.clone());
                 self.emit(Instruction::Pop, condition.span.clone());
+                self.loops.push(LoopContext {
+                    continue_target: loop_start,
+                    break_patches: Vec::new(),
+                    env_depth: self.env_depth,
+                    handler_depth: self.handler_depth,
+                    finally_depth: self.finally_depth,
+                    pop_stack_on_break: 0,
+                });
                 self.scoped_block(body, statement.span.clone())?;
+                let loop_ctx = self.loops.pop().expect("balanced loop context");
                 self.emit(Instruction::Jump(loop_start), statement.span.clone());
                 self.patch(exit_jump);
                 self.emit(Instruction::Pop, condition.span.clone());
+                for break_patch in loop_ctx.break_patches {
+                    self.patch(break_patch);
+                }
             }
             StmtKind::For {
                 name,
@@ -568,7 +701,15 @@ impl Compiler {
                     Instruction::IteratorNext(usize::MAX),
                     statement.span.clone(),
                 );
-                self.emit(Instruction::EnterScope, statement.span.clone());
+                self.loops.push(LoopContext {
+                    continue_target: loop_start,
+                    break_patches: Vec::new(),
+                    env_depth: self.env_depth,
+                    handler_depth: self.handler_depth,
+                    finally_depth: self.finally_depth,
+                    pop_stack_on_break: 1,
+                });
+                self.emit_enter_scope(statement.span.clone());
                 self.emit(
                     Instruction::Define {
                         name: name.clone(),
@@ -580,9 +721,62 @@ impl Compiler {
                 for child in body {
                     self.statement(child)?;
                 }
-                self.emit(Instruction::ExitScope, statement.span.clone());
+                self.emit_exit_scope(statement.span.clone());
+                let loop_ctx = self.loops.pop().expect("balanced loop context");
                 self.emit(Instruction::Jump(loop_start), statement.span.clone());
                 self.patch(next);
+                for break_patch in loop_ctx.break_patches {
+                    self.patch(break_patch);
+                }
+            }
+            StmtKind::Break => {
+                let Some(ctx) = self.loops.last_mut() else {
+                    return Err(CompileError {
+                        message: "“跳出”只能用于循环体内部".into(),
+                        span: statement.span.clone(),
+                    });
+                };
+                let target_env_depth = ctx.env_depth;
+                let target_handler_depth = ctx.handler_depth;
+                let target_finally_depth = ctx.finally_depth;
+                let pop_stack = ctx.pop_stack_on_break;
+                let patch_offset = self.emit(
+                    Instruction::LoopExit {
+                        target: usize::MAX,
+                        target_env_depth,
+                        target_handler_depth,
+                        target_finally_depth,
+                        pop_stack,
+                    },
+                    statement.span.clone(),
+                );
+                self.loops
+                    .last_mut()
+                    .expect("loop context exists")
+                    .break_patches
+                    .push(patch_offset);
+            }
+            StmtKind::Continue => {
+                let Some(ctx) = self.loops.last() else {
+                    return Err(CompileError {
+                        message: "“继续”只能用于循环体内部".into(),
+                        span: statement.span.clone(),
+                    });
+                };
+                let target = ctx.continue_target;
+                let target_env_depth = ctx.env_depth;
+                let target_handler_depth = ctx.handler_depth;
+                let target_finally_depth = ctx.finally_depth;
+                self.emit(
+                    Instruction::LoopExit {
+                        target,
+                        target_env_depth,
+                        target_handler_depth,
+                        target_finally_depth,
+                        pop_stack: 0,
+                    },
+                    statement.span.clone(),
+                );
             }
             StmtKind::Function { name, .. } => {
                 let prototype = self.compile_function(statement, None)?;
@@ -720,25 +914,54 @@ impl Compiler {
                 try_branch,
                 error_name,
                 catch_branch,
+                finally_branch,
             } => {
-                self.emit(Instruction::EnterScope, statement.span.clone());
-                let handler = self.emit(Instruction::TryBegin(usize::MAX), statement.span.clone());
-                for child in try_branch {
-                    self.statement(child)?;
+                let fin_handler = if finally_branch.is_some() {
+                    self.handler_depth += 1;
+                    Some(self.emit(
+                        Instruction::FinallyBegin(usize::MAX),
+                        statement.span.clone(),
+                    ))
+                } else {
+                    None
+                };
+
+                if let Some(error_name) = error_name {
+                    self.emit_enter_scope(statement.span.clone());
+                    self.handler_depth += 1;
+                    let handler =
+                        self.emit(Instruction::TryBegin(usize::MAX), statement.span.clone());
+                    for child in try_branch {
+                        self.statement(child)?;
+                    }
+                    self.emit(Instruction::TryEnd, statement.span.clone());
+                    self.handler_depth -= 1;
+                    self.emit_exit_scope(statement.span.clone());
+                    let end = self.emit_jump_always(statement.span.clone());
+                    self.patch(handler);
+                    self.env_depth += 1;
+                    self.emit(
+                        Instruction::BindError(error_name.clone()),
+                        statement.span.clone(),
+                    );
+                    for child in catch_branch {
+                        self.statement(child)?;
+                    }
+                    self.emit_exit_scope(statement.span.clone());
+                    self.patch(end);
+                } else {
+                    self.scoped_block(try_branch, statement.span.clone())?;
                 }
-                self.emit(Instruction::TryEnd, statement.span.clone());
-                self.emit(Instruction::ExitScope, statement.span.clone());
-                let end = self.emit_jump_always(statement.span.clone());
-                self.patch(handler);
-                self.emit(
-                    Instruction::BindError(error_name.clone()),
-                    statement.span.clone(),
-                );
-                for child in catch_branch {
-                    self.statement(child)?;
+
+                if let (Some(fin_handler), Some(finally_body)) = (fin_handler, finally_branch) {
+                    self.emit(Instruction::FinallyNormal, statement.span.clone());
+                    self.handler_depth -= 1;
+                    self.patch(fin_handler);
+                    self.finally_depth += 1;
+                    self.scoped_block(finally_body, statement.span.clone())?;
+                    self.finally_depth -= 1;
+                    self.emit(Instruction::FinallyEnd, statement.span.clone());
                 }
-                self.emit(Instruction::ExitScope, statement.span.clone());
-                self.patch(end);
             }
             StmtKind::Throw(expression) => {
                 self.expression(expression)?;
@@ -757,11 +980,11 @@ impl Compiler {
     }
 
     fn scoped_block(&mut self, statements: &[Stmt], span: Span) -> Result<(), CompileError> {
-        self.emit(Instruction::EnterScope, span.clone());
+        self.emit_enter_scope(span.clone());
         for statement in statements {
             self.statement(statement)?;
         }
-        self.emit(Instruction::ExitScope, span);
+        self.emit_exit_scope(span);
         Ok(())
     }
 
@@ -816,6 +1039,7 @@ impl Compiler {
                     match operator {
                         TokenKind::Minus => Instruction::Negate,
                         TokenKind::Bang | TokenKind::Not => Instruction::Not,
+                        TokenKind::Tilde => Instruction::BitNot,
                         _ => unreachable!("parser limits unary operators"),
                     },
                     expression.span.clone(),
@@ -836,22 +1060,7 @@ impl Compiler {
                     return Ok(());
                 }
                 self.expression(right)?;
-                self.emit(
-                    match operator {
-                        TokenKind::Plus => Instruction::Add,
-                        TokenKind::Minus => Instruction::Subtract,
-                        TokenKind::Star => Instruction::Multiply,
-                        TokenKind::Slash => Instruction::Divide,
-                        TokenKind::EqualEqual => Instruction::Equal,
-                        TokenKind::BangEqual => Instruction::NotEqual,
-                        TokenKind::Greater => Instruction::Greater,
-                        TokenKind::GreaterEqual => Instruction::GreaterEqual,
-                        TokenKind::Less => Instruction::Less,
-                        TokenKind::LessEqual => Instruction::LessEqual,
-                        _ => unreachable!("parser limits binary operators"),
-                    },
-                    expression.span.clone(),
-                );
+                self.emit(Self::binary_instruction(operator), expression.span.clone());
             }
             ExprKind::TypeTest { value, type_ref } => {
                 self.expression(value)?;
@@ -939,7 +1148,12 @@ impl Compiler {
             | Instruction::JumpIfTrue(destination)
             | Instruction::Jump(destination)
             | Instruction::IteratorNext(destination)
-            | Instruction::TryBegin(destination) => *destination = target,
+            | Instruction::TryBegin(destination)
+            | Instruction::FinallyBegin(destination)
+            | Instruction::LoopExit {
+                target: destination,
+                ..
+            } => *destination = target,
             _ => unreachable!("only patchable instructions are patched"),
         }
     }
