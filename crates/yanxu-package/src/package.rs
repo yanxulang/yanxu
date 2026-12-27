@@ -5,6 +5,7 @@
 //! 因而损坏或被悄悄改写的依赖不会进入模块执行。
 
 mod archive;
+mod github_release;
 
 use crate::subprocess;
 
@@ -3437,7 +3438,14 @@ fn resolve_one(
             requirement,
         } => {
             let exact_revision = locked.and_then(|locked| locked.revision.as_deref());
-            let (root, revision) = resolve_git(url, exact_revision.unwrap_or(revision), offline)?;
+            let locked_checksum = locked.map(|locked| locked.checksum.as_str());
+            let (root, revision) = resolve_git_for_package(
+                package_name,
+                url,
+                exact_revision.unwrap_or(revision),
+                locked_checksum,
+                offline,
+            )?;
             let mut resolved = lock_local(
                 package_name,
                 &root,
@@ -3568,9 +3576,20 @@ fn lock_local(
     })
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn resolve_git(
     url: &str,
     revision: &str,
+    offline: bool,
+) -> Result<(PathBuf, String), ManifestError> {
+    resolve_git_for_package("", url, revision, None, offline)
+}
+
+fn resolve_git_for_package(
+    package_name: &str,
+    url: &str,
+    revision: &str,
+    locked_checksum: Option<&str>,
     offline: bool,
 ) -> Result<(PathBuf, String), ManifestError> {
     validate_source_url_security(url)
@@ -3597,6 +3616,24 @@ fn resolve_git(
     let identity = git_cache_identity(url);
     let _lock = acquire_git_cache_lock(&cache, &identity)?;
     let url_root = create_checked_cache_directory(&cache, &identity, "Git 来源缓存")?;
+    if exact_requested
+        && let Some(cached) =
+            github_release::find_cached_git_generation(&url_root, revision, locked_checksum)?
+    {
+        return Ok((cached, revision.to_ascii_lowercase()));
+    }
+    if !offline
+        && !exact_requested
+        && let Some((generation, exact)) = github_release::try_resolve_github_release_yxp(
+            package_name,
+            url,
+            revision,
+            &url_root,
+            locked_checksum,
+        )?
+    {
+        return Ok((generation, exact));
+    }
     let (existing_store, invalid_store) = find_git_object_store(&url_root)?;
     let (store, exact) = match existing_store {
         Some(store) => {
