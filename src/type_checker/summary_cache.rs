@@ -490,11 +490,22 @@ pub(super) fn default_cache_root() -> Option<PathBuf> {
         }
         return Some(PathBuf::from(root).join(SUMMARY_CACHE_DIR_NAME));
     }
-    std::env::var_os("HOME")
+    if let Some(home) = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
         .filter(|home| !home.is_empty())
-        .map(|home| {
+    {
+        return Some(
             PathBuf::from(home)
                 .join(".yanxu")
+                .join("缓存")
+                .join(SUMMARY_CACHE_DIR_NAME),
+        );
+    }
+    std::env::var_os("LOCALAPPDATA")
+        .filter(|dir| !dir.is_empty())
+        .map(|dir| {
+            PathBuf::from(dir)
+                .join("yanxu")
                 .join("缓存")
                 .join(SUMMARY_CACHE_DIR_NAME)
         })
