@@ -93,6 +93,7 @@ if ($AssetDir -and $Version -eq "latest") {
 $TempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("yanxu-" + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $TempDir | Out-Null
 $StagedPath = $null
+$StagedRuntimePath = $null
 
 try {
     Write-Host "Installing Yanxu $VersionLabel ($Target)..."
@@ -135,6 +136,15 @@ try {
     Move-Item -Force $StagedPath $InstalledPath
     $StagedPath = $null
 
+    $RuntimeBinary = Get-ChildItem -Path $Expanded -Filter "yanxu-runtime.exe" -Recurse | Select-Object -First 1
+    if ($RuntimeBinary) {
+        $InstalledRuntimePath = Join-Path $InstallDir "yanxu-runtime.exe"
+        $StagedRuntimePath = Join-Path $InstallDir (".yanxu-runtime-" + [guid]::NewGuid() + ".exe")
+        Copy-Item $RuntimeBinary.FullName $StagedRuntimePath
+        Move-Item -Force $StagedRuntimePath $InstalledRuntimePath
+        $StagedRuntimePath = $null
+    }
+
     $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
     $PathParts = @($UserPath -split ";" | Where-Object { $_ })
     if ($PathParts -notcontains $InstallDir) {
@@ -151,5 +161,6 @@ try {
     exit 1
 } finally {
     if ($StagedPath) { Remove-Item -Force -ErrorAction SilentlyContinue $StagedPath }
+    if ($StagedRuntimePath) { Remove-Item -Force -ErrorAction SilentlyContinue $StagedRuntimePath }
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $TempDir
 }

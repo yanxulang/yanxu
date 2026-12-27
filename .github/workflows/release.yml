@@ -200,26 +200,28 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          cargo build --release --locked --target "$TARGET" --bin yanxu
+          cargo build --release --locked --target "$TARGET" --bin yanxu --bin yanxu-runtime
           stage="$RUNNER_TEMP/yanxu-$TARGET"
           mkdir -p "$stage" dist
           install -m 755 "target/$TARGET/release/yanxu" "$stage/yanxu"
+          install -m 755 "target/$TARGET/release/yanxu-runtime" "$stage/yanxu-runtime"
           install -m 644 LICENSE README.md "$stage/"
-          tar -C "$stage" -czf "dist/yanxu-$TARGET.tar.gz" yanxu LICENSE README.md
+          tar -C "$stage" -czf "dist/yanxu-$TARGET.tar.gz" yanxu yanxu-runtime LICENSE README.md
       - name: 构建并封装（Windows）
         if: runner.os == 'Windows'
         shell: pwsh
         env:
           TARGET: ${{ matrix.target }}
         run: |
-          cargo build --release --locked --target $env:TARGET --bin yanxu
+          cargo build --release --locked --target $env:TARGET --bin yanxu --bin yanxu-runtime
           if ($LASTEXITCODE -ne 0) { throw "言序发行构建失败" }
           $Stage = Join-Path $env:RUNNER_TEMP "yanxu-$env:TARGET"
           $Dist = Join-Path $env:GITHUB_WORKSPACE "dist"
           New-Item -ItemType Directory -Force -Path $Stage, $Dist | Out-Null
-          Copy-Item "target/$env:TARGET/release/yanxu.exe", LICENSE, README.md $Stage
+          Copy-Item "target/$env:TARGET/release/yanxu.exe", "target/$env:TARGET/release/yanxu-runtime.exe", LICENSE, README.md $Stage
           $ArchiveEntries = @(
             (Join-Path $Stage "yanxu.exe")
+            (Join-Path $Stage "yanxu-runtime.exe")
             (Join-Path $Stage "LICENSE")
             (Join-Path $Stage "README.md")
           )
@@ -235,8 +237,10 @@ jobs:
           suffix=""
           if [[ "$RUNNER_OS" == "Windows" ]]; then suffix=".exe"; fi
           binary="target/$TARGET/release/yanxu$suffix"
+          runtime="target/$TARGET/release/yanxu-runtime$suffix"
           test -f "$binary"
-          if [[ "$RUNNER_OS" != "Windows" ]]; then test -x "$binary"; fi
+          test -f "$runtime"
+          if [[ "$RUNNER_OS" != "Windows" ]]; then test -x "$binary" && test -x "$runtime"; fi
           test "$("$binary" --version | tr -d '\r')" = "言序 $VERSION"
       - name: 核对 Windows 发行运行时栈保留量
         if: runner.os == 'Windows'
@@ -482,8 +486,8 @@ jobs:
             fi
             (cd dist && sha256sum --check "yanxu-$target.sha256")
             case "$archive" in
-              *.zip) archive_entries="$(unzip -Z1 "dist/$archive" | LC_ALL=C sort)"; expected_entries=$'LICENSE\nREADME.md\nyanxu.exe' ;;
-              *) archive_entries="$(tar -tzf "dist/$archive" | LC_ALL=C sort)"; expected_entries=$'LICENSE\nREADME.md\nyanxu' ;;
+              *.zip) archive_entries="$(unzip -Z1 "dist/$archive" | LC_ALL=C sort)"; expected_entries=$'LICENSE\nREADME.md\nyanxu-runtime.exe\nyanxu.exe' ;;
+              *) archive_entries="$(tar -tzf "dist/$archive" | LC_ALL=C sort)"; expected_entries=$'LICENSE\nREADME.md\nyanxu\nyanxu-runtime' ;;
             esac
             if [[ "$archive_entries" != "$expected_entries" ]]; then
               echo "$archive 的归档条目不符合发行允许清单" >&2
@@ -497,14 +501,17 @@ jobs:
               *) tar -xzf "dist/$archive" -C "$extracted" ;;
             esac
             binary_name="yanxu"
-            case "$target" in *windows*) binary_name="yanxu.exe" ;; esac
-            test "$(find "$extracted" -mindepth 1 -maxdepth 1 | wc -l)" -eq 3
-            test "$(find "$extracted" -mindepth 1 -maxdepth 1 -type f | wc -l)" -eq 3
+            runtime_name="yanxu-runtime"
+            case "$target" in *windows*) binary_name="yanxu.exe"; runtime_name="yanxu-runtime.exe" ;; esac
+            test "$(find "$extracted" -mindepth 1 -maxdepth 1 | wc -l)" -eq 4
+            test "$(find "$extracted" -mindepth 1 -maxdepth 1 -type f | wc -l)" -eq 4
             binary="$extracted/$binary_name"
+            runtime_binary="$extracted/$runtime_name"
             test -f "$binary"
+            test -f "$runtime_binary"
             test -f "$extracted/LICENSE"
             test -f "$extracted/README.md"
-            if [[ "$target" != *windows* ]]; then test -x "$binary"; fi
+            if [[ "$target" != *windows* ]]; then test -x "$binary" && test -x "$runtime_binary"; fi
             binary_sha="$(sha256sum "$binary" | awk '{print $1}')"
             binary_bytes="$(wc -c < "$binary" | tr -d ' ')"
             archive_sha="$(sha256sum "dist/$archive" | awk '{print $1}')"
@@ -606,6 +613,7 @@ jobs:
         run: |
           sh scripts/install.sh
           test "$("$YANXU_INSTALL_DIR/yanxu" --version)" = "言序 $YANXU_VERSION"
+          test -x "$YANXU_INSTALL_DIR/yanxu-runtime"
       - name: 通过 PowerShell 安装并核对版本
         if: runner.os == 'Windows'
         shell: pwsh
@@ -617,6 +625,7 @@ jobs:
           & scripts/install.ps1
           $actual = & (Join-Path $env:YANXU_INSTALL_DIR "yanxu.exe") --version
           if ($actual -ne "言序 $env:YANXU_VERSION") { throw "版本不符：$actual" }
+          if (-not (Test-Path (Join-Path $env:YANXU_INSTALL_DIR "yanxu-runtime.exe"))) { throw "缺少 yanxu-runtime.exe" }
 
   quarantine-release:
     name: 安装失败时撤销稳定版本资格

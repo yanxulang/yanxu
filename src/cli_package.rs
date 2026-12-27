@@ -253,7 +253,11 @@ pub(crate) fn compile_command(arguments: &[String]) -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if bundle {
-        let runtime = match runtime.map(Ok).unwrap_or_else(env::current_exe) {
+        let runtime = match runtime {
+            Some(explicit) => Ok(explicit),
+            None => default_standalone_runtime(),
+        };
+        let runtime = match runtime {
             Ok(runtime) => runtime,
             Err(error) => return fail(format!("不能定位言序运行时：{error}")),
         };

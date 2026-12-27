@@ -60,9 +60,11 @@ fi
 
 tmp_dir="$(mktemp -d 2>/dev/null || mktemp -d -t yanxu)"
 staged=""
+staged_runtime=""
 cleanup() {
   rm -rf "$tmp_dir"
   [ -z "$staged" ] || rm -f "$staged"
+  [ -z "$staged_runtime" ] || rm -f "$staged_runtime"
 }
 trap cleanup EXIT HUP INT TERM
 
@@ -108,6 +110,14 @@ expected_version="言序 ${tag#v}"
 [ "$installed_version" = "$expected_version" ] || fail "发行标签 ${tag} 与二进制版本不一致：${installed_version}"
 mv -f "$staged" "$INSTALL_DIR/yanxu"
 staged=""
+
+runtime_binary="$(find "$tmp_dir" -type f -name yanxu-runtime -perm -u+x | head -n 1 || true)"
+if [ -n "$runtime_binary" ]; then
+  staged_runtime="$(mktemp "$INSTALL_DIR/.yanxu-runtime.XXXXXX")" || fail "无法在安装目录创建运行时临时文件"
+  install -m 755 "$runtime_binary" "$staged_runtime"
+  mv -f "$staged_runtime" "$INSTALL_DIR/yanxu-runtime"
+  staged_runtime=""
+fi
 
 say "言序已安装到 $INSTALL_DIR/yanxu"
 say "已验证：$installed_version"
