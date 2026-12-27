@@ -120,7 +120,24 @@ pub(super) fn find_cached_git_generation(
     if !commit_root.is_dir() {
         return Ok(None);
     }
-    existing_git_generation(&commit_root, expected)
+    let canonical_url_root = fs::canonicalize(url_root).map_err(|error| {
+        manifest_error(url_root, None, format!("不能定位 Git 缓存根目录：{error}"))
+    })?;
+    let canonical_commit_root = fs::canonicalize(&commit_root).map_err(|error| {
+        manifest_error(
+            &commit_root,
+            None,
+            format!("不能定位 Git 提交缓存目录：{error}"),
+        )
+    })?;
+    if !canonical_commit_root.starts_with(&canonical_url_root) {
+        return Err(manifest_error(
+            &commit_root,
+            None,
+            "Git 提交缓存目录越出来源缓存边界",
+        ));
+    }
+    existing_git_generation(&canonical_commit_root, expected)
 }
 
 pub(super) fn try_resolve_github_release_yxp(
