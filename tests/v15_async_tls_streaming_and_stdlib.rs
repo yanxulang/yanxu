@@ -13,14 +13,6 @@ fn run_vm(source: &str) -> Vec<String> {
     vm.output().to_vec()
 }
 
-fn run_interpreter(source: &str) -> Vec<String> {
-    let statements = yanxu::parse(source).expect("parse ok");
-    yanxu::type_checker::check(&statements).expect("typecheck ok");
-    let mut interpreter = yanxu::interpreter::Interpreter::silent();
-    interpreter.execute(&statements).expect("interpreter ok");
-    interpreter.output().to_vec()
-}
-
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "yanxu-v15-{tag}-{}-{}",
@@ -75,8 +67,7 @@ fn vm_cooperative_fibers_handle_yield_and_try_catch_on_background_errors() {
 "#;
     let out = run_vm(source);
     assert_eq!(out, vec!["甲1,乙1,甲2,乙2", "甲乙"]);
-    // Interpreter executes sequentially and supports the same 标准:任务 APIs cleanly.
-    let interp_source = r#"
+    let quick_race = r#"
 引「标准:任务」为 任务；
 异 法 小任务（值：文）：文 则
     任务.让出（）；
@@ -85,7 +76,7 @@ fn vm_cooperative_fibers_handle_yield_and_try_catch_on_background_errors() {
 终
 言 任务.竞候（【小任务（「一」），小任务（「二」）】）；
 "#;
-    assert_eq!(run_interpreter(interp_source), vec!["一"]);
+    assert_eq!(run_vm(quick_race), vec!["一"]);
 }
 
 #[test]
@@ -147,17 +138,15 @@ fn bitwise_int64_math_rem_and_long_chains_work() {
         "101",
     ];
     assert_eq!(run_vm(&source), expected);
-    assert_eq!(run_interpreter(&source), expected);
 }
 
 #[test]
 fn streaming_file_io_and_exclusive_mkdir_work() {
-    for (engine_tag, is_vm) in [("vm", true), ("interp", false)] {
-        let dir = temp_dir(&format!("file-stream-{engine_tag}"));
-        let file_path = dir.join("stream.bin");
-        let lock_dir = dir.join("exclusive-lock");
-        let source = format!(
-            r#"
+    let dir = temp_dir("file-stream-vm");
+    let file_path = dir.join("stream.bin");
+    let lock_dir = dir.join("exclusive-lock");
+    let source = format!(
+        r#"
 引「标准:文件」为 文件；
 引「标准:字节」为 字节；
 文件.创建单目录（「{lock}」）；
@@ -178,61 +167,50 @@ fn streaming_file_io_and_exclusive_mkdir_work() {
 言 写数；
 言 字节.转文字（字节.拼接（块一，块二））；
 "#,
-            lock = lock_dir.to_string_lossy().replace('\\', "\\\\"),
-            file = file_path.to_string_lossy().replace('\\', "\\\\"),
-        );
-        let out = if is_vm {
-            run_vm(&source)
-        } else {
-            run_interpreter(&source)
-        };
-        assert_eq!(out, vec!["真", "24", "言序流式读写测试"]);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
+        lock = lock_dir.to_string_lossy().replace('\\', "\\\\"),
+        file = file_path.to_string_lossy().replace('\\', "\\\\"),
+    );
+    let out = run_vm(&source);
+    assert_eq!(out, vec!["真", "24", "言序流式读写测试"]);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn streaming_http_download_to_file_and_os_polled_accept_work() {
-    for (engine_tag, is_vm) in [("vm", true), ("interp", false)] {
-        let dir = temp_dir(&format!("http-dl-{engine_tag}"));
-        let dest = dir.join("payload.txt");
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let payload = "Yanxu 1.5 streaming download payload! ".repeat(512);
-        let expected = payload.clone();
+    let dir = temp_dir("http-dl-vm");
+    let dest = dir.join("payload.txt");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let payload = "Yanxu 1.5 streaming download payload! ".repeat(512);
+    let expected = payload.clone();
 
-        let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut req_buf = [0u8; 1024];
-            let _ = stream.read(&mut req_buf);
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                payload.len(),
-                payload
-            );
-            stream.write_all(resp.as_bytes()).unwrap();
-            stream.flush().unwrap();
-        });
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut req_buf = [0u8; 1024];
+        let _ = stream.read(&mut req_buf);
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            payload.len(),
+            payload
+        );
+        stream.write_all(resp.as_bytes()).unwrap();
+        stream.flush().unwrap();
+    });
 
-        let source = format!(
-            r#"
+    let source = format!(
+        r#"
 引「标准:网络」为 网络；
 定 结果：典 为 网络.下载到文件（「GET」，「http://{addr}/data」，{{}}，空，「{dest}」，5000）；
 言 结果【「状态」】；
 言 结果【「字节数」】；
 "#,
-            dest = dest.to_string_lossy().replace('\\', "\\\\"),
-        );
-        let out = if is_vm {
-            run_vm(&source)
-        } else {
-            run_interpreter(&source)
-        };
-        server.join().unwrap();
-        assert_eq!(out, vec!["200", &expected.len().to_string()]);
-        assert_eq!(std::fs::read_to_string(&dest).unwrap(), expected);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
+        dest = dest.to_string_lossy().replace('\\', "\\\\"),
+    );
+    let out = run_vm(&source);
+    server.join().unwrap();
+    assert_eq!(out, vec!["200", &expected.len().to_string()]);
+    assert_eq!(std::fs::read_to_string(&dest).unwrap(), expected);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 const TEST_CA_CERT_PEM: &str = "\

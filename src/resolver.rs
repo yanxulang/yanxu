@@ -176,7 +176,7 @@ impl Resolver {
                 }
                 Ok(())
             }
-            StmtKind::Import { .. } => Ok(()),
+            StmtKind::Import { .. } | StmtKind::ImportMembers { .. } => Ok(()),
             StmtKind::Try {
                 try_branch,
                 error_name,
@@ -268,16 +268,11 @@ fn declared_names(statement: &Stmt) -> Vec<(String, Span)> {
         | StmtKind::Function { name, .. }
         | StmtKind::Class { name, .. }
         | StmtKind::Protocol { name, .. } => vec![(name.clone(), statement.span.clone())],
-        StmtKind::Import { alias, .. } => {
-            if let Some((_, members)) = statement.import_members() {
-                members
-                    .into_iter()
-                    .map(|member| (member.alias, member.span))
-                    .collect()
-            } else {
-                vec![(alias.clone(), statement.span.clone())]
-            }
-        }
+        StmtKind::Import { alias, .. } => vec![(alias.clone(), statement.span.clone())],
+        StmtKind::ImportMembers { members, .. } => members
+            .iter()
+            .map(|member| (member.alias.clone(), member.span.clone()))
+            .collect(),
         _ => Vec::new(),
     }
 }

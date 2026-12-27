@@ -148,6 +148,7 @@ impl Parser {
                     | StmtKind::Class { .. }
                     | StmtKind::Protocol { .. }
                     | StmtKind::Import { .. }
+                    | StmtKind::ImportMembers { .. }
             ) {
                 return Err(ParseError {
                     message: "“公”只可修饰变量、常量、法、类、协或顶层引入".into(),
@@ -156,7 +157,11 @@ impl Parser {
                     span: public_span,
                 });
             }
-            if matches!(statement.kind, StmtKind::Import { .. }) && self.scope_depth > 0 {
+            if matches!(
+                statement.kind,
+                StmtKind::Import { .. } | StmtKind::ImportMembers { .. }
+            ) && self.scope_depth > 0
+            {
                 return Err(ParseError {
                     message: "“公 引”只可用于模块顶层".into(),
                     line: public_span.line,

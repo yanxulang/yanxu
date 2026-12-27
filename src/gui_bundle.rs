@@ -5,24 +5,37 @@
 //! also materialized for inspection, signing and platform tooling. All output
 //! is assembled in a sibling staging directory and atomically installed.
 
+#[cfg(feature = "gui-bundle")]
 use crate::application::{self, ApplicationArchive, ApplicationMetadata};
+#[cfg(feature = "gui-bundle")]
 use editpe::constants::IMAGE_SUBSYSTEM_WINDOWS_GUI;
+#[cfg(feature = "gui-bundle")]
 use editpe::types::{VersionU16, VersionU32};
+#[cfg(feature = "gui-bundle")]
 use editpe::{Image as PeImage, VersionInfo, VersionStringTable};
+#[cfg(feature = "gui-bundle")]
 use image::imageops::FilterType;
+#[cfg(feature = "gui-bundle")]
 use image::{DynamicImage, GenericImageView, ImageFormat, Rgba, RgbaImage};
+#[cfg(feature = "gui-bundle")]
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs::{self, OpenOptions};
+use std::fs;
+#[cfg(feature = "gui-bundle")]
+use std::fs::OpenOptions;
+#[cfg(feature = "gui-bundle")]
 use std::io::{Cursor, Write as _};
 use std::path::{Component, Path, PathBuf};
+#[cfg(feature = "gui-bundle")]
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const BUNDLE_FORMAT_VERSION: u32 = 1;
+#[cfg(feature = "gui-bundle")]
 const MAX_RUNTIME_BYTES: u64 = 512 * 1024 * 1024;
+#[cfg(feature = "gui-bundle")]
 static STAGING_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,6 +59,7 @@ pub enum BundlePlatform {
     Linux,
 }
 
+#[cfg(feature = "gui-bundle")]
 impl BundlePlatform {
     fn from_target(target: &str) -> Result<Self, BundleError> {
         if target.ends_with("-apple-darwin") {
@@ -103,6 +117,7 @@ pub struct BundleReport {
     pub files: usize,
 }
 
+#[cfg(feature = "gui-bundle")]
 pub fn default_output(archive: &ApplicationArchive) -> Result<PathBuf, BundleError> {
     let metadata = graphical_metadata(archive)?;
     let name = safe_file_name(&metadata.name);
@@ -114,6 +129,7 @@ pub fn default_output(archive: &ApplicationArchive) -> Result<PathBuf, BundleErr
     Ok(PathBuf::from(format!("{name}{suffix}")))
 }
 
+#[cfg(feature = "gui-bundle")]
 pub fn build_bundle(
     runtime: impl AsRef<Path>,
     archive: &ApplicationArchive,
@@ -368,12 +384,14 @@ fn path_is_present(path: &Path) -> bool {
     }
 }
 
+#[cfg(feature = "gui-bundle")]
 struct Layout {
     executable: String,
     manifest_path: PathBuf,
     license_path: PathBuf,
 }
 
+#[cfg(feature = "gui-bundle")]
 #[allow(clippy::too_many_arguments)]
 fn build_macos(
     writer: &mut BundleWriter<'_>,
@@ -413,6 +431,7 @@ fn build_macos(
     })
 }
 
+#[cfg(feature = "gui-bundle")]
 #[allow(clippy::too_many_arguments)]
 fn build_windows(
     writer: &mut BundleWriter<'_>,
@@ -467,6 +486,7 @@ fn build_windows(
     })
 }
 
+#[cfg(feature = "gui-bundle")]
 #[allow(clippy::too_many_arguments)]
 fn build_linux(
     writer: &mut BundleWriter<'_>,
@@ -508,11 +528,13 @@ fn build_linux(
     })
 }
 
+#[cfg(feature = "gui-bundle")]
 struct BundleWriter<'a> {
     root: &'a Path,
     files: BTreeMap<String, BundleFile>,
 }
 
+#[cfg(feature = "gui-bundle")]
 impl<'a> BundleWriter<'a> {
     fn new(root: &'a Path) -> Self {
         Self {
@@ -572,6 +594,7 @@ impl<'a> BundleWriter<'a> {
     }
 }
 
+#[cfg(feature = "gui-bundle")]
 fn write_resources(
     writer: &mut BundleWriter<'_>,
     prefix: &str,
@@ -588,6 +611,7 @@ fn write_resources(
     Ok(())
 }
 
+#[cfg(feature = "gui-bundle")]
 fn write_native_modules(
     writer: &mut BundleWriter<'_>,
     prefix: &str,
@@ -607,6 +631,7 @@ fn write_native_modules(
     Ok(())
 }
 
+#[cfg(feature = "gui-bundle")]
 fn graphical_metadata(archive: &ApplicationArchive) -> Result<&ApplicationMetadata, BundleError> {
     let metadata = archive
         .application
@@ -618,6 +643,7 @@ fn graphical_metadata(archive: &ApplicationArchive) -> Result<&ApplicationMetada
     Ok(metadata)
 }
 
+#[cfg(feature = "gui-bundle")]
 fn read_runtime(path: &Path) -> Result<Vec<u8>, BundleError> {
     let metadata = fs::symlink_metadata(path).map_err(io_error)?;
     if metadata.file_type().is_symlink() || !metadata.is_file() {
@@ -632,6 +658,7 @@ fn read_runtime(path: &Path) -> Result<Vec<u8>, BundleError> {
     fs::read(path).map_err(io_error)
 }
 
+#[cfg(feature = "gui-bundle")]
 fn validate_runtime_target(
     bytes: &[u8],
     target: &str,
@@ -667,6 +694,7 @@ fn validate_runtime_target(
     Ok(())
 }
 
+#[cfg(feature = "gui-bundle")]
 fn pe_machine(bytes: &[u8]) -> Option<u16> {
     if !bytes.starts_with(b"MZ") || bytes.len() < 0x40 {
         return None;
@@ -679,6 +707,7 @@ fn pe_machine(bytes: &[u8]) -> Option<u16> {
     Some(u16::from_le_bytes([machine[0], machine[1]]))
 }
 
+#[cfg(feature = "gui-bundle")]
 fn macho_has_architecture(bytes: &[u8], architecture: &str) -> bool {
     let expected = match architecture {
         "x86_64" => 0x0100_0007_u32,
@@ -711,6 +740,7 @@ fn macho_has_architecture(bytes: &[u8], architecture: &str) -> bool {
     false
 }
 
+#[cfg(feature = "gui-bundle")]
 fn load_application_icon(
     metadata: &ApplicationMetadata,
     resources: &BTreeMap<String, Vec<u8>>,
@@ -731,6 +761,7 @@ fn load_application_icon(
     Ok(square_icon(&image, 1024))
 }
 
+#[cfg(feature = "gui-bundle")]
 fn square_icon(image: &DynamicImage, size: u32) -> DynamicImage {
     let (width, height) = image.dimensions();
     let scale = size as f32 / width.max(height) as f32;
@@ -749,6 +780,7 @@ fn square_icon(image: &DynamicImage, size: u32) -> DynamicImage {
     DynamicImage::ImageRgba8(canvas)
 }
 
+#[cfg(feature = "gui-bundle")]
 fn default_icon() -> DynamicImage {
     let size = 512_u32;
     let mut image = RgbaImage::new(size, size);
@@ -771,6 +803,7 @@ fn default_icon() -> DynamicImage {
     DynamicImage::ImageRgba8(image)
 }
 
+#[cfg(feature = "gui-bundle")]
 fn encode_image(image: &DynamicImage, format: ImageFormat) -> Result<Vec<u8>, BundleError> {
     let mut cursor = Cursor::new(Vec::new());
     image
@@ -779,6 +812,7 @@ fn encode_image(image: &DynamicImage, format: ImageFormat) -> Result<Vec<u8>, Bu
     Ok(cursor.into_inner())
 }
 
+#[cfg(feature = "gui-bundle")]
 fn encode_ico(icon: &DynamicImage) -> Result<Vec<u8>, BundleError> {
     encode_image(
         &icon.resize_exact(256, 256, FilterType::Lanczos3),
@@ -786,6 +820,7 @@ fn encode_ico(icon: &DynamicImage) -> Result<Vec<u8>, BundleError> {
     )
 }
 
+#[cfg(feature = "gui-bundle")]
 fn encode_icns(icon: &DynamicImage) -> Result<Vec<u8>, BundleError> {
     let mut chunks = Vec::new();
     for (kind, size) in [
@@ -808,6 +843,7 @@ fn encode_icns(icon: &DynamicImage) -> Result<Vec<u8>, BundleError> {
     Ok(icns)
 }
 
+#[cfg(feature = "gui-bundle")]
 fn macos_info_plist(
     metadata: &ApplicationMetadata,
     executable: &str,
@@ -848,6 +884,7 @@ fn macos_info_plist(
     )
 }
 
+#[cfg(feature = "gui-bundle")]
 fn windows_manifest(metadata: &ApplicationMetadata) -> String {
     let dpi_aware = if metadata.window.high_dpi {
         "true/pm"
@@ -879,6 +916,7 @@ fn windows_manifest(metadata: &ApplicationMetadata) -> String {
     )
 }
 
+#[cfg(feature = "gui-bundle")]
 fn windows_version_info(metadata: &ApplicationMetadata) -> Result<VersionInfo, BundleError> {
     let version = Version::parse(&metadata.version)
         .map_err(|error| bundle_error(format!("Windows 应用版本无效：{error}")))?;
@@ -927,6 +965,7 @@ fn windows_version_info(metadata: &ApplicationMetadata) -> Result<VersionInfo, B
     Ok(info)
 }
 
+#[cfg(feature = "gui-bundle")]
 fn windows_manifest_version(version: &str) -> String {
     Version::parse(version).map_or_else(
         |_| "1.0.0.0".into(),
@@ -941,6 +980,7 @@ fn windows_manifest_version(version: &str) -> String {
     )
 }
 
+#[cfg(feature = "gui-bundle")]
 fn linux_desktop_entry(metadata: &ApplicationMetadata, icon_name: &str) -> String {
     let comment = metadata.company.as_deref().unwrap_or("言序图形应用");
     format!(
@@ -952,6 +992,7 @@ fn linux_desktop_entry(metadata: &ApplicationMetadata, icon_name: &str) -> Strin
     )
 }
 
+#[cfg(feature = "gui-bundle")]
 fn signing_plan(platform: BundlePlatform, executable: &str) -> SigningPlan {
     match platform {
         BundlePlatform::Macos => SigningPlan {
@@ -991,6 +1032,7 @@ fn signing_plan(platform: BundlePlatform, executable: &str) -> SigningPlan {
     }
 }
 
+#[cfg(feature = "gui-bundle")]
 fn platform_log_directory(platform: BundlePlatform, identifier: &str) -> String {
     match platform {
         BundlePlatform::Macos => format!("~/Library/Logs/{identifier}"),
@@ -999,6 +1041,7 @@ fn platform_log_directory(platform: BundlePlatform, identifier: &str) -> String 
     }
 }
 
+#[cfg(feature = "gui-bundle")]
 fn license_notice(archive: &ApplicationArchive) -> String {
     let mut notice = format!(
         "{} {}\n\nBundled by Yanxu {}.\nThe Yanxu runtime is distributed under MIT.\n",
@@ -1019,6 +1062,7 @@ fn license_notice(archive: &ApplicationArchive) -> String {
     notice
 }
 
+#[cfg(feature = "gui-bundle")]
 fn executable_name(metadata: &ApplicationMetadata, ascii_only: bool) -> String {
     let last = metadata
         .identifier
@@ -1047,6 +1091,7 @@ fn executable_name(metadata: &ApplicationMetadata, ascii_only: bool) -> String {
     }
 }
 
+#[cfg(feature = "gui-bundle")]
 fn safe_file_name(value: &str) -> String {
     let result = value
         .chars()
@@ -1066,6 +1111,7 @@ fn safe_file_name(value: &str) -> String {
     }
 }
 
+#[cfg(feature = "gui-bundle")]
 fn xml_escape(value: &str) -> String {
     value
         .replace('&', "&amp;")
@@ -1075,6 +1121,7 @@ fn xml_escape(value: &str) -> String {
         .replace('\'', "&apos;")
 }
 
+#[cfg(feature = "gui-bundle")]
 fn desktop_escape(value: &str) -> String {
     value
         .replace('\\', "\\\\")
@@ -1108,6 +1155,7 @@ fn normalized_relative_path(path: &Path) -> Result<PathBuf, BundleError> {
     Ok(normalized)
 }
 
+#[cfg(feature = "gui-bundle")]
 fn absolute_output(output: &Path) -> Result<PathBuf, BundleError> {
     if output.as_os_str().is_empty() {
         return Err(bundle_error("Bundle 输出路径为空"));
@@ -1121,6 +1169,7 @@ fn absolute_output(output: &Path) -> Result<PathBuf, BundleError> {
     }
 }
 
+#[cfg(feature = "gui-bundle")]
 fn sibling_path(output: &Path, purpose: &str) -> PathBuf {
     let sequence = STAGING_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let name = output
@@ -1148,6 +1197,7 @@ fn sha256(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+#[cfg(feature = "gui-bundle")]
 fn application_error(error: application::ApplicationError) -> BundleError {
     bundle_error(error.to_string())
 }
@@ -1162,7 +1212,7 @@ fn bundle_error(message: impl Into<String>) -> BundleError {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "gui-bundle"))]
 mod tests {
     use super::*;
 

@@ -1,57 +1,75 @@
 pub mod application;
 pub mod ast;
+#[cfg(feature = "full-toolchain")]
 pub mod benchmark;
 pub mod budget;
 pub mod build_info;
 pub mod bytecode;
+#[cfg(feature = "full-toolchain")]
 pub mod compatibility;
+#[cfg(feature = "full-toolchain")]
 pub mod debugger;
+#[cfg(feature = "full-toolchain")]
 pub mod diagnostic;
+#[cfg(feature = "full-toolchain")]
 pub mod docgen;
+#[cfg(feature = "full-toolchain")]
 pub mod embed;
+#[cfg(feature = "full-toolchain")]
 pub mod engineering;
+#[cfg(feature = "full-toolchain")]
 pub mod ffi;
+#[cfg(feature = "full-toolchain")]
 pub mod formatter;
+#[cfg(feature = "full-toolchain")]
 pub mod fuzzing;
 pub mod gui_bundle;
 pub mod host_events;
 pub mod host_handles;
-pub mod interpreter;
 pub mod lexer;
+#[cfg(feature = "full-toolchain")]
 pub mod lint;
+#[cfg(feature = "full-toolchain")]
 pub mod lsp;
+#[cfg(feature = "full-toolchain")]
 pub mod migration;
-pub mod native_abi;
 pub mod native_abi_v2;
 pub mod package;
 pub mod parser;
 pub mod permissions;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "full-toolchain", not(target_family = "wasm")))]
 pub mod repl;
 pub mod resolver;
+#[cfg(feature = "full-toolchain")]
 pub mod semantic;
 pub mod source;
 pub mod stdlib;
 pub(crate) mod stdlib_v15;
+#[cfg(feature = "full-toolchain")]
 pub mod testing;
 pub mod token;
+#[cfg(feature = "full-toolchain")]
 pub mod type_checker;
 pub mod type_model;
 pub mod vm;
+#[cfg(feature = "full-toolchain")]
 pub mod wasm;
 
-use interpreter::{Interpreter, RuntimeError, Value};
+use bytecode::CompileError;
 use lexer::LexError;
 use parser::ParseError;
 use resolver::SemanticError;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use vm::{Vm, VmError, VmValue};
 
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum YanxuError {
     Lex(LexError),
     Parse(ParseError),
-    Runtime(RuntimeError),
+    Compile(CompileError),
+    Runtime(VmError),
     Semantic(SemanticError),
     Io(String),
 }
@@ -61,6 +79,7 @@ impl fmt::Display for YanxuError {
         match self {
             Self::Lex(error) => write!(f, "{error}"),
             Self::Parse(error) => write!(f, "{error}"),
+            Self::Compile(error) => write!(f, "{error}"),
             Self::Runtime(error) => write!(f, "{error}"),
             Self::Semantic(error) => write!(f, "{error}"),
             Self::Io(error) => write!(f, "文卷有误：{error}"),
@@ -93,36 +112,29 @@ pub fn parse_named(source: &str, name: impl Into<String>) -> Result<Vec<ast::Stm
     Ok(statements)
 }
 
-pub fn run(source: &str) -> Result<Value, YanxuError> {
+pub fn run(source: &str) -> Result<VmValue, YanxuError> {
+    let mut vm = Vm::new();
+    run_with(&mut vm, source)
+}
+
+pub fn run_with(vm: &mut Vm, source: &str) -> Result<VmValue, YanxuError> {
     let statements = parse(source)?;
-    let mut interpreter = Interpreter::new();
-    interpreter
-        .execute(&statements)
-        .map_err(YanxuError::Runtime)
+    let chunk = bytecode::compile(&statements).map_err(YanxuError::Compile)?;
+    vm.execute(&chunk).map_err(YanxuError::Runtime)
 }
 
-pub fn run_with(interpreter: &mut Interpreter, source: &str) -> Result<Value, YanxuError> {
-    let statements = parse(source)?;
-    interpreter
-        .execute(&statements)
-        .map_err(YanxuError::Runtime)
+pub fn run_file(path: impl AsRef<Path>) -> Result<VmValue, YanxuError> {
+    let mut vm = Vm::new();
+    run_file_with(&mut vm, path)
 }
 
-pub fn run_file(path: impl AsRef<Path>) -> Result<Value, YanxuError> {
-    let mut interpreter = Interpreter::new();
-    run_file_with(&mut interpreter, path)
-}
-
-pub fn run_file_with(
-    interpreter: &mut Interpreter,
-    path: impl AsRef<Path>,
-) -> Result<Value, YanxuError> {
+pub fn run_file_with(vm: &mut Vm, path: impl AsRef<Path>) -> Result<VmValue, YanxuError> {
     let path = path.as_ref();
     let (canonical, source) = read_module_source_file(path).map_err(YanxuError::Io)?;
     let statements = parse_named(&source, canonical.display().to_string())?;
+    let chunk = bytecode::compile(&statements).map_err(YanxuError::Compile)?;
     let directory = canonical.parent().unwrap_or_else(|| Path::new("."));
-    interpreter
-        .execute_in_directory(&statements, directory)
+    vm.execute_in_directory(&chunk, directory)
         .map_err(YanxuError::Runtime)
 }
 

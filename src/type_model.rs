@@ -84,6 +84,7 @@ impl fmt::Display for ModuleId {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum TypeDeclarationKind {
     Class,
     Protocol,
@@ -185,6 +186,7 @@ impl fmt::Display for TypeLink {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum RuntimeType {
     Named {
         link: TypeLink,

@@ -30,7 +30,6 @@ metadata=$(cargo metadata --manifest-path "$root/Cargo.toml" --no-deps --format-
 core_id=$(printf '%s\n' "$metadata" | jq -er '.packages[] | select(.name == "yanxu") | .id')
 package_version=$(printf '%s\n' "$metadata" | jq -er '.packages[] | select(.name == "yanxu-package") | .version')
 native_sdk_version=$(printf '%s\n' "$metadata" | jq -er '.packages[] | select(.name == "yanxu-native-sdk") | .version')
-native_v1_version=$(printf '%s\n' "$metadata" | jq -er '.packages[] | select(.name == "yanxu-native-example") | .version')
 native_v2_version=$(printf '%s\n' "$metadata" | jq -er '.packages[] | select(.name == "yanxu-native-v2-example") | .version')
 commit_sha=$(git -C "$root" rev-parse HEAD)
 source_epoch=$(git -C "$root" show -s --format=%ct HEAD)
@@ -68,7 +67,6 @@ normalize_bom() {
     --arg core_id "$core_id" \
     --arg package_version "$package_version" \
     --arg native_sdk_version "$native_sdk_version" \
-    --arg native_v1_version "$native_v1_version" \
     --arg native_v2_version "$native_v2_version" \
     --arg serial_number "$serial_number" \
     --arg commit "$commit_sha" \
@@ -82,9 +80,6 @@ normalize_bom() {
         elif startswith("path+file:") and contains("/crates/yanxu-native-sdk#") then
           sub("path\\+file://[^#]*/crates/yanxu-native-sdk#[^ ]+";
               "pkg:cargo/yanxu-native-sdk@" + $native_sdk_version)
-        elif startswith("path+file:") and contains("/examples/native-extension-rust#") then
-          sub("path\\+file://[^#]*/examples/native-extension-rust#[^ ]+";
-              "pkg:cargo/yanxu-native-example@" + $native_v1_version)
         elif startswith("path+file:") and contains("/examples/native-extension-v2-rust#") then
           sub("path\\+file://[^#]*/examples/native-extension-v2-rust#[^ ]+";
               "pkg:cargo/yanxu-native-v2-example@" + $native_v2_version)
@@ -139,10 +134,6 @@ normalize_bom \
   "$root/crates/yanxu-native-sdk/yanxu-$version.cdx.json" \
   "$(dirname "$output")/yanxu-native-sdk-$native_sdk_version.cdx.json" \
   "yanxu-native-sdk" "$native_sdk_version"
-normalize_bom \
-  "$root/examples/native-extension-rust/yanxu-$version.cdx.json" \
-  "$(dirname "$output")/yanxu-native-example-$native_v1_version.cdx.json" \
-  "yanxu-native-example" "$native_v1_version"
 normalize_bom \
   "$root/examples/native-extension-v2-rust/yanxu-$version.cdx.json" \
   "$(dirname "$output")/yanxu-native-v2-example-$native_v2_version.cdx.json" \

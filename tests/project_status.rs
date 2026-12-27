@@ -49,10 +49,7 @@ fn project_status_matches_implemented_contracts() {
         metadata["native_abi"],
         json!({
             "current": yanxu::native_abi_v2::NATIVE_ABI_VERSION_V2,
-            "provided": [
-                yanxu::native_abi::NATIVE_ABI_VERSION,
-                yanxu::native_abi_v2::NATIVE_ABI_VERSION_V2,
-            ],
+            "provided": [yanxu::native_abi_v2::NATIVE_ABI_VERSION_V2],
         })
     );
     assert_eq!(
@@ -94,7 +91,6 @@ fn project_status_matches_implemented_contracts() {
     for manifest in [
         "crates/yanxu-package/Cargo.toml",
         "crates/yanxu-native-sdk/Cargo.toml",
-        "examples/native-extension-rust/Cargo.toml",
         "examples/native-extension-v2-rust/Cargo.toml",
         "examples/embedding/rust-host/Cargo.toml",
         "examples/embedding/wasi-host/Cargo.toml",
@@ -215,10 +211,7 @@ fn assert_human_status(
     assert!(status.contains(&format!(
         "| 原生扩展 ABI | {} | {} |",
         yanxu::native_abi_v2::NATIVE_ABI_VERSION_V2,
-        chinese_versions(&[
-            yanxu::native_abi::NATIVE_ABI_VERSION,
-            yanxu::native_abi_v2::NATIVE_ABI_VERSION_V2,
-        ])
+        chinese_versions(&[yanxu::native_abi_v2::NATIVE_ABI_VERSION_V2])
     )));
     assert!(status.contains(&format!(
         "| 工程协议 | {0} | {0} |",

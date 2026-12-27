@@ -144,9 +144,8 @@ fn handshake() -> Value {
         "lock_formats": package::SUPPORTED_LOCK_FORMATS,
         "bytecode_formats": [crate::bytecode::BYTECODE_FORMAT_VERSION],
         "yxb_formats": [crate::application::YXB_FORMAT_VERSION],
-        "native_abi": [1, 2],
+        "native_abi": [crate::native_abi_v2::NATIVE_ABI_VERSION_V2],
         "native_capabilities": {
-            "v1": crate::native_abi::capabilities(),
             "v2": crate::native_abi_v2::capabilities(),
         },
         "permission_capabilities": package::PERMISSION_CAPABILITIES,

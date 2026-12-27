@@ -33,6 +33,7 @@ static NEXT_CLASS_ID: AtomicU64 = AtomicU64::new(1);
 type EnvRef = Rc<RefCell<Environment>>;
 
 #[derive(Clone)]
+#[non_exhaustive]
 pub enum VmValue {
     Number(f64),
     String(String),
@@ -185,6 +186,7 @@ impl VmValue {
     }
 }
 
+#[cfg(feature = "full-toolchain")]
 #[cold]
 fn vm_debug_value(value: &VmValue) -> String {
     match value {
@@ -644,7 +646,9 @@ struct CallFrame {
     return_env: Option<EnvRef>,
     charged_call_depth: bool,
     initializer_instance: Option<Rc<RefCell<VmInstance>>>,
+    #[cfg(feature = "full-toolchain")]
     debug_param_slots: u16,
+    #[cfg(feature = "full-toolchain")]
     debug_last_step: Option<(usize, usize)>,
 }
 
@@ -985,9 +989,12 @@ pub struct Vm {
     resources: crate::budget::ResourceMeter,
     native_extensions_v2: HashMap<String, Rc<native_abi_v2::NativeExtensionV2>>,
     host_state: Box<VmHostState>,
-    debug_hook: Option<Box<dyn crate::interpreter::DebugHook>>,
+    #[cfg(feature = "full-toolchain")]
+    debug_hook: Option<Box<dyn crate::debugger::DebugHook>>,
+    #[cfg(feature = "full-toolchain")]
     vm_debug_hook: Option<Box<dyn VmDebugHook>>,
     output_hook: Option<OutputHook>,
+    #[cfg(feature = "full-toolchain")]
     debug_defined_locals: HashSet<(usize, u16)>,
     utf8_slot_cache: Vec<Utf8SlotEntry>,
     source_module_loader: Option<SourceModuleLoader>,
@@ -1022,11 +1029,13 @@ enum BackgroundOpResult {
     TcpConnect(Result<crate::stdlib::SocketHandle, crate::stdlib::SocketError>),
 }
 
+#[cfg(feature = "full-toolchain")]
 pub(crate) struct VmDebugVariable {
     pub(crate) name: String,
     pub(crate) value: VmValue,
 }
 
+#[cfg(feature = "full-toolchain")]
 pub(crate) struct VmDebugFrame {
     pub(crate) id: usize,
     pub(crate) name: String,
@@ -1034,11 +1043,13 @@ pub(crate) struct VmDebugFrame {
     pub(crate) variables: Vec<VmDebugVariable>,
 }
 
+#[cfg(feature = "full-toolchain")]
 pub(crate) struct VmDebugSnapshot {
     pub(crate) span: Span,
     pub(crate) frames: Vec<VmDebugFrame>,
 }
 
+#[cfg(feature = "full-toolchain")]
 pub(crate) trait VmDebugHook {
     fn before_statement(&mut self, snapshot: &VmDebugSnapshot) -> Result<(), String>;
 }
@@ -1166,9 +1177,12 @@ impl Vm {
             resources: crate::budget::ResourceMeter::new(crate::budget::ExecutionBudget::default()),
             native_extensions_v2: HashMap::new(),
             host_state,
+            #[cfg(feature = "full-toolchain")]
             debug_hook: None,
+            #[cfg(feature = "full-toolchain")]
             vm_debug_hook: None,
             output_hook: None,
+            #[cfg(feature = "full-toolchain")]
             debug_defined_locals: HashSet::new(),
             utf8_slot_cache: Vec::with_capacity(UTF8_SLOT_CACHE_CAPACITY),
             source_module_loader: None,
@@ -1211,34 +1225,41 @@ impl Vm {
         vm
     }
 
-    pub fn set_debug_hook(&mut self, hook: Box<dyn crate::interpreter::DebugHook>) {
+    #[cfg(feature = "full-toolchain")]
+    pub fn set_debug_hook(&mut self, hook: Box<dyn crate::debugger::DebugHook>) {
         self.debug_hook = Some(hook);
         self.debug_defined_locals.clear();
     }
 
+    #[cfg(feature = "full-toolchain")]
     pub fn clear_debug_hook(&mut self) {
         self.debug_hook = None;
         self.debug_defined_locals.clear();
     }
 
+    #[cfg(feature = "full-toolchain")]
     pub(crate) fn set_vm_debug_hook(&mut self, hook: Box<dyn VmDebugHook>) {
         self.vm_debug_hook = Some(hook);
         self.debug_defined_locals.clear();
     }
 
+    #[cfg(feature = "full-toolchain")]
     pub(crate) fn clear_vm_debug_hook(&mut self) {
         self.vm_debug_hook = None;
         self.debug_defined_locals.clear();
     }
 
+    #[cfg(feature = "full-toolchain")]
     pub(crate) fn set_output_hook(&mut self, hook: Box<dyn FnMut(&str)>) {
         self.output_hook = Some(hook);
     }
 
+    #[cfg(feature = "full-toolchain")]
     pub(crate) fn clear_output_hook(&mut self) {
         self.output_hook = None;
     }
 
+    #[cfg(feature = "full-toolchain")]
     #[inline]
     fn has_debug_hook(&self) -> bool {
         self.debug_hook.is_some() || self.vm_debug_hook.is_some()
@@ -1252,10 +1273,12 @@ impl Vm {
         self.resources.set_budget(budget);
     }
 
+    #[cfg(feature = "full-toolchain")]
     pub(crate) fn set_time_limit(&mut self, limit: std::time::Duration) {
         self.resources.set_time_limit(Some(limit));
     }
 
+    #[cfg(feature = "full-toolchain")]
     pub(crate) fn set_host_resource_limits(&mut self, limits: crate::budget::HostResourceLimits) {
         self.resources.set_host_limits(limits);
     }
@@ -1300,6 +1323,7 @@ impl Vm {
         self.execute_in_directory_with_optional_roots(chunk, directory, None)
     }
 
+    #[cfg(feature = "full-toolchain")]
     pub(crate) fn execute_in_directory_with_opened_roots(
         &mut self,
         chunk: &Chunk,
@@ -1477,7 +1501,9 @@ impl Vm {
             return_env: None,
             charged_call_depth: false,
             initializer_instance: None,
+            #[cfg(feature = "full-toolchain")]
             debug_param_slots: 0,
+            #[cfg(feature = "full-toolchain")]
             debug_last_step: None,
         });
         self.run_frames_until(target_depth)
@@ -1574,6 +1600,7 @@ impl Vm {
                 continue;
             }
 
+            #[cfg(feature = "full-toolchain")]
             if self.has_debug_hook()
                 && !matches!(op, ExecOp::Halt | ExecOp::Nop)
                 && let Err(message) = self.notify_debug_hook(&exec, offset, &current_env)
@@ -1677,6 +1704,7 @@ impl Vm {
                         let abs_slot = local_base + usize::from(slot);
                         self.invalidate_utf8_slot(abs_slot);
                         self.locals[abs_slot] = value.clone();
+                        #[cfg(feature = "full-toolchain")]
                         if self.has_debug_hook() {
                             self.debug_defined_locals.insert((self.frames.len(), slot));
                         }
@@ -2507,6 +2535,7 @@ impl Vm {
                         let abs_slot = local_base + usize::from(slot);
                         self.invalidate_utf8_slot(abs_slot);
                         self.locals[abs_slot] = value;
+                        #[cfg(feature = "full-toolchain")]
                         if self.has_debug_hook() {
                             self.debug_defined_locals.insert((self.frames.len(), slot));
                         }
@@ -2558,6 +2587,7 @@ impl Vm {
         directory: &mut Rc<PathBuf>,
     ) -> Result<Option<VmValue>, VmError> {
         let popped = self.frames.pop().expect("active frame");
+        #[cfg(feature = "full-toolchain")]
         if self.has_debug_hook() {
             let popped_depth = self.frames.len() + 1;
             self.debug_defined_locals
@@ -2632,6 +2662,7 @@ impl Vm {
                 return Ok(());
             }
             let popped = self.frames.pop().expect("active frame");
+            #[cfg(feature = "full-toolchain")]
             if self.has_debug_hook() {
                 let popped_depth = self.frames.len() + 1;
                 self.debug_defined_locals
@@ -2661,6 +2692,7 @@ impl Vm {
         }
     }
 
+    #[cfg(feature = "full-toolchain")]
     #[cold]
     fn notify_debug_hook(
         &mut self,
@@ -2701,6 +2733,7 @@ impl Vm {
         Ok(())
     }
 
+    #[cfg(feature = "full-toolchain")]
     #[cold]
     fn vm_rich_debug_snapshot(&self, current_span: &Span, active_env: &EnvRef) -> VmDebugSnapshot {
         let total = self.frames.len();
@@ -2742,6 +2775,7 @@ impl Vm {
         }
     }
 
+    #[cfg(feature = "full-toolchain")]
     #[cold]
     fn vm_rich_debug_variables(
         &self,
@@ -2788,12 +2822,13 @@ impl Vm {
         list
     }
 
+    #[cfg(feature = "full-toolchain")]
     #[cold]
     fn vm_debug_snapshot(
         &self,
         current_span: &Span,
         active_env: &EnvRef,
-    ) -> crate::interpreter::DebugSnapshot {
+    ) -> crate::debugger::DebugSnapshot {
         let total = self.frames.len();
         let frames = self
             .frames
@@ -2819,7 +2854,7 @@ impl Vm {
                 } else {
                     &frame.current_env
                 };
-                crate::interpreter::DebugFrame {
+                crate::debugger::DebugFrame {
                     id: display_idx + 1,
                     name: frame.name.to_string(),
                     span: frame_span,
@@ -2827,22 +2862,23 @@ impl Vm {
                 }
             })
             .collect();
-        crate::interpreter::DebugSnapshot {
+        crate::debugger::DebugSnapshot {
             span: current_span.clone(),
             frames,
         }
     }
 
+    #[cfg(feature = "full-toolchain")]
     #[cold]
     fn vm_debug_variables(
         &self,
         frame: &CallFrame,
         depth: usize,
         environment: &EnvRef,
-    ) -> Vec<crate::interpreter::DebugVariable> {
+    ) -> Vec<crate::debugger::DebugVariable> {
         self.vm_rich_debug_variables(frame, depth, environment)
             .into_iter()
-            .map(|variable| crate::interpreter::DebugVariable {
+            .map(|variable| crate::debugger::DebugVariable {
                 name: variable.name,
                 value: vm_debug_value(&variable.value),
                 type_name: variable.value.type_name(),
@@ -2850,6 +2886,7 @@ impl Vm {
             .collect()
     }
 
+    #[cfg(feature = "full-toolchain")]
     pub(crate) fn evaluate_debug_expression(
         variables: &[VmDebugVariable],
         expression: &str,
@@ -2881,10 +2918,12 @@ impl Vm {
         eval_vm.execute(&chunk).map_err(|error| error.message)
     }
 
+    #[cfg(feature = "full-toolchain")]
     pub(crate) fn format_debug_value(value: &VmValue) -> String {
         vm_debug_value(value)
     }
 
+    #[cfg(feature = "full-toolchain")]
     pub(crate) fn debug_is_expandable(value: &VmValue) -> bool {
         match value {
             VmValue::List(items) => !items.borrow().is_empty(),
@@ -2895,6 +2934,7 @@ impl Vm {
         }
     }
 
+    #[cfg(feature = "full-toolchain")]
     pub(crate) fn debug_children(value: &VmValue, max_items: usize) -> Vec<(String, VmValue)> {
         let mut children = Vec::new();
         match value {
@@ -2988,6 +3028,7 @@ impl Vm {
         }
 
         let new_local_base = self.locals.len();
+        #[cfg(feature = "full-toolchain")]
         let mut debug_param_slots = 0u16;
         let frame_env =
             if exec_chunk.uses_fast_slots && exec_chunk.has_this_slot == instance.is_some() {
@@ -2999,7 +3040,10 @@ impl Vm {
                 self.locals.extend(self.stack.drain(callee_idx + 1..));
                 self.stack.pop(); // pop callee
                 let filled = usize::from(exec_chunk.has_this_slot) + arg_count;
-                debug_param_slots = filled.min(usize::from(u16::MAX)) as u16;
+                #[cfg(feature = "full-toolchain")]
+                {
+                    debug_param_slots = filled.min(usize::from(u16::MAX)) as u16;
+                }
                 if total_slots > filled {
                     self.locals
                         .resize(new_local_base + total_slots, VmValue::Nil);
@@ -3060,7 +3104,9 @@ impl Vm {
             return_env: Some(closure.closure.clone()),
             charged_call_depth: true,
             initializer_instance,
+            #[cfg(feature = "full-toolchain")]
             debug_param_slots,
+            #[cfg(feature = "full-toolchain")]
             debug_last_step: None,
         });
         Ok(())
@@ -3959,6 +4005,7 @@ impl Vm {
         }
 
         let exec_chunk = &func.exec_chunk;
+        #[cfg(feature = "full-toolchain")]
         let mut debug_param_slots = 0u16;
         let frame_env =
             if exec_chunk.uses_fast_slots && exec_chunk.has_this_slot == instance.is_some() {
@@ -3970,7 +4017,10 @@ impl Vm {
                 let arg_count = arguments.len();
                 self.locals.extend(arguments);
                 let filled = usize::from(exec_chunk.has_this_slot) + arg_count;
-                debug_param_slots = filled.min(usize::from(u16::MAX)) as u16;
+                #[cfg(feature = "full-toolchain")]
+                {
+                    debug_param_slots = filled.min(usize::from(u16::MAX)) as u16;
+                }
                 if total_slots > filled {
                     self.locals
                         .resize(new_local_base + total_slots, VmValue::Nil);
@@ -4030,7 +4080,9 @@ impl Vm {
             return_env: Some(closure.closure.clone()),
             charged_call_depth: true,
             initializer_instance: None,
+            #[cfg(feature = "full-toolchain")]
             debug_param_slots,
+            #[cfg(feature = "full-toolchain")]
             debug_last_step: None,
         });
         Ok(())
@@ -7553,7 +7605,7 @@ impl Vm {
                     .map_err(|permission_error| {
                         native_v2_error(
                             span,
-                            crate::native_abi::native_error(
+                            crate::native_abi_v2::native_error(
                                 "NATIVE_PERMISSION",
                                 permission_error.to_string(),
                             ),
@@ -7599,7 +7651,7 @@ impl Vm {
                 .map_err(|permission_error| {
                     native_v2_error(
                         span,
-                        crate::native_abi::native_error(
+                        crate::native_abi_v2::native_error(
                             "NATIVE_PERMISSION",
                             permission_error.to_string(),
                         ),
@@ -10101,7 +10153,7 @@ fn host_event_error(span: &Span, source: host_events::HostEventError) -> VmError
     }
 }
 
-fn native_v2_error(span: &Span, source: crate::native_abi::NativeError) -> VmError {
+fn native_v2_error(span: &Span, source: crate::native_abi_v2::NativeError) -> VmError {
     VmError {
         code: "NATIVE_V2",
         message: format!("[{}] {}", source.code, source.message),
@@ -10473,11 +10525,7 @@ mod tests {
             终
             言 试遮蔽（5）；
         "#;
-        let statements = crate::parse(source).unwrap();
-        let mut tree = crate::interpreter::Interpreter::silent();
-        tree.execute(&statements).unwrap();
         let vm = run(source);
-        assert_eq!(vm.output(), tree.output());
         assert_eq!(vm.output(), &["31"]);
     }
 
@@ -10508,16 +10556,12 @@ mod tests {
             言 调读（一）；
             言 调读（二）；
         "#;
-        let statements = crate::parse(source).unwrap();
-        let mut tree = crate::interpreter::Interpreter::silent();
-        tree.execute(&statements).unwrap();
         let vm = run(source);
-        assert_eq!(vm.output(), tree.output());
         assert_eq!(vm.output(), &["10", "20", "10", "10", "40", "11", "44"]);
     }
 
     #[test]
-    fn large_indexed_map_matches_tree_interpreter_semantics() {
+    fn large_indexed_map_preserves_insertion_and_negative_zero_keys() {
         let source = r#"
             定 表：典<数,数> 为 {}；
             令 次：数 为 0；
@@ -10535,16 +10579,12 @@ mod tests {
             言 有键（表，99）；
             言 长度（表）；
         "#;
-        let statements = crate::parse(source).unwrap();
-        let mut tree = crate::interpreter::Interpreter::silent();
-        tree.execute(&statements).unwrap();
         let vm = run(source);
-        assert_eq!(vm.output(), tree.output());
         assert_eq!(vm.output(), &["777", "60", "888", "真", "假", "40"]);
     }
 
     #[test]
-    fn flat_frame_unwind_and_return_type_error_match_tree_semantics() {
+    fn flat_frame_unwind_and_return_type_error_preserve_diagnostics() {
         let source = r#"
             法 里（）：数 则
                 抛「深处之误」；
@@ -10578,11 +10618,7 @@ mod tests {
             终
             外（）；
         "#;
-        let statements = crate::parse(source).unwrap();
-        let mut tree = crate::interpreter::Interpreter::silent();
-        tree.execute(&statements).unwrap();
         let vm = run(source);
-        assert_eq!(vm.output(), tree.output());
         assert_eq!(
             vm.output(),
             &[

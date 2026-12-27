@@ -570,4 +570,247 @@ mod tests {
         assert!(fallback.is_none());
         fs::remove_dir_all(&url_root).ok();
     }
+
+    #[test]
+    fn github_release_edge_cases_sidecars_versions_and_guardrails() {
+        // Extra URL edge cases
+        assert_eq!(parse_github_https_repo("not a url"), None);
+        assert_eq!(
+            parse_github_https_repo("https://github.com:8443/alice/yanxu-demo"),
+            None
+        );
+        assert_eq!(
+            parse_github_https_repo("https://github.com/alice/yanxu-demo?token=1"),
+            None
+        );
+        assert_eq!(
+            parse_github_https_repo("https://github.com/alice/yanxu-demo#frag"),
+            None
+        );
+        assert_eq!(parse_github_https_repo("https://github.com/only-one"), None);
+        assert_eq!(parse_github_https_repo("https://github.com/../repo"), None);
+        assert_eq!(parse_github_https_repo("https://github.com/alice/."), None);
+        assert_eq!(
+            parse_github_https_repo("https://github.com/alice/bad$repo"),
+            None
+        );
+        assert_eq!(parse_semver_tag("v"), None);
+        assert_eq!(parse_semver_tag("vnot-semver"), None);
+
+        // parse_ls_remote_tag_commit malformed and invalid SHA lines
+        let invalid_stdout = "no-tab-here\nnot-a-sha\trefs/tags/v1.0.0\n3333333333333333333333333333333333333333\trefs/tags/v2.0.0\n";
+        assert_eq!(parse_ls_remote_tag_commit(invalid_stdout, "v1.0.0"), None);
+
+        // parse_sha256_sidecar valid & invalid
+        let upper_sha = "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789";
+        assert_eq!(
+            parse_sha256_sidecar(&format!("  {upper_sha}  pkg-1.0.0.yxp\n")),
+            Some(upper_sha.to_ascii_lowercase())
+        );
+        assert_eq!(parse_sha256_sidecar(""), None);
+        assert_eq!(parse_sha256_sidecar("short-hash pkg.yxp"), None);
+
+        // find_cached_git_generation miss paths
+        let url_root = tempfile_dir("edges");
+        assert_eq!(
+            find_cached_git_generation(&url_root, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", None)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            find_cached_git_generation(&url_root, "not-exact-sha", Some("deadbeef")).unwrap(),
+            None
+        );
+        assert_eq!(
+            find_cached_git_generation(
+                &url_root,
+                "cccccccccccccccccccccccccccccccccccccccc",
+                Some("deadbeef")
+            )
+            .unwrap(),
+            None
+        );
+
+        // try_resolve_github_release_yxp empty name returns None immediately
+        assert_eq!(
+            try_resolve_github_release_yxp(
+                "",
+                "https://github.com/alice/yanxu-demo.git",
+                "v1.2.0",
+                &url_root,
+                None
+            )
+            .unwrap(),
+            None
+        );
+
+        // Early None returns in try_resolve_github_release_yxp_with_hooks
+        assert_eq!(
+            try_resolve_github_release_yxp_with_hooks(
+                "yanxu-demo",
+                "https://gitlab.com/alice/yanxu-demo.git",
+                "v1.2.0",
+                &url_root,
+                None,
+                |_, _| unreachable!(),
+                |_, _, _| unreachable!(),
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            try_resolve_github_release_yxp_with_hooks(
+                "yanxu-demo",
+                "https://github.com/alice/yanxu-demo.git",
+                "main",
+                &url_root,
+                None,
+                |_, _| unreachable!(),
+                |_, _, _| unreachable!(),
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            try_resolve_github_release_yxp_with_hooks(
+                "yanxu-demo",
+                "https://github.com/alice/yanxu-demo.git",
+                "v1.2.0",
+                &url_root,
+                None,
+                |_, _| None,
+                |_, _, _| unreachable!(),
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            try_resolve_github_release_yxp_with_hooks(
+                "yanxu-demo",
+                "https://github.com/alice/yanxu-demo.git",
+                "v1.2.0",
+                &url_root,
+                None,
+                |_, _| Some("not-a-40-hex-commit".into()),
+                |_, _, _| unreachable!(),
+            )
+            .unwrap(),
+            None
+        );
+
+        let yxp = build_test_yxp_bytes("yanxu-demo", "1.2.0");
+        let exact = "dddddddddddddddddddddddddddddddddddddddd".to_owned();
+
+        // Non-UTF8 sidecar rejected
+        let utf8_err = try_resolve_github_release_yxp_with_hooks(
+            "yanxu-demo",
+            "https://github.com/alice/yanxu-demo.git",
+            "v1.2.0",
+            &url_root,
+            None,
+            |_, _| Some(exact.clone()),
+            |asset_url, _, _| {
+                if asset_url.ends_with(".yxp") {
+                    ReleaseFetchOutcome::Found(yxp.clone())
+                } else {
+                    ReleaseFetchOutcome::Found(vec![0xff, 0xfe, 0xfd])
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(utf8_err.to_string().contains("不是有效 UTF-8"));
+
+        // Malformed sidecar rejected
+        let fmt_err = try_resolve_github_release_yxp_with_hooks(
+            "yanxu-demo",
+            "https://github.com/alice/yanxu-demo.git",
+            "v1.2.0",
+            &url_root,
+            None,
+            |_, _| Some(exact.clone()),
+            |asset_url, _, _| {
+                if asset_url.ends_with(".yxp") {
+                    ReleaseFetchOutcome::Found(yxp.clone())
+                } else {
+                    ReleaseFetchOutcome::Found(b"not-a-valid-sha256".to_vec())
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(fmt_err.to_string().contains("格式无效"));
+
+        // Version mismatch between tag and manifest inside .yxp rejected
+        let ver_err = try_resolve_github_release_yxp_with_hooks(
+            "yanxu-demo",
+            "https://github.com/alice/yanxu-demo.git",
+            "v1.3.0",
+            &url_root,
+            None,
+            |_, _| Some(exact.clone()),
+            |asset_url, _, _| {
+                if asset_url.ends_with(".yxp") {
+                    ReleaseFetchOutcome::Found(yxp.clone())
+                } else {
+                    ReleaseFetchOutcome::NotFound
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(ver_err.to_string().contains("版本不匹配"));
+
+        // Cached hit short-circuits download inside try_resolve_github_release_yxp_with_hooks
+        let first = try_resolve_github_release_yxp_with_hooks(
+            "yanxu-demo",
+            "https://github.com/alice/yanxu-demo.git",
+            "v1.2.0",
+            &url_root,
+            None,
+            |_, _| Some(exact.clone()),
+            |asset_url, _, _| {
+                if asset_url.ends_with(".yxp") {
+                    ReleaseFetchOutcome::Found(yxp.clone())
+                } else {
+                    ReleaseFetchOutcome::NotFound
+                }
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let checksum = tree_checksum(&first.0).unwrap();
+        let cached = try_resolve_github_release_yxp_with_hooks(
+            "yanxu-demo",
+            "https://github.com/alice/yanxu-demo.git",
+            "v1.2.0",
+            &url_root,
+            Some(&checksum),
+            |_, _| Some(exact),
+            |_, _, _| panic!("cached generation should bypass network fetch"),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(cached.0, first.0);
+
+        // download_github_release_bytes rejects insecure HTTP / credentialed URLs before spawning curl
+        assert_eq!(
+            download_github_release_bytes(
+                "http://github.com/alice/yanxu-demo/releases/download/v1.0.0/a.yxp",
+                &url_root,
+                1024,
+                None,
+            ),
+            ReleaseFetchOutcome::NotFound
+        );
+        assert_eq!(
+            download_github_release_bytes(
+                "https://user:pass@github.com/alice/yanxu-demo/releases/download/v1.0.0/a.yxp",
+                &url_root,
+                1024,
+                Some("tok"),
+            ),
+            ReleaseFetchOutcome::NotFound
+        );
+        let _ = read_github_env_token();
+
+        fs::remove_dir_all(&url_root).ok();
+    }
 }

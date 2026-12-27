@@ -378,7 +378,7 @@ fn function_level_vm_test_runner_and_assert_throws_work() {
     assert_eq!(filtered.len(), 1);
     assert!(filtered[0].passed);
 
-    // 3. 断言抛错在树解释器与 VM 保持一致
+    // 3. 断言抛错在字节码 VM 中正确捕获并校验错误消息
     let script = r#"引「标准:测试」为 测试；
 法 炸（） 则
     抛 「同步炸」；
@@ -386,12 +386,9 @@ fn function_level_vm_test_runner_and_assert_throws_work() {
 言 测试.断言抛错（炸，「同步」）；
 "#;
     let stmts = yanxu::parse(script).unwrap();
-    let mut interp = yanxu::interpreter::Interpreter::silent();
-    interp.execute(&stmts).unwrap();
     let chunk = yanxu::bytecode::compile(&stmts).unwrap();
     let mut vm = yanxu::vm::Vm::silent();
     vm.execute(&chunk).unwrap();
-    assert_eq!(interp.output(), vm.output());
     assert_eq!(vm.output(), ["同步炸"]);
 
     fs::remove_dir_all(root).ok();

@@ -5,7 +5,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use yanxu::bytecode;
 use yanxu::embed::{Backend, Engine, EngineConfig, EngineErrorKind};
-use yanxu::interpreter::Interpreter;
 use yanxu::package::{
     self, MODULE_SOURCE_MAX_BYTES, PACKAGE_MODULE_OUTSIDE_ROOT_CODE,
     PACKAGE_MODULE_RESERVED_PATH_CODE, PACKAGE_MODULE_SOURCE_LIMIT_CODE,
@@ -92,12 +91,6 @@ fn reserved_dependency_module_is_rejected_by_every_execution_path() {
         "{type_errors:#?}"
     );
 
-    let mut interpreter = Interpreter::silent();
-    let tree_error = interpreter
-        .execute_in_directory(&statements, entry.parent().unwrap())
-        .unwrap_err();
-    assert_eq!(tree_error.code, PACKAGE_MODULE_RESERVED_PATH_CODE);
-
     let chunk = bytecode::compile(&statements).unwrap();
     let mut vm = Vm::silent();
     let vm_error = vm
@@ -124,12 +117,6 @@ fn nested_vendor_dependency_uses_the_deepest_opened_package_root() {
         yanxu::parse_named(&source, app.join("src/主.yx").display().to_string()).unwrap();
 
     yanxu::type_checker::check_in_directory(&statements, &directory).unwrap();
-    let mut interpreter = Interpreter::silent();
-    interpreter
-        .execute_in_directory(&statements, &directory)
-        .unwrap();
-    assert_eq!(interpreter.take_output(), ["42"]);
-
     let chunk = bytecode::compile(&statements).unwrap();
     let mut vm = Vm::silent();
     vm.execute_in_directory(&chunk, &directory).unwrap();
@@ -165,14 +152,6 @@ fn ordinary_import_cannot_cross_into_a_nested_dependency_private_module() {
             .any(|error| error.code() == PACKAGE_MODULE_OUTSIDE_ROOT_CODE),
         "{type_errors:#?}"
     );
-    let mut interpreter = Interpreter::silent();
-    assert_eq!(
-        interpreter
-            .execute_in_directory(&statements, entry.parent().unwrap())
-            .unwrap_err()
-            .code,
-        PACKAGE_MODULE_OUTSIDE_ROOT_CODE
-    );
     let chunk = bytecode::compile(&statements).unwrap();
     let mut vm = Vm::silent();
     assert_eq!(
@@ -199,7 +178,7 @@ fn reserved_top_level_source_is_rejected_before_io_and_permission_checks() {
     let error = yanxu::run_file(&missing).unwrap_err().to_string();
     assert!(error.contains(PACKAGE_MODULE_RESERVED_PATH_CODE), "{error}");
 
-    let mut denied_engine = Engine::new(EngineConfig::sandboxed(Backend::Tree));
+    let mut denied_engine = Engine::new(EngineConfig::sandboxed(Backend::Bytecode));
     let denied = denied_engine.run_file(&missing).unwrap_err();
     assert_eq!(denied.kind, EngineErrorKind::Runtime);
     assert!(denied.message.contains("未获文件权限"), "{denied}");
@@ -208,7 +187,7 @@ fn reserved_top_level_source_is_rejected_before_io_and_permission_checks() {
         "{denied}"
     );
 
-    let mut config = EngineConfig::sandboxed(Backend::Tree);
+    let mut config = EngineConfig::sandboxed(Backend::Bytecode);
     config.permissions = package::PermissionSet::sandboxed().allow_file(&root);
     let mut allowed_engine = Engine::new(config);
     let error = allowed_engine.run_file(&missing).unwrap_err();
@@ -237,12 +216,11 @@ fn unauthorized_external_import_is_denied_before_adjacent_manifest_discovery() {
         &format!("引「{}」为 私密；言 私密.值；", secret_module.display()),
     );
 
-    for (backend, static_check, expected_kind) in [
-        (Backend::Tree, true, EngineErrorKind::Type),
-        (Backend::Tree, false, EngineErrorKind::Runtime),
-        (Backend::Bytecode, false, EngineErrorKind::Runtime),
+    for (static_check, expected_kind) in [
+        (true, EngineErrorKind::Type),
+        (false, EngineErrorKind::Runtime),
     ] {
-        let mut config = EngineConfig::sandboxed(backend);
+        let mut config = EngineConfig::sandboxed(Backend::Bytecode);
         config.permissions = package::PermissionSet::sandboxed().allow_file(&app);
         config.static_check = static_check;
         let error = Engine::new(config).run_file(&entry).unwrap_err();
@@ -279,10 +257,6 @@ fn module_cache_cannot_bypass_a_package_policy_added_between_runs() {
     let statements = yanxu::parse_named(source, root.join("主.yx").display().to_string()).unwrap();
     let chunk = bytecode::compile(&statements).unwrap();
 
-    let mut interpreter = Interpreter::silent();
-    interpreter
-        .execute_in_directory(&statements, &root)
-        .unwrap();
     let mut vm = Vm::silent();
     vm.execute_in_directory(&chunk, &root).unwrap();
 
@@ -292,11 +266,7 @@ fn module_cache_cannot_bypass_a_package_policy_added_between_runs() {
     );
     write(root.join("主.yx"), source);
 
-    let tree_error = interpreter
-        .execute_in_directory(&statements, &root)
-        .unwrap_err();
     let vm_error = vm.execute_in_directory(&chunk, &root).unwrap_err();
-    assert_eq!(tree_error.code, PACKAGE_MODULE_RESERVED_PATH_CODE);
     assert_eq!(vm_error.code, PACKAGE_MODULE_RESERVED_PATH_CODE);
     fs::remove_dir_all(root).unwrap();
 }
@@ -310,18 +280,10 @@ fn failed_module_reads_do_not_poison_later_loader_state() {
     let statements = yanxu::parse_named(source, root.join("主.yx").display().to_string()).unwrap();
     let chunk = bytecode::compile(&statements).unwrap();
 
-    let mut interpreter = Interpreter::silent();
-    interpreter
-        .execute_in_directory(&statements, &root)
-        .unwrap_err();
     let mut vm = Vm::silent();
     vm.execute_in_directory(&chunk, &root).unwrap_err();
 
     write(&module, "公 定 值：数 为 7；\n");
-    interpreter
-        .execute_in_directory(&statements, &root)
-        .unwrap();
-    assert_eq!(interpreter.take_output(), ["7"]);
     vm.execute_in_directory(&chunk, &root).unwrap();
     assert_eq!(vm.take_output(), ["7"]);
     fs::remove_dir_all(root).unwrap();
@@ -343,18 +305,16 @@ fn memory_source_limit_is_shared_by_parser_embedding_and_lsp() {
         "{lex_error}"
     );
 
-    for backend in [Backend::Tree, Backend::Bytecode] {
-        let error = Engine::new(EngineConfig::unrestricted(backend))
-            .run(&source)
-            .unwrap_err();
-        assert_eq!(error.kind, EngineErrorKind::Frontend);
-        assert!(
-            error
-                .message
-                .starts_with(&format!("[{PACKAGE_MODULE_SOURCE_LIMIT_CODE}]")),
-            "{error}"
-        );
-    }
+    let error = Engine::new(EngineConfig::unrestricted(Backend::Bytecode))
+        .run(&source)
+        .unwrap_err();
+    assert_eq!(error.kind, EngineErrorKind::Frontend);
+    assert!(
+        error
+            .message
+            .starts_with(&format!("[{PACKAGE_MODULE_SOURCE_LIMIT_CODE}]")),
+        "{error}"
+    );
 
     let root = temporary_root("memory-limit-lsp");
     let uri = url::Url::from_file_path(root.join("巨大.yx"))
@@ -388,12 +348,6 @@ fn disk_source_limit_is_shared_by_every_module_consumer() {
         "{type_errors:#?}"
     );
 
-    let mut interpreter = Interpreter::silent();
-    let tree_error = interpreter
-        .execute_in_directory(&statements, &root)
-        .unwrap_err();
-    assert_eq!(tree_error.code, PACKAGE_MODULE_SOURCE_LIMIT_CODE);
-
     let chunk = bytecode::compile(&statements).unwrap();
     let mut vm = Vm::silent();
     let vm_error = vm.execute_in_directory(&chunk, &root).unwrap_err();
@@ -407,16 +361,14 @@ fn disk_source_limit_is_shared_by_every_module_consumer() {
         run_error.contains(PACKAGE_MODULE_SOURCE_LIMIT_CODE),
         "{run_error}"
     );
-    for backend in [Backend::Tree, Backend::Bytecode] {
-        let error = Engine::new(EngineConfig::unrestricted(backend))
-            .run_file(&oversized)
-            .unwrap_err();
-        assert_eq!(error.kind, EngineErrorKind::Io);
-        assert!(
-            error.message.contains(PACKAGE_MODULE_SOURCE_LIMIT_CODE),
-            "{error}"
-        );
-    }
+    let error = Engine::new(EngineConfig::unrestricted(Backend::Bytecode))
+        .run_file(&oversized)
+        .unwrap_err();
+    assert_eq!(error.kind, EngineErrorKind::Io);
+    assert!(
+        error.message.contains(PACKAGE_MODULE_SOURCE_LIMIT_CODE),
+        "{error}"
+    );
 
     let runtime = env!("CARGO_BIN_EXE_yanxu");
     for arguments in [

@@ -1,16 +1,10 @@
 //! 言序原生扩展 ABI v2。
 //!
-//! v2 与 v1 使用不同入口符号。参数在调用期间借用，返回值由模块的
+//! v2 为言序 2.0 唯一原生扩展 ABI。参数在调用期间借用，返回值由模块的
 //! `free_value` 递归释放；异步投递会在返回前深拷贝为 [`HostValue`]。任何 v2
-//! 动态库都必须通过顶层应用的`原生扩展`权限门禁。
+//! 动态库都必须通过顶层应用的`原生扩展`权限门禁与安全隔离暂存校验。
 
 use crate::host_events::{HostValue, HostValueLimits};
-use crate::native_abi::{NativeError, native_error};
-#[cfg(not(target_family = "wasm"))]
-use crate::native_abi::{
-    StagedLibrary, absolute_native_artifact_path, load_dynamic_library_safely,
-    open_native_artifact, stage_verified_library,
-};
 use crate::package::{NATIVE_ARTIFACT_MAX_BYTES, NativeArtifact, ResolvedPackageFile};
 use crate::permissions::PermissionSet;
 #[cfg(not(target_family = "wasm"))]
@@ -22,10 +16,312 @@ use sha2::{Digest, Sha256};
 #[cfg(not(target_family = "wasm"))]
 use std::collections::BTreeMap;
 use std::ffi::c_void;
+use std::fmt;
+#[cfg(not(target_family = "wasm"))]
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
+#[cfg(not(target_family = "wasm"))]
+use std::path::PathBuf;
 use std::ptr;
 #[cfg(not(target_family = "wasm"))]
 use std::rc::Rc;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeError {
+    pub code: String,
+    pub message: String,
+}
+
+impl fmt::Display for NativeError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "原生扩展有误：[{}] {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for NativeError {}
+
+pub(crate) fn native_error(code: impl Into<String>, message: impl Into<String>) -> NativeError {
+    NativeError {
+        code: code.into(),
+        message: message.into(),
+    }
+}
+
+/// Opens an already verified library with a dependency search policy that does
+/// not consult the process current directory, application directory, or user
+/// DLL directories on Windows. Only the private content-addressed directory and
+/// System32 remain available for dependencies declared by the verified image.
+#[cfg(all(not(target_family = "wasm"), target_os = "windows"))]
+pub(crate) unsafe fn load_dynamic_library_safely(
+    path: &Path,
+) -> Result<libloading::Library, libloading::Error> {
+    use libloading::os::windows::{LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32};
+    let flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32;
+    // SAFETY: The caller owns the verified path and accepts module initialization.
+    unsafe { libloading::os::windows::Library::load_with_flags(path, flags) }
+        .map(libloading::Library::from)
+}
+
+#[cfg(all(not(target_family = "wasm"), not(target_os = "windows")))]
+pub(crate) unsafe fn load_dynamic_library_safely(
+    path: &Path,
+) -> Result<libloading::Library, libloading::Error> {
+    use libloading::os::unix::{Library, RTLD_LOCAL, RTLD_NOW};
+
+    // SAFETY: The caller owns the verified path and accepts module initialization. Eager
+    // resolution prevents a later call from discovering a dependency that escaped validation.
+    unsafe { Library::open(Some(path), RTLD_NOW | RTLD_LOCAL) }.map(libloading::Library::from)
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub(crate) struct StagedLibrary {
+    pub(crate) root: PathBuf,
+    pub(crate) path: PathBuf,
+    file: Option<std::fs::File>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl Drop for StagedLibrary {
+    fn drop(&mut self) {
+        drop(self.file.take());
+        make_staged_tree_writable(&self.root);
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn stage_verified_library(
+    bytes: &[u8],
+    checksum: &str,
+) -> Result<StagedLibrary, NativeError> {
+    let mut nonce = [0_u8; 16];
+    getrandom::getrandom(&mut nonce)
+        .map_err(|error| native_error("NATIVE_IO", format!("不能创建安全随机暂存名：{error}")))?;
+    let nonce = nonce
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let root = std::env::temp_dir().join(format!("yanxu-native-v2-{}-{nonce}", std::process::id()));
+    create_private_staging_directory(&root)
+        .map_err(|error| native_error("NATIVE_IO", format!("不能创建原生暂存目录：{error}")))?;
+    let content_directory = root.join(checksum);
+    let path = content_directory.join(format!("extension{}", std::env::consts::DLL_SUFFIX));
+    let mut staged = StagedLibrary {
+        root,
+        path,
+        file: None,
+    };
+    let result = (|| {
+        create_private_staging_directory(&content_directory)
+            .map_err(|error| native_error("NATIVE_IO", format!("不能创建内容寻址目录：{error}")))?;
+        let mut output = create_private_staging_file(&staged.path)
+            .map_err(|error| native_error("NATIVE_IO", format!("不能暂存原生制品：{error}")))?;
+        output
+            .write_all(bytes)
+            .and_then(|_| output.sync_all())
+            .map_err(|error| native_error("NATIVE_IO", format!("不能写入原生暂存制品：{error}")))?;
+        let mut held = hold_staged_file(output)?;
+        let metadata = held
+            .metadata()
+            .map_err(|error| native_error("NATIVE_IO", format!("不能检查原生暂存制品：{error}")))?;
+        if !metadata.is_file() || metadata.len() != bytes.len() as u64 {
+            return Err(native_error(
+                "NATIVE_IO",
+                "原生暂存制品不是预期大小的普通文件",
+            ));
+        }
+        let mut staged_bytes = Vec::with_capacity(bytes.len());
+        held.read_to_end(&mut staged_bytes)
+            .map_err(|error| native_error("NATIVE_IO", format!("不能复核原生暂存制品：{error}")))?;
+        let staged_checksum = format!("{:x}", Sha256::digest(staged_bytes));
+        if staged_checksum != checksum {
+            return Err(native_error(
+                "NATIVE_CHECKSUM",
+                format!("原生暂存制品摘要改变：预期 {checksum}，实际 {staged_checksum}"),
+            ));
+        }
+        held.seek(SeekFrom::Start(0))
+            .map_err(|error| native_error("NATIVE_IO", format!("不能复位原生暂存制品：{error}")))?;
+        staged.file = Some(held);
+        set_staged_read_only(&content_directory, true)?;
+        set_staged_read_only(&staged.root, true)?;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => Ok(staged),
+        Err(error) => {
+            drop(staged);
+            Err(error)
+        }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn create_private_staging_directory(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        builder.create(path)
+    }
+    #[cfg(not(unix))]
+    std::fs::DirBuilder::new().create(path)
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn create_private_staging_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn set_open_staged_file_read_only(file: &std::fs::File) -> Result<(), NativeError> {
+    let mut permissions = file
+        .metadata()
+        .map_err(|error| native_error("NATIVE_IO", error.to_string()))?
+        .permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        permissions.set_mode(0o400);
+    }
+    #[cfg(not(unix))]
+    permissions.set_readonly(true);
+    file.set_permissions(permissions)
+        .map_err(|error| native_error("NATIVE_IO", format!("不能锁定原生暂存制品：{error}")))
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn hold_staged_file(file: std::fs::File) -> Result<std::fs::File, NativeError> {
+    set_open_staged_file_read_only(&file)?;
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+        let intermediate = reopen_staged_file(&file, FILE_SHARE_READ | FILE_SHARE_WRITE)?;
+        drop(file);
+        let mut held = reopen_staged_file(&intermediate, FILE_SHARE_READ)?;
+        drop(intermediate);
+        held.seek(SeekFrom::Start(0))
+            .map_err(|error| native_error("NATIVE_IO", format!("不能复位原生暂存制品：{error}")))?;
+        Ok(held)
+    }
+    #[cfg(not(windows))]
+    {
+        let mut file = file;
+        file.seek(SeekFrom::Start(0))
+            .map_err(|error| native_error("NATIVE_IO", format!("不能复位原生暂存制品：{error}")))?;
+        Ok(file)
+    }
+}
+
+#[cfg(windows)]
+fn reopen_staged_file(file: &std::fs::File, share_mode: u32) -> Result<std::fs::File, NativeError> {
+    use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _};
+    use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ, ReOpenFile};
+
+    // SAFETY: `file` owns a live Windows file handle. A successful result is a new owned handle.
+    let handle = unsafe {
+        ReOpenFile(
+            file.as_raw_handle() as HANDLE,
+            FILE_GENERIC_READ,
+            share_mode,
+            0,
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(native_error(
+            "NATIVE_IO",
+            format!(
+                "不能重新打开原生暂存制品：{}",
+                std::io::Error::last_os_error()
+            ),
+        ));
+    }
+    // SAFETY: ReOpenFile returned a distinct live handle whose ownership transfers to File.
+    Ok(unsafe { std::fs::File::from_raw_handle(handle) })
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn absolute_native_artifact_path(path: &Path) -> Result<PathBuf, NativeError> {
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
+    std::env::current_dir()
+        .map(|current| current.join(path))
+        .map_err(|error| native_error("NATIVE_IO", format!("不能定位当前目录：{error}")))
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn open_native_artifact(
+    path: &Path,
+) -> Result<crate::package::ResolvedPackageFile, NativeError> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut roots = crate::package::TrustedPackageRoots::new();
+    roots
+        .insert(parent)
+        .map_err(|error| native_error("NATIVE_IO", format!("不能建立原生制品目录句柄：{error}")))?;
+    roots
+        .resolve_existing_file(path, crate::package::PackagePathPurpose::ManifestReference)
+        .map_err(|error| native_error("NATIVE_IO", format!("不能安全打开原生制品：{error}")))?
+        .ok_or_else(|| native_error("NATIVE_IO", "原生制品不属于已打开的父目录"))
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn set_staged_read_only(
+    path: &Path,
+    #[cfg_attr(not(unix), allow(unused_variables))] directory: bool,
+) -> Result<(), NativeError> {
+    let mut permissions = std::fs::metadata(path)
+        .map_err(|error| native_error("NATIVE_IO", error.to_string()))?
+        .permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        permissions.set_mode(if directory { 0o500 } else { 0o400 });
+    }
+    #[cfg(not(unix))]
+    permissions.set_readonly(true);
+    std::fs::set_permissions(path, permissions)
+        .map_err(|error| native_error("NATIVE_IO", format!("不能锁定原生暂存制品：{error}")))
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn make_staged_tree_writable(path: &Path) {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    let mut permissions = metadata.permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        permissions.set_mode(if metadata.is_dir() { 0o700 } else { 0o600 });
+    }
+    #[cfg(not(unix))]
+    {
+        // Windows 没有 PermissionsExt；清除只读属性是删除已卸载 DLL 暂存树的
+        // 唯一标准库接口，不会在 Unix 上扩大写权限。
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+    }
+    let _ = std::fs::set_permissions(path, permissions);
+    if let Ok(entries) = std::fs::read_dir(path) {
+        for entry in entries.flatten() {
+            make_staged_tree_writable(&entry.path());
+        }
+    }
+}
 
 pub const NATIVE_ABI_VERSION_V2: u32 = 2;
 pub const NATIVE_V2_OK: i32 = 0;

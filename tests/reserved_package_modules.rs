@@ -4,7 +4,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use yanxu::bytecode;
 use yanxu::embed::{Backend, Engine, EngineConfig, EngineError, EngineErrorKind};
-use yanxu::interpreter::Interpreter;
 use yanxu::package::{
     self, PACKAGE_MODULE_OUTSIDE_ROOT_CODE, PACKAGE_MODULE_RESERVED_PATH_CODE,
     PACKAGE_PATH_NON_PORTABLE_CODE,
@@ -83,13 +82,6 @@ fn reserved_dependency_module_is_rejected_consistently_after_graph_cache_hit() {
         "{type_errors:#?}"
     );
 
-    let mut interpreter = Interpreter::silent();
-    let tree_error = interpreter
-        .execute_in_directory(&statements, entry.parent().unwrap())
-        .unwrap_err();
-    assert_eq!(tree_error.code, PACKAGE_MODULE_RESERVED_PATH_CODE);
-    assert!(!tree_error.message.contains("[RUN000]"));
-
     let chunk = bytecode::compile(&statements).unwrap();
     let mut vm = Vm::silent();
     let vm_error = vm
@@ -136,12 +128,6 @@ fn verified_dependency_nested_under_vendor_uses_the_deepest_package_root() {
         yanxu::parse_named(&source, app.join("src/主.yx").display().to_string()).unwrap();
     yanxu::type_checker::check_in_directory(&statements, &directory).unwrap();
 
-    let mut interpreter = Interpreter::silent();
-    interpreter
-        .execute_in_directory(&statements, &directory)
-        .unwrap();
-    assert_eq!(interpreter.take_output(), ["42"]);
-
     let chunk = bytecode::compile(&statements).unwrap();
     let mut vm = Vm::silent();
     vm.execute_in_directory(&chunk, &directory).unwrap();
@@ -166,10 +152,6 @@ fn module_cache_cannot_bypass_a_later_package_policy() {
     let statements = yanxu::parse_named(source, root.join("主.yx").display().to_string()).unwrap();
     let chunk = bytecode::compile(&statements).unwrap();
 
-    let mut interpreter = Interpreter::silent();
-    interpreter
-        .execute_in_directory(&statements, &root)
-        .unwrap();
     let mut vm = Vm::silent();
     vm.execute_in_directory(&chunk, &root).unwrap();
 
@@ -179,17 +161,14 @@ fn module_cache_cannot_bypass_a_later_package_policy() {
     );
     write(root.join("主.yx"), source);
 
-    let tree_error = interpreter
-        .execute_in_directory(&statements, &root)
-        .unwrap_err()
-        .to_string();
     let vm_error = vm
         .execute_in_directory(&chunk, &root)
         .unwrap_err()
         .to_string();
-    for error in [tree_error, vm_error] {
-        assert!(error.contains(PACKAGE_MODULE_RESERVED_PATH_CODE), "{error}");
-    }
+    assert!(
+        vm_error.contains(PACKAGE_MODULE_RESERVED_PATH_CODE),
+        "{vm_error}"
+    );
 
     fs::remove_dir_all(root).unwrap();
 }
@@ -200,9 +179,10 @@ fn mixed_case_reserved_alias_is_rejected_before_module_read() {
     let source = fs::read_to_string(app.join("src/主.yx")).unwrap();
     let statements =
         yanxu::parse_named(&source, app.join("src/主.yx").display().to_string()).unwrap();
-    let mut interpreter = Interpreter::silent();
-    let error = interpreter
-        .execute_in_directory(&statements, &app.join("src"))
+    let chunk = bytecode::compile(&statements).unwrap();
+    let mut vm = Vm::silent();
+    let error = vm
+        .execute_in_directory(&chunk, &app.join("src"))
         .unwrap_err()
         .to_string();
     assert!(error.contains(PACKAGE_PATH_NON_PORTABLE_CODE), "{error}");
@@ -245,14 +225,6 @@ fn ordinary_import_cannot_read_a_vendor_dependency_private_module() {
             .any(|error| error.code() == PACKAGE_MODULE_OUTSIDE_ROOT_CODE),
         "{type_errors:#?}"
     );
-    let mut interpreter = Interpreter::silent();
-    assert_eq!(
-        interpreter
-            .execute_in_directory(&statements, entry.parent().unwrap())
-            .unwrap_err()
-            .code,
-        PACKAGE_MODULE_OUTSIDE_ROOT_CODE
-    );
     let chunk = bytecode::compile(&statements).unwrap();
     let mut vm = Vm::silent();
     assert_eq!(
@@ -280,7 +252,7 @@ fn nonexistent_reserved_paths_are_rejected_before_io_and_lsp_syntax_errors() {
     assert!(error.contains(PACKAGE_MODULE_RESERVED_PATH_CODE), "{error}");
     assert!(!error.contains("No such file"), "{error}");
 
-    let mut config = EngineConfig::sandboxed(Backend::Tree);
+    let mut config = EngineConfig::sandboxed(Backend::Bytecode);
     config.permissions = package::PermissionSet::sandboxed().allow_file(&root);
     let mut engine = Engine::new(config);
     let error = engine.run_file(&missing).unwrap_err();
@@ -418,10 +390,6 @@ fn virtual_nonexistent_base_directories_remain_valid_without_imports() {
     let root = temporary_root("virtual-directory");
     let missing = root.join("尚未创建");
     let statements = yanxu::parse("言 1；").unwrap();
-    let mut interpreter = Interpreter::silent();
-    interpreter
-        .execute_in_directory(&statements, &missing)
-        .unwrap();
     let chunk = bytecode::compile(&statements).unwrap();
     let mut vm = Vm::silent();
     vm.execute_in_directory(&chunk, &missing).unwrap();

@@ -5,7 +5,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use yanxu::bytecode;
 use yanxu::docgen;
 use yanxu::formatter;
-use yanxu::interpreter::Interpreter;
 use yanxu::resolver;
 use yanxu::type_checker;
 use yanxu::vm::Vm;
@@ -37,16 +36,17 @@ fn run_tree_and_vm(entry: &Path) -> (Vec<String>, Vec<String>) {
     let statements = yanxu::parse_named(&source, entry.display().to_string()).unwrap();
     let directory = entry.parent().unwrap();
 
-    let mut interpreter = Interpreter::silent();
-    interpreter
-        .execute_in_directory(&statements, directory)
-        .unwrap();
-
     let chunk = bytecode::compile(&statements).unwrap();
     let mut vm = Vm::silent();
     vm.execute_in_directory(&chunk, directory).unwrap();
+    let direct = vm.take_output();
 
-    (interpreter.take_output(), vm.take_output())
+    let bytes = bytecode::serialize(&chunk).unwrap();
+    let reloaded = bytecode::deserialize(&bytes).unwrap();
+    let mut rt_vm = Vm::silent();
+    rt_vm.execute_in_directory(&reloaded, directory).unwrap();
+
+    (direct, rt_vm.take_output())
 }
 
 #[test]
@@ -344,7 +344,7 @@ fn rejects_private_member_imports_and_bad_constructor_or_override_signatures() {
 "#,
     );
 
-    // 1. Importing non-public member fails across type checker, tree interpreter, and VM.
+    // 1. Importing non-public member fails across type checker and VM.
     let bad_private = write_file(
         &root,
         "私导.yx",
@@ -353,13 +353,6 @@ fn rejects_private_member_imports_and_bad_constructor_or_override_signatures() {
     let priv_src = fs::read_to_string(&bad_private).unwrap();
     let priv_stmts = yanxu::parse_named(&priv_src, bad_private.display().to_string()).unwrap();
     assert!(type_checker::check_in_directory(&priv_stmts, &root).is_err());
-
-    let mut interpreter = Interpreter::silent();
-    assert!(
-        interpreter
-            .execute_in_directory(&priv_stmts, &root)
-            .is_err()
-    );
 
     let chunk = bytecode::compile(&priv_stmts).unwrap();
     let mut vm = Vm::silent();

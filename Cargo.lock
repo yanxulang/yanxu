@@ -1349,7 +1349,7 @@ dependencies = [
 
 [[package]]
 name = "yanxu"
-version = "1.5.0"
+version = "2.0.0-alpha.1"
 dependencies = [
  "base64",
  "editpe",
@@ -1381,15 +1381,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "yanxu-native-example"
-version = "0.1.0"
-dependencies = [
- "serde_json",
-]
-
-[[package]]
 name = "yanxu-native-sdk"
-version = "1.5.0"
+version = "2.0.0-alpha.1"
 
 [[package]]
 name = "yanxu-native-v2-example"
@@ -1397,7 +1390,7 @@ version = "0.1.0"
 
 [[package]]
 name = "yanxu-package"
-version = "1.5.0"
+version = "2.0.0-alpha.1"
 dependencies = [
  "cap-fs-ext",
  "cap-std",

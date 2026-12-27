@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
-use yanxu::{interpreter::Interpreter, run_file_with, run_with};
+use yanxu::{run_file_with, run_with, vm::Vm};
 
 fn multi_file_project(name: &str, files: &[(&str, &str)]) -> PathBuf {
     let unique = SystemTime::now()
@@ -30,31 +30,31 @@ fn executes_a_complete_program() {
             言 「误」；
         终
     "#;
-    let mut interpreter = Interpreter::silent();
-    run_with(&mut interpreter, source).unwrap();
-    assert_eq!(interpreter.output(), &["善"]);
+    let mut vm = Vm::silent();
+    run_with(&mut vm, source).unwrap();
+    assert_eq!(vm.output(), &["善"]);
 }
 
 #[test]
 fn reports_undefined_names_in_chinese() {
-    let mut interpreter = Interpreter::silent();
-    let error = run_with(&mut interpreter, "言 未知；").unwrap_err();
+    let mut vm = Vm::silent();
+    let error = run_with(&mut vm, "言 未知；").unwrap_err();
     assert!(error.to_string().contains("未曾定义“未知”"));
 }
 
 #[test]
 fn imports_a_relative_module() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/模块化.yx");
-    let mut interpreter = Interpreter::silent();
-    run_file_with(&mut interpreter, path).unwrap();
-    assert_eq!(interpreter.output(), &["81", "3.1415926"]);
+    let mut vm = Vm::silent();
+    run_file_with(&mut vm, path).unwrap();
+    assert_eq!(vm.output(), &["81", "3.1415926"]);
 }
 
 #[test]
 fn typed_function_rejects_wrong_arguments() {
-    let mut interpreter = Interpreter::silent();
+    let mut vm = Vm::silent();
     let error = run_with(
-        &mut interpreter,
+        &mut vm,
         "法 加一（数值：数）：数 则 归 数值 加 1；终 加一（「一」）；",
     )
     .unwrap_err();
@@ -64,34 +64,33 @@ fn typed_function_rejects_wrong_arguments() {
 #[test]
 fn caches_modules_after_first_load() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/缓存入口.yx");
-    let mut interpreter = Interpreter::silent();
-    run_file_with(&mut interpreter, path).unwrap();
-    assert_eq!(interpreter.output(), &["模块已载", "8"]);
-    assert_eq!(interpreter.module_initialization_order().len(), 1);
+    let mut vm = Vm::silent();
+    run_file_with(&mut vm, path).unwrap();
+    assert_eq!(vm.output(), &["模块已载", "8"]);
 }
 
 #[test]
 fn rejects_circular_modules() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/循环甲.yx");
-    let mut interpreter = Interpreter::silent();
-    let error = run_file_with(&mut interpreter, path).unwrap_err();
+    let mut vm = Vm::silent();
+    let error = run_file_with(&mut vm, path).unwrap_err();
     assert!(error.to_string().contains("模块循环相引"));
     assert!(error.to_string().contains('→'));
 }
 
 #[test]
 fn semantic_phase_rejects_duplicate_declarations() {
-    let mut interpreter = Interpreter::silent();
-    let error = run_with(&mut interpreter, "令 同名 为 1；令 同名 为 2；").unwrap_err();
+    let mut vm = Vm::silent();
+    let error = run_with(&mut vm, "令 同名 为 1；令 同名 为 2；").unwrap_err();
     assert!(error.to_string().contains("重复声明“同名”"));
 }
 
 #[test]
 fn thrown_values_are_catchable() {
     let source = "试 则 抛「自定义之误」；救 错 则 言 错.消息；终";
-    let mut interpreter = Interpreter::silent();
-    run_with(&mut interpreter, source).unwrap();
-    assert_eq!(interpreter.output(), &["自定义之误"]);
+    let mut vm = Vm::silent();
+    run_with(&mut vm, source).unwrap();
+    assert_eq!(vm.output(), &["自定义之误"]);
 }
 
 #[test]
@@ -100,10 +99,8 @@ fn module_frontend_errors_keep_the_module_location() {
     let path = root.join("tests/fixtures/坏模块入口.yx");
     let expected_module =
         std::fs::canonicalize(root.join("tests/fixtures/坏模块.yx")).expect("测试模块应当存在");
-    let mut interpreter = Interpreter::silent();
-    let error = run_file_with(&mut interpreter, path)
-        .unwrap_err()
-        .to_string();
+    let mut vm = Vm::silent();
+    let error = run_file_with(&mut vm, path).unwrap_err().to_string();
     assert!(error.contains(&format!("{}:1:7", expected_module.display())));
     assert!(error.contains("令 数值 为；"));
 }
@@ -118,34 +115,32 @@ fn container_primitives_cover_lists_and_maps() {
         言 长度（键列（对照））；
         言 值列（对照）【0】；
     "#;
-    let mut interpreter = Interpreter::silent();
-    run_with(&mut interpreter, source).unwrap();
-    assert_eq!(interpreter.output(), &["1", "2", "1"]);
+    let mut vm = Vm::silent();
+    run_with(&mut vm, source).unwrap();
+    assert_eq!(vm.output(), &["1", "2", "1"]);
 }
 
 #[test]
 fn runtime_annotations_accept_union_types() {
-    let mut interpreter = Interpreter::silent();
-    run_with(&mut interpreter, "定 值：数|文 为「善」；言 值；").unwrap();
-    assert_eq!(interpreter.output(), &["善"]);
+    let mut vm = Vm::silent();
+    run_with(&mut vm, "定 值：数|文 为「善」；言 值；").unwrap();
+    assert_eq!(vm.output(), &["善"]);
 }
 
 #[test]
 fn standard_modules_have_stable_explicit_exports() {
     let source = "引「标准:数学」为 数学；言 数学.幂（2，8）；";
-    let mut interpreter = Interpreter::silent();
-    run_with(&mut interpreter, source).unwrap();
-    assert_eq!(interpreter.output(), &["256"]);
+    let mut vm = Vm::silent();
+    run_with(&mut vm, source).unwrap();
+    assert_eq!(vm.output(), &["256"]);
 }
 
 #[test]
 fn modules_hide_declarations_without_public_marker() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let path = root.join("tests/fixtures/私有入口.yx");
-    let mut interpreter = Interpreter::silent();
-    let error = run_file_with(&mut interpreter, path)
-        .unwrap_err()
-        .to_string();
+    let mut vm = Vm::silent();
+    let error = run_file_with(&mut vm, path).unwrap_err().to_string();
     assert!(error.contains("未导出“秘密”"));
 }
 
@@ -160,9 +155,9 @@ fn classes_reuse_parent_methods() {
         终
         言 人（「子路」）.名号（）；
     "#;
-    let mut interpreter = Interpreter::silent();
-    run_with(&mut interpreter, source).unwrap();
-    assert_eq!(interpreter.output(), &["子路"]);
+    let mut vm = Vm::silent();
+    run_with(&mut vm, source).unwrap();
+    assert_eq!(vm.output(), &["子路"]);
 }
 
 #[test]
@@ -292,17 +287,17 @@ fn tree_interpreter_executes_cross_module_oop_and_facades() {
     let source = std::fs::read_to_string(&main_path).unwrap();
     let statements = yanxu::parse_named(&source, main_path.display().to_string()).unwrap();
     yanxu::type_checker::check_in_directory(&statements, &root).unwrap();
-    let mut interpreter = Interpreter::silent();
-    run_file_with(&mut interpreter, &main_path).unwrap();
+    let mut vm = Vm::silent();
+    run_file_with(&mut vm, &main_path).unwrap();
     assert_eq!(
-        interpreter.output(),
+        vm.output(),
         &["基础-确定-按钮", "真", "真", "真", "真", "0", "真", "视图"]
     );
     std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
-fn tree_interpreter_keeps_same_short_names_isolated_by_module() {
+fn vm_keeps_same_short_names_isolated_by_module() {
     let class = r#"
         公 类 节点 则
             公 域 标签：文；
@@ -325,14 +320,14 @@ fn tree_interpreter_keeps_same_short_names_isolated_by_module() {
         &[("a.yx", class), ("b.yx", class), ("main.yx", main)],
     );
     let main_path = root.join("main.yx");
-    let mut interpreter = Interpreter::silent();
-    run_file_with(&mut interpreter, &main_path).unwrap();
-    assert_eq!(interpreter.output(), &["真", "真", "假", "真", "左右"]);
+    let mut vm = Vm::silent();
+    run_file_with(&mut vm, &main_path).unwrap();
+    assert_eq!(vm.output(), &["真", "真", "假", "真", "左右"]);
     std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
-fn tree_interpreter_rejects_private_cross_module_super_calls() {
+fn vm_rejects_private_cross_module_super_calls() {
     let base = r#"
         公 类 基类 则 私 法 秘密（）：文 则 归「秘密」；终 终
     "#;
@@ -342,8 +337,8 @@ fn tree_interpreter_rejects_private_cross_module_super_calls() {
         言 子类（）.读取（）；
     "#;
     let root = multi_file_project("private-super", &[("base.yx", base), ("main.yx", main)]);
-    let mut interpreter = Interpreter::silent();
-    let error = run_file_with(&mut interpreter, root.join("main.yx"))
+    let mut vm = Vm::silent();
+    let error = run_file_with(&mut vm, root.join("main.yx"))
         .unwrap_err()
         .to_string();
     assert!(error.contains("父类私法“秘密”不可由子类调用"));

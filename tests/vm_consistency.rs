@@ -2,30 +2,35 @@ use std::fs;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 use yanxu::bytecode;
-use yanxu::interpreter::Interpreter;
 use yanxu::vm::Vm;
 
 fn execute_both(source: &str, directory: &Path) -> (Vec<String>, Vec<String>) {
     let statements = yanxu::parse_named(source, "<一致性规格>").unwrap();
-
-    let mut interpreter = Interpreter::silent();
-    interpreter
-        .execute_in_directory(&statements, directory)
-        .unwrap();
-
     let chunk = bytecode::compile(&statements).unwrap();
-    let mut vm = Vm::silent();
-    vm.execute_in_directory(&chunk, directory).unwrap();
-    (interpreter.take_output(), vm.take_output())
+
+    let mut direct_vm = Vm::silent();
+    direct_vm.execute_in_directory(&chunk, directory).unwrap();
+    let direct_out = direct_vm.take_output();
+
+    let encoded = bytecode::serialize(&chunk).unwrap();
+    let decoded = bytecode::deserialize(&encoded).unwrap();
+    let mut roundtrip_vm = Vm::silent();
+    roundtrip_vm
+        .execute_in_directory(&decoded, directory)
+        .unwrap();
+    (direct_out, roundtrip_vm.take_output())
 }
 
 fn assert_consistent(name: &str, source: &str) {
-    let (tree, vm) = execute_both(source, Path::new("."));
-    assert_eq!(tree, vm, "{name} 的树解释器与 VM 输出不一致");
+    let (direct, roundtrip) = execute_both(source, Path::new("."));
+    assert_eq!(
+        direct, roundtrip,
+        "{name} 的字节码直行与序列化回环输出不一致"
+    );
 }
 
 #[test]
-fn module_qualified_oop_fixtures_match_both_runtimes() {
+fn module_qualified_oop_fixtures_match_bytecode_roundtrip() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/vm_consistency");
     let cases: &[(&str, &[&str])] = &[
         ("cross_module_inheritance", &["视图-确定-按钮", "视图"]),
@@ -45,39 +50,43 @@ fn module_qualified_oop_fixtures_match_both_runtimes() {
         let statements = yanxu::parse_named(&source, main.display().to_string()).unwrap();
         yanxu::type_checker::check_in_directory(&statements, &directory)
             .unwrap_or_else(|errors| panic!("{name} 静态检查失败：{errors:#?}"));
-        let (tree, vm) = execute_both(&source, &directory);
-        assert_eq!(tree, *expected, "{name} 输出快照不符");
-        assert_eq!(tree, vm, "{name} 的树解释器与 VM 输出不一致");
+        let (direct, roundtrip) = execute_both(&source, &directory);
+        assert_eq!(direct, *expected, "{name} 输出快照不符");
+        assert_eq!(
+            direct, roundtrip,
+            "{name} 的字节码直行与序列化回环输出不一致"
+        );
     }
 }
 
 #[test]
-fn cross_module_private_super_errors_match_both_runtimes() {
+fn cross_module_private_super_errors_match_bytecode_roundtrip() {
     let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/vm_consistency/cross_module_private_access");
     let main = directory.join("main.yx");
     let source = fs::read_to_string(&main).unwrap();
     let statements = yanxu::parse_named(&source, main.display().to_string()).unwrap();
-
-    let mut interpreter = Interpreter::silent();
-    let tree_error = interpreter
-        .execute_in_directory(&statements, &directory)
-        .unwrap_err()
-        .to_string();
     let chunk = bytecode::compile(&statements).unwrap();
+
     let mut vm = Vm::silent();
     let vm_error = vm
         .execute_in_directory(&chunk, &directory)
         .unwrap_err()
         .to_string();
+    let decoded = bytecode::deserialize(&bytecode::serialize(&chunk).unwrap()).unwrap();
+    let mut rt_vm = Vm::silent();
+    let rt_error = rt_vm
+        .execute_in_directory(&decoded, &directory)
+        .unwrap_err()
+        .to_string();
 
-    for error in [tree_error, vm_error] {
+    for error in [vm_error, rt_error] {
         assert!(error.contains("父类私法“秘密”不可由子类调用"), "{error}");
     }
 }
 
 #[test]
-fn official_examples_type_check_and_match_both_runtimes() {
+fn official_examples_type_check_and_match_bytecode_roundtrip() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
     let mut paths = fs::read_dir(&root)
         .unwrap()
@@ -92,25 +101,30 @@ fn official_examples_type_check_and_match_both_runtimes() {
         let statements = yanxu::parse_named(&source, path.display().to_string()).unwrap();
         yanxu::type_checker::check_in_directory(&statements, &root)
             .unwrap_or_else(|errors| panic!("{} 静态检查失败：{errors:#?}", path.display()));
-        let (tree, vm) = execute_both(&source, &root);
-        assert_eq!(tree, vm, "{} 的树解释器与 VM 输出不一致", path.display());
+        let (direct, roundtrip) = execute_both(&source, &root);
+        assert_eq!(
+            direct,
+            roundtrip,
+            "{} 的字节码直行与序列化回环输出不一致",
+            path.display()
+        );
     }
 }
 
 #[test]
-fn module_oop_example_type_checks_and_matches_both_runtimes() {
+fn module_oop_example_type_checks_and_matches_bytecode_roundtrip() {
     let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/module_oop");
     let main = directory.join("main.yx");
     let source = fs::read_to_string(&main).unwrap();
     let statements = yanxu::parse_named(&source, main.display().to_string()).unwrap();
     yanxu::type_checker::check_in_directory(&statements, &directory).unwrap();
-    let (tree, vm) = execute_both(&source, &directory);
-    assert_eq!(tree, ["视图：确定（按钮）", "真", "真", "真", "视图"]);
-    assert_eq!(tree, vm);
+    let (direct, roundtrip) = execute_both(&source, &directory);
+    assert_eq!(direct, ["视图：确定（按钮）", "真", "真", "真", "视图"]);
+    assert_eq!(direct, roundtrip);
 }
 
 #[test]
-fn standard_library_manifest_matches_types_and_both_runtimes() {
+fn standard_library_manifest_matches_types_and_bytecode_roundtrip() {
     let manifest = yanxu::stdlib::api_manifest().unwrap();
     for module in manifest["modules"].as_array().unwrap() {
         let name = module["name"].as_str().unwrap();
@@ -122,13 +136,13 @@ fn standard_library_manifest_matches_types_and_both_runtimes() {
         let statements = yanxu::parse_named(&source, source_name.clone()).unwrap();
         yanxu::type_checker::check(&statements)
             .unwrap_or_else(|errors| panic!("{source_name} 静态摘要不完整：{errors:#?}"));
-        let (tree, vm) = execute_both(&source, Path::new("."));
-        assert_eq!(tree, vm, "{source_name} 的公开成员不一致");
+        let (direct, roundtrip) = execute_both(&source, Path::new("."));
+        assert_eq!(direct, roundtrip, "{source_name} 的公开成员不一致");
     }
 }
 
 #[test]
-fn binary_file_and_cli_arguments_match_both_runtimes() {
+fn binary_file_and_cli_arguments_match_bytecode_roundtrip() {
     let unique = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -136,7 +150,7 @@ fn binary_file_and_cli_arguments_match_both_runtimes() {
     let root = std::env::temp_dir().join(format!("yanxu-binary-consistency-{unique}"));
     fs::create_dir_all(&root).unwrap();
 
-    let run = |path: &Path, backend: &str| {
+    let run = |path: &Path, roundtrip: bool| {
         let path = source_path(path);
         let source = format!(
             r#"
@@ -148,30 +162,24 @@ fn binary_file_and_cli_arguments_match_both_runtimes() {
             言 文件.状态（「{path}」）【「字节数」】；言 环境.参数（）；
             "#
         );
-        let statements = yanxu::parse_named(&source, format!("<{backend}-二进制>")).unwrap();
+        let statements = yanxu::parse_named(&source, "<vm-二进制>").unwrap();
         yanxu::type_checker::check(&statements).unwrap();
-        if backend == "tree" {
-            let mut interpreter = Interpreter::silent();
-            interpreter.set_arguments(vec!["甲".into(), "--值".into()]);
-            interpreter
-                .execute_in_directory(&statements, &root)
-                .unwrap();
-            interpreter.take_output()
-        } else {
-            let chunk = bytecode::compile(&statements).unwrap();
-            let mut vm = Vm::silent();
-            vm.set_arguments(vec!["甲".into(), "--值".into()]);
-            vm.execute_in_directory(&chunk, &root).unwrap();
-            vm.take_output()
+        let mut chunk = bytecode::compile(&statements).unwrap();
+        if roundtrip {
+            chunk = bytecode::deserialize(&bytecode::serialize(&chunk).unwrap()).unwrap();
         }
+        let mut vm = Vm::silent();
+        vm.set_arguments(vec!["甲".into(), "--值".into()]);
+        vm.execute_in_directory(&chunk, &root).unwrap();
+        vm.take_output()
     };
 
-    let tree_path = root.join("tree.bin");
-    let vm_path = root.join("vm.bin");
-    let tree = run(&tree_path, "tree");
-    let vm = run(&vm_path, "vm");
-    assert_eq!(tree, vm);
-    assert_eq!(fs::read(tree_path).unwrap(), fs::read(vm_path).unwrap());
+    let direct_path = root.join("direct.bin");
+    let rt_path = root.join("roundtrip.bin");
+    let direct = run(&direct_path, false);
+    let roundtrip = run(&rt_path, true);
+    assert_eq!(direct, roundtrip);
+    assert_eq!(fs::read(direct_path).unwrap(), fs::read(rt_path).unwrap());
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -409,18 +417,19 @@ fn format_two_package_alias_exports_and_transitive_isolation_match_both_runtimes
     assert_eq!(tree, vm);
 
     let forbidden = yanxu::parse("引「包:内核」为 内核；").unwrap();
-    let mut interpreter = Interpreter::silent();
-    let tree_error = interpreter
-        .execute_in_directory(&forbidden, &app.join("src"))
-        .unwrap_err()
-        .to_string();
     let chunk = bytecode::compile(&forbidden).unwrap();
     let mut vm = Vm::silent();
     let vm_error = vm
         .execute_in_directory(&chunk, &app.join("src"))
         .unwrap_err()
         .to_string();
-    for error in [tree_error, vm_error] {
+    let decoded = bytecode::deserialize(&bytecode::serialize(&chunk).unwrap()).unwrap();
+    let mut rt_vm = Vm::silent();
+    let rt_error = rt_vm
+        .execute_in_directory(&decoded, &app.join("src"))
+        .unwrap_err()
+        .to_string();
+    for error in [vm_error, rt_error] {
         assert!(error.contains("未声明依赖别名“内核”"), "{error}");
     }
     fs::remove_dir_all(root).unwrap();
@@ -430,22 +439,22 @@ fn format_two_package_alias_exports_and_transitive_isolation_match_both_runtimes
 fn shared_runtime_failures_retain_the_same_error_category() {
     let source = "法 加一（值：数）：数 则 归 值 加 1；终 加一（「错」）；";
     let statements = yanxu::parse(source).unwrap();
-
-    let mut interpreter = Interpreter::silent();
-    let tree_error = interpreter.execute(&statements).unwrap_err().to_string();
-
     let chunk = bytecode::compile(&statements).unwrap();
+
     let mut vm = Vm::silent();
     let vm_error = vm.execute(&chunk).unwrap_err().to_string();
+    let decoded = bytecode::deserialize(&bytecode::serialize(&chunk).unwrap()).unwrap();
+    let mut rt_vm = Vm::silent();
+    let rt_error = rt_vm.execute(&decoded).unwrap_err().to_string();
 
-    for error in [&tree_error, &vm_error] {
+    for error in [&vm_error, &rt_error] {
         assert!(error.contains("变量“值”注为数，不可纳入文"), "{error}");
         assert!(error.contains("<文句>:1"), "{error}");
     }
 }
 
 #[test]
-fn expanded_pure_standard_modules_match_both_runtimes() {
+fn expanded_pure_standard_modules_match_bytecode_roundtrip() {
     let source = r#"
         引「标准:路径」为 路径；
         引「标准:环境」为 环境；
@@ -477,12 +486,12 @@ fn expanded_pure_standard_modules_match_both_runtimes() {
         言 校验.IPv4（「127.0.0.1」）；
         言 校验.十六进制色（「#7fef6d」）；
     "#;
-    let (tree, vm) = execute_both(source, Path::new("."));
-    assert_eq!(tree, vm);
-    assert_eq!(tree[4], yanxu::stdlib::sha256("言序"));
-    assert_eq!(tree[7..10], ["10", "2.5", "1.25"]);
+    let (direct, roundtrip) = execute_both(source, Path::new("."));
+    assert_eq!(direct, roundtrip);
+    assert_eq!(direct[4], yanxu::stdlib::sha256("言序"));
+    assert_eq!(direct[7..10], ["10", "2.5", "1.25"]);
     assert_eq!(
-        tree[12..],
+        direct[12..],
         [
             "13",
             "7fef6d82-32f7-8809-a49c-11a4e2944571",
@@ -497,7 +506,7 @@ fn expanded_pure_standard_modules_match_both_runtimes() {
 }
 
 #[test]
-fn one_one_standard_modules_match_both_runtimes() {
+fn one_one_standard_modules_match_bytecode_roundtrip() {
     let source = r#"
         引「标准:Base64」为 Base64；
         引「标准:正则」为 正则；
@@ -519,10 +528,10 @@ fn one_one_standard_modules_match_both_runtimes() {
         言 日期.加天（「2024-02-28」，2）；
         言 日期.相差天数（「2024-02-28」，「2024-03-01」）；
     "#;
-    let (tree, vm) = execute_both(source, Path::new("."));
-    assert_eq!(tree, vm);
+    let (direct, roundtrip) = execute_both(source, Path::new("."));
+    assert_eq!(direct, roundtrip);
     assert_eq!(
-        tree,
+        direct,
         [
             "言序",
             "言序/语言",
@@ -545,7 +554,7 @@ fn one_one_standard_modules_match_both_runtimes() {
 }
 
 #[test]
-fn one_one_standard_module_errors_match_both_runtimes() {
+fn one_one_standard_module_errors_match_bytecode_roundtrip() {
     let cases = [
         (
             "Base64",
@@ -572,12 +581,13 @@ fn one_one_standard_module_errors_match_both_runtimes() {
     for (name, source, expected) in cases {
         let source_name = format!("<1.1-{name}-错误>");
         let statements = yanxu::parse_named(source, source_name.clone()).unwrap();
-        let mut interpreter = Interpreter::silent();
-        let tree_error = interpreter.execute(&statements).unwrap_err().to_string();
         let chunk = bytecode::compile(&statements).unwrap();
         let mut vm = Vm::silent();
         let vm_error = vm.execute(&chunk).unwrap_err().to_string();
-        for runtime_error in [&tree_error, &vm_error] {
+        let decoded = bytecode::deserialize(&bytecode::serialize(&chunk).unwrap()).unwrap();
+        let mut rt_vm = Vm::silent();
+        let rt_error = rt_vm.execute(&decoded).unwrap_err().to_string();
+        for runtime_error in [&vm_error, &rt_error] {
             assert!(runtime_error.contains(expected), "{runtime_error}");
             assert!(runtime_error.contains(&source_name), "{runtime_error}");
         }
@@ -585,18 +595,18 @@ fn one_one_standard_module_errors_match_both_runtimes() {
 }
 
 #[test]
-fn post_one_zero_standard_module_errors_match_both_runtimes() {
+fn post_one_zero_standard_module_errors_match_bytecode_roundtrip() {
     let source = "引「标准:随机」为 随机；言 随机.整数（1，2，2）；";
     let statements = yanxu::parse_named(source, "<标准库错误规格>").unwrap();
-
-    let mut interpreter = Interpreter::silent();
-    let tree_error = interpreter.execute(&statements).unwrap_err().to_string();
-
     let chunk = bytecode::compile(&statements).unwrap();
+
     let mut vm = Vm::silent();
     let vm_error = vm.execute(&chunk).unwrap_err().to_string();
+    let decoded = bytecode::deserialize(&bytecode::serialize(&chunk).unwrap()).unwrap();
+    let mut rt_vm = Vm::silent();
+    let rt_error = rt_vm.execute(&decoded).unwrap_err().to_string();
 
-    for runtime_error in [&tree_error, &vm_error] {
+    for runtime_error in [&vm_error, &rt_error] {
         assert!(runtime_error.contains("下界小于上界"), "{runtime_error}");
         assert!(
             runtime_error.contains("<标准库错误规格>:1"),
@@ -606,7 +616,7 @@ fn post_one_zero_standard_module_errors_match_both_runtimes() {
 }
 
 #[test]
-fn baseline_standard_modules_are_fully_available_in_both_runtimes() {
+fn baseline_standard_modules_are_fully_available_in_vm() {
     let unique = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -630,10 +640,10 @@ fn baseline_standard_modules_are_fully_available_in_both_runtimes() {
         言 文件.读取（「{file}」）；言 文件.存在（「{file}」）；
         "#
     );
-    let (tree, vm) = execute_both(&source, &root);
-    assert_eq!(tree, vm);
+    let (direct, roundtrip) = execute_both(&source, &root);
+    assert_eq!(direct, roundtrip);
     assert_eq!(
-        tree,
+        direct,
         [
             "甲-乙-丙",
             "悠悠子衿",
@@ -648,7 +658,7 @@ fn baseline_standard_modules_are_fully_available_in_both_runtimes() {
 }
 
 #[test]
-fn network_standard_module_matches_both_runtimes() {
+fn network_standard_module_matches_bytecode_roundtrip() {
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
@@ -675,14 +685,14 @@ fn network_standard_module_matches_both_runtimes() {
         救 错 则 言 错.代码；言 错.类别；终
         "#
     );
-    let (tree, vm) = execute_both(&source, Path::new("."));
-    assert_eq!(tree, ["善哉", "200", "200", "NET_URL", "网络"]);
-    assert_eq!(tree, vm);
+    let (direct, roundtrip) = execute_both(&source, Path::new("."));
+    assert_eq!(direct, ["善哉", "200", "200", "NET_URL", "网络"]);
+    assert_eq!(direct, roundtrip);
     server.join().unwrap();
 }
 
 #[test]
-fn binary_http_response_budget_is_distinct_from_socket_reads_in_both_runtimes() {
+fn binary_http_response_budget_is_distinct_from_socket_reads_in_vm() {
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
@@ -709,9 +719,9 @@ fn binary_http_response_budget_is_distinct_from_socket_reads_in_both_runtimes() 
         言 字节.长度（应【「正文」】）；
         "#
     );
-    let (tree, vm) = execute_both(&source, Path::new("."));
-    assert_eq!(tree, [body_length.to_string()]);
-    assert_eq!(tree, vm);
+    let (direct, roundtrip) = execute_both(&source, Path::new("."));
+    assert_eq!(direct, [body_length.to_string()]);
+    assert_eq!(direct, roundtrip);
     server.join().unwrap();
 }
 
@@ -722,10 +732,10 @@ fn file_standard_module_mutations_match_in_isolated_directories() {
         .unwrap()
         .as_nanos();
     let root = std::env::temp_dir().join(format!("yanxu-file-parity-{unique}"));
-    let tree_root = root.join("tree");
-    let vm_root = root.join("vm");
-    fs::create_dir_all(&tree_root).unwrap();
-    fs::create_dir_all(&vm_root).unwrap();
+    let direct_root = root.join("direct");
+    let rt_root = root.join("roundtrip");
+    fs::create_dir_all(&direct_root).unwrap();
+    fs::create_dir_all(&rt_root).unwrap();
     let program = |directory: &Path| {
         let path = source_path(&directory.join("资料.txt"));
         let directory = source_path(directory);
@@ -740,53 +750,55 @@ fn file_standard_module_mutations_match_in_isolated_directories() {
         "#
         )
     };
-    let statements = yanxu::parse(&program(&tree_root)).unwrap();
-    let mut interpreter = Interpreter::silent();
-    interpreter
-        .execute_in_directory(&statements, &tree_root)
+    let direct_statements = yanxu::parse(&program(&direct_root)).unwrap();
+    let direct_chunk = bytecode::compile(&direct_statements).unwrap();
+    let mut direct_vm = Vm::silent();
+    direct_vm
+        .execute_in_directory(&direct_chunk, &direct_root)
         .unwrap();
-    let vm_statements = yanxu::parse(&program(&vm_root)).unwrap();
-    let chunk = bytecode::compile(&vm_statements).unwrap();
-    let mut vm = Vm::silent();
-    vm.execute_in_directory(&chunk, &vm_root).unwrap();
 
-    assert_eq!(interpreter.output(), vm.output());
+    let rt_statements = yanxu::parse(&program(&rt_root)).unwrap();
+    let rt_chunk = bytecode::compile(&rt_statements).unwrap();
+    let decoded = bytecode::deserialize(&bytecode::serialize(&rt_chunk).unwrap()).unwrap();
+    let mut rt_vm = Vm::silent();
+    rt_vm.execute_in_directory(&decoded, &rt_root).unwrap();
+
+    assert_eq!(direct_vm.output(), rt_vm.output());
     assert_eq!(
-        fs::read_to_string(tree_root.join("资料.txt")).unwrap(),
+        fs::read_to_string(direct_root.join("资料.txt")).unwrap(),
         "甲乙"
     );
     assert_eq!(
-        fs::read_to_string(vm_root.join("资料.txt")).unwrap(),
+        fs::read_to_string(rt_root.join("资料.txt")).unwrap(),
         "甲乙"
     );
     fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
-fn guarded_process_execution_matches_both_runtimes() {
+fn guarded_process_execution_matches_bytecode_roundtrip() {
     let executable = source_path(&std::env::current_exe().unwrap());
     let source = format!(
         "引「标准:进程」为 进程；定 结果 为 进程.执行（「{executable}」，【「--list」】，空，30000）；言 结果【「成功」】；言 结果【「状态」】；"
     );
     let statements = yanxu::parse(&source).unwrap();
     yanxu::type_checker::check(&statements).unwrap();
-    let mut interpreter = Interpreter::silent();
-    interpreter.execute(&statements).unwrap();
     let chunk = bytecode::compile(&statements).unwrap();
     let mut vm = Vm::silent();
     vm.execute(&chunk).unwrap();
-    assert_eq!(interpreter.output(), &["真", "0"]);
-    assert_eq!(interpreter.output(), vm.output());
+    let decoded = bytecode::deserialize(&bytecode::serialize(&chunk).unwrap()).unwrap();
+    let mut rt_vm = Vm::silent();
+    rt_vm.execute(&decoded).unwrap();
+    assert_eq!(vm.output(), &["真", "0"]);
+    assert_eq!(vm.output(), rt_vm.output());
 
     let permissions = yanxu::permissions::PermissionSet::sandboxed();
-    let mut interpreter = Interpreter::silent_with_permissions(permissions.clone());
-    assert!(interpreter.execute(&statements).is_err());
-    let mut vm = Vm::silent_with_permissions(permissions);
-    assert!(vm.execute(&chunk).is_err());
+    let mut sandboxed_vm = Vm::silent_with_permissions(permissions);
+    assert!(sandboxed_vm.execute(&chunk).is_err());
 }
 
 #[test]
-fn async_tasks_cancellation_and_structured_join_match_both_runtimes() {
+fn async_tasks_cancellation_and_structured_join_match_bytecode_roundtrip() {
     let source = r#"
         异 法 倍增（值：数）：数 则 归 值 乘 2；终
         异 法 失败（）：数 则 抛「任务失败」；终
@@ -806,10 +818,10 @@ fn async_tasks_cancellation_and_structured_join_match_both_runtimes() {
     "#;
     let tokens = yanxu::lexer::scan_named(source, "<异步一致性>").unwrap();
     assert!(matches!(tokens[0].kind, yanxu::token::TokenKind::Async));
-    let (tree, vm) = execute_both(source, Path::new("."));
-    assert_eq!(tree, vm);
+    let (direct, roundtrip) = execute_both(source, Path::new("."));
+    assert_eq!(direct, roundtrip);
     assert_eq!(
-        tree,
+        direct,
         [
             "待行",
             "6",

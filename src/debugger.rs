@@ -1,11 +1,10 @@
 //! 可自动化的言序调试适配器。
 //!
 //! 传输和消息结构遵循 Debug Adapter Protocol 的核心约定，支持初始化、启动、
-//! 源码断点、继续、单步（`next`/`stepIn`/`stepOut`）、调用栈、作用域变量及断开。
-//! 默认通过字节码虚拟机（`vm`）运行，亦可通过 `launch.arguments.runtime = "interpreter"`
-//! （或 `"解释器"`）切回树解释器调试，两者共享一致的语句前快照协议。
+//! 源码断点、继续、单步（`next`/`stepIn`/`stepOut`）、调用栈、作用域变量、
+//! 容器展开及表达式求值，完全运行在字节码虚拟机（`vm`）之上。
 
-use crate::interpreter::{DebugHook, DebugSnapshot, Interpreter};
+use crate::source::Span;
 use crate::vm::{Vm, VmDebugHook, VmDebugSnapshot, VmValue};
 use serde_json::{Value, json};
 use std::cell::RefCell;
@@ -15,14 +14,34 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-pub fn serve() -> io::Result<()> {
-    Protocol::new(BufReader::new(io::stdin()), io::stdout()).serve()
+#[derive(Debug, Clone)]
+pub struct DebugVariable {
+    pub name: String,
+    pub value: String,
+    pub type_name: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DebugRuntime {
-    Interpreter,
-    Vm,
+#[derive(Debug, Clone)]
+pub struct DebugFrame {
+    pub id: usize,
+    pub name: String,
+    pub span: Span,
+    pub variables: Vec<DebugVariable>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DebugSnapshot {
+    pub span: Span,
+    pub frames: Vec<DebugFrame>,
+}
+
+pub trait DebugHook {
+    /// 在语句执行前调用。返回错误可中止受调试程序。
+    fn before_statement(&mut self, snapshot: &DebugSnapshot) -> Result<(), String>;
+}
+
+pub fn serve() -> io::Result<()> {
+    Protocol::new(BufReader::new(io::stdin()), io::stdout()).serve()
 }
 
 const EXPANDED_VAR_REF_BASE: usize = 10_000;
@@ -32,7 +51,6 @@ struct Protocol<R, W> {
     writer: W,
     sequence: u64,
     program: Option<PathBuf>,
-    runtime: DebugRuntime,
     program_args: Vec<String>,
     cwd: Option<PathBuf>,
     use_package_permissions: bool,
@@ -49,27 +67,6 @@ enum RequestAction {
     Continue,
     Start,
     Disconnect,
-}
-
-enum PausedState<'a> {
-    Interpreter(&'a DebugSnapshot),
-    Vm(&'a VmDebugSnapshot),
-}
-
-impl<'a> PausedState<'a> {
-    fn span(&self) -> &crate::source::Span {
-        match self {
-            Self::Interpreter(snapshot) => &snapshot.span,
-            Self::Vm(snapshot) => &snapshot.span,
-        }
-    }
-
-    fn frame_count(&self) -> usize {
-        match self {
-            Self::Interpreter(snapshot) => snapshot.frames.len(),
-            Self::Vm(snapshot) => snapshot.frames.len(),
-        }
-    }
 }
 
 struct CwdGuard(Option<PathBuf>);
@@ -89,7 +86,6 @@ impl<R: BufRead + 'static, W: Write + 'static> Protocol<R, W> {
             writer,
             sequence: 1,
             program: None,
-            runtime: DebugRuntime::Vm,
             program_args: Vec::new(),
             cwd: None,
             use_package_permissions: false,
@@ -151,22 +147,27 @@ impl<R: BufRead + 'static, W: Write + 'static> Protocol<R, W> {
                     self.respond_error(request, "launch 须给出 arguments.program")?;
                     return Ok(RequestAction::Continue);
                 };
-                let runtime = match request
+                match request
                     .pointer("/arguments/runtime")
                     .and_then(Value::as_str)
                 {
-                    None | Some("vm" | "bytecode" | "虚拟机") => DebugRuntime::Vm,
-                    Some("interpreter" | "解释器") => DebugRuntime::Interpreter,
-                    Some(other) => {
+                    None | Some("vm" | "bytecode" | "虚拟机") => {}
+                    Some("interpreter" | "解释器") => {
                         self.respond_error(
                             request,
-                            &format!("不支持的调试运行时“{other}”，仅支持 vm 或 interpreter"),
+                            "言序 2.0 已移除旧树解释器，调试适配器仅支持 vm",
                         )?;
                         return Ok(RequestAction::Continue);
                     }
-                };
+                    Some(other) => {
+                        self.respond_error(
+                            request,
+                            &format!("不支持的调试运行时“{other}”，仅支持 vm"),
+                        )?;
+                        return Ok(RequestAction::Continue);
+                    }
+                }
                 self.program = Some(normalize_path(program));
-                self.runtime = runtime;
                 self.program_args = request
                     .pointer("/arguments/args")
                     .and_then(Value::as_array)
@@ -213,7 +214,6 @@ impl<R: BufRead + 'static, W: Write + 'static> Protocol<R, W> {
 
     fn run_program(self) -> io::Result<Self> {
         let program = self.program.clone().expect("checked before run");
-        let runtime = self.runtime;
         let program_args = self.program_args.clone();
         let cwd = self.cwd.clone();
         let use_package_permissions = self.use_package_permissions;
@@ -233,60 +233,32 @@ impl<R: BufRead + 'static, W: Write + 'static> Protocol<R, W> {
             None
         };
         let shared = Rc::new(RefCell::new(self));
-        let (result, buffered_output): (Result<(), String>, Vec<String>) = match runtime {
-            DebugRuntime::Interpreter => {
-                let mut interpreter = match permissions {
-                    Some(perms) => Interpreter::silent_with_permissions(perms),
-                    None => Interpreter::silent(),
-                };
-                interpreter.set_arguments(program_args);
-                interpreter.set_debug_hook(Box::new(ProtocolHook {
-                    protocol: shared.clone(),
-                }));
-                let result = crate::run_file_with(&mut interpreter, &program)
-                    .map(|_| ())
-                    .map_err(|error| error.to_string());
-                interpreter.clear_debug_hook();
-                let output = interpreter.take_output();
-                (result, output)
-            }
-            DebugRuntime::Vm => {
-                let mut vm = match permissions {
-                    Some(perms) => Vm::silent_with_permissions(perms),
-                    None => Vm::silent(),
-                };
-                vm.set_arguments(program_args);
-                let out_protocol = shared.clone();
-                vm.set_output_hook(Box::new(move |line| {
-                    if let Ok(mut protocol) = out_protocol.try_borrow_mut()
-                        && !protocol.disconnected
-                    {
-                        let _ = protocol.event(
-                            "output",
-                            json!({"category": "stdout", "output": format!("{line}\n")}),
-                        );
-                    }
-                }));
-                vm.set_vm_debug_hook(Box::new(VmProtocolHook {
-                    protocol: shared.clone(),
-                }));
-                let result = run_file_vm_with(&mut vm, &program);
-                vm.clear_vm_debug_hook();
-                vm.clear_output_hook();
-                // stdout 已通过 output_hook 实时流式推送，无需结束时重复发送。
-                (result, Vec::new())
-            }
+        let mut vm = match permissions {
+            Some(perms) => Vm::silent_with_permissions(perms),
+            None => Vm::silent(),
         };
+        vm.set_arguments(program_args);
+        let out_protocol = shared.clone();
+        vm.set_output_hook(Box::new(move |line| {
+            if let Ok(mut protocol) = out_protocol.try_borrow_mut()
+                && !protocol.disconnected
+            {
+                let _ = protocol.event(
+                    "output",
+                    json!({"category": "stdout", "output": format!("{line}\n")}),
+                );
+            }
+        }));
+        vm.set_vm_debug_hook(Box::new(VmProtocolHook {
+            protocol: shared.clone(),
+        }));
+        let result = run_file_vm_with(&mut vm, &program);
+        vm.clear_vm_debug_hook();
+        vm.clear_output_hook();
 
         let mut protocol = Rc::try_unwrap(shared)
             .map_err(|_| io::Error::other("调试协议仍被占用"))?
             .into_inner();
-        for line in buffered_output {
-            protocol.event(
-                "output",
-                json!({"category": "stdout", "output": format!("{line}\n")}),
-            )?;
-        }
         if let Err(error) = result
             && !protocol.disconnected
         {
@@ -301,11 +273,11 @@ impl<R: BufRead + 'static, W: Write + 'static> Protocol<R, W> {
         Ok(protocol)
     }
 
-    fn before_statement_state(&mut self, state: PausedState<'_>) -> io::Result<()> {
+    fn before_statement_state(&mut self, snapshot: &VmDebugSnapshot) -> io::Result<()> {
         if self.disconnected {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "调试已断开"));
         }
-        let span = state.span();
+        let span = &snapshot.span;
         let source = normalize_path(&span.source.name);
         let breakpoint = self
             .breakpoints
@@ -314,7 +286,7 @@ impl<R: BufRead + 'static, W: Write + 'static> Protocol<R, W> {
         let should_step = self.step_into
             || self
                 .step_depth
-                .is_some_and(|depth| state.frame_count() <= depth);
+                .is_some_and(|depth| snapshot.frames.len() <= depth);
         let reason = if self.stop_on_entry {
             self.stop_on_entry = false;
             Some("entry")
@@ -335,12 +307,12 @@ impl<R: BufRead + 'static, W: Write + 'static> Protocol<R, W> {
             "stopped",
             json!({"reason": reason, "threadId": 1, "allThreadsStopped": true}),
         )?;
-        let result = self.pause(state);
+        let result = self.pause(snapshot);
         self.clear_expanded_values();
         result
     }
 
-    fn pause(&mut self, state: PausedState<'_>) -> io::Result<()> {
+    fn pause(&mut self, snapshot: &VmDebugSnapshot) -> io::Result<()> {
         while let Some(request) = read_message(&mut self.reader)? {
             let command = request.get("command").and_then(Value::as_str).unwrap_or("");
             match command {
@@ -353,7 +325,7 @@ impl<R: BufRead + 'static, W: Write + 'static> Protocol<R, W> {
                     return Ok(());
                 }
                 "next" => {
-                    self.step_depth = Some(state.frame_count());
+                    self.step_depth = Some(snapshot.frames.len());
                     self.respond(&request, json!({}))?;
                     return Ok(());
                 }
@@ -363,14 +335,14 @@ impl<R: BufRead + 'static, W: Write + 'static> Protocol<R, W> {
                     return Ok(());
                 }
                 "stepOut" => {
-                    self.step_depth = Some(state.frame_count().saturating_sub(1));
+                    self.step_depth = Some(snapshot.frames.len().saturating_sub(1));
                     self.respond(&request, json!({}))?;
                     return Ok(());
                 }
-                "stackTrace" => self.stack_trace(&request, &state)?,
-                "scopes" => self.scopes(&request, &state)?,
-                "variables" => self.variables(&request, &state)?,
-                "evaluate" => self.evaluate(&request, &state)?,
+                "stackTrace" => self.stack_trace(&request, snapshot)?,
+                "scopes" => self.scopes(&request, snapshot)?,
+                "variables" => self.variables(&request, snapshot)?,
+                "evaluate" => self.evaluate(&request, snapshot)?,
                 "setBreakpoints" => self.set_breakpoints(&request)?,
                 "disconnect" | "terminate" => {
                     self.disconnected = true;
@@ -386,52 +358,32 @@ impl<R: BufRead + 'static, W: Write + 'static> Protocol<R, W> {
         ))
     }
 
-    fn stack_trace(&mut self, request: &Value, state: &PausedState<'_>) -> io::Result<()> {
-        let frames: Vec<Value> = match state {
-            PausedState::Interpreter(snapshot) => snapshot
-                .frames
-                .iter()
-                .map(|frame| {
-                    json!({
-                        "id": frame.id,
-                        "name": frame.name,
-                        "line": frame.span.line,
-                        "column": frame.span.column,
-                        "source": source_descriptor(&frame.span.source.name)
-                    })
+    fn stack_trace(&mut self, request: &Value, snapshot: &VmDebugSnapshot) -> io::Result<()> {
+        let frames: Vec<Value> = snapshot
+            .frames
+            .iter()
+            .map(|frame| {
+                json!({
+                    "id": frame.id,
+                    "name": frame.name,
+                    "line": frame.span.line,
+                    "column": frame.span.column,
+                    "source": source_descriptor(&frame.span.source.name)
                 })
-                .collect(),
-            PausedState::Vm(snapshot) => snapshot
-                .frames
-                .iter()
-                .map(|frame| {
-                    json!({
-                        "id": frame.id,
-                        "name": frame.name,
-                        "line": frame.span.line,
-                        "column": frame.span.column,
-                        "source": source_descriptor(&frame.span.source.name)
-                    })
-                })
-                .collect(),
-        };
+            })
+            .collect();
         self.respond(
             request,
             json!({"stackFrames": frames, "totalFrames": frames.len()}),
         )
     }
 
-    fn scopes(&mut self, request: &Value, state: &PausedState<'_>) -> io::Result<()> {
+    fn scopes(&mut self, request: &Value, snapshot: &VmDebugSnapshot) -> io::Result<()> {
         let frame_id = request
             .pointer("/arguments/frameId")
             .and_then(Value::as_u64)
             .unwrap_or(1) as usize;
-        let has_frame = match state {
-            PausedState::Interpreter(snapshot) => {
-                snapshot.frames.iter().any(|frame| frame.id == frame_id)
-            }
-            PausedState::Vm(snapshot) => snapshot.frames.iter().any(|frame| frame.id == frame_id),
-        };
+        let has_frame = snapshot.frames.iter().any(|frame| frame.id == frame_id);
         let scopes = if has_frame {
             vec![json!({
                 "name": "可见变量",
@@ -445,7 +397,7 @@ impl<R: BufRead + 'static, W: Write + 'static> Protocol<R, W> {
         self.respond(request, json!({"scopes": scopes}))
     }
 
-    fn variables(&mut self, request: &Value, state: &PausedState<'_>) -> io::Result<()> {
+    fn variables(&mut self, request: &Value, snapshot: &VmDebugSnapshot) -> io::Result<()> {
         let reference = request
             .pointer("/arguments/variablesReference")
             .and_then(Value::as_u64)
@@ -454,42 +406,18 @@ impl<R: BufRead + 'static, W: Write + 'static> Protocol<R, W> {
             let children = self.expand_container(&container);
             return self.respond(request, json!({"variables": children}));
         }
-        let variables: Vec<Value> = match state {
-            PausedState::Interpreter(snapshot) => snapshot
-                .frames
-                .iter()
-                .find(|frame| frame.id == reference)
-                .map(|frame| {
-                    frame
-                        .variables
-                        .iter()
-                        .map(|variable| {
-                            json!({
-                                "name": variable.name,
-                                "value": variable.value,
-                                "type": variable.type_name,
-                                "variablesReference": 0
-                            })
-                        })
-                        .collect()
-                })
-                .unwrap_or_default(),
-            PausedState::Vm(snapshot) => {
-                let mut entries = Vec::new();
-                if let Some(frame) = snapshot.frames.iter().find(|frame| frame.id == reference) {
-                    for variable in &frame.variables {
-                        let var_ref = self.register_expandable(&variable.value);
-                        entries.push(json!({
-                            "name": variable.name,
-                            "value": Vm::format_debug_value(&variable.value),
-                            "type": variable.value.type_name(),
-                            "variablesReference": var_ref
-                        }));
-                    }
-                }
-                entries
+        let mut variables = Vec::new();
+        if let Some(frame) = snapshot.frames.iter().find(|frame| frame.id == reference) {
+            for variable in &frame.variables {
+                let var_ref = self.register_expandable(&variable.value);
+                variables.push(json!({
+                    "name": variable.name,
+                    "value": Vm::format_debug_value(&variable.value),
+                    "type": variable.value.type_name(),
+                    "variablesReference": var_ref
+                }));
             }
-        };
+        }
         self.respond(request, json!({"variables": variables}))
     }
 
@@ -509,7 +437,7 @@ impl<R: BufRead + 'static, W: Write + 'static> Protocol<R, W> {
             .collect()
     }
 
-    fn evaluate(&mut self, request: &Value, state: &PausedState<'_>) -> io::Result<()> {
+    fn evaluate(&mut self, request: &Value, snapshot: &VmDebugSnapshot) -> io::Result<()> {
         let expression = request
             .pointer("/arguments/expression")
             .and_then(Value::as_str)
@@ -518,73 +446,45 @@ impl<R: BufRead + 'static, W: Write + 'static> Protocol<R, W> {
             .pointer("/arguments/frameId")
             .and_then(Value::as_u64)
             .map(|id| id as usize);
-        match state {
-            PausedState::Interpreter(snapshot) => {
-                let variable = frame_id
-                    .and_then(|id| snapshot.frames.iter().find(|frame| frame.id == id))
-                    .and_then(|frame| frame.variables.iter().find(|v| v.name == expression))
-                    .or_else(|| {
-                        snapshot
-                            .frames
-                            .iter()
-                            .flat_map(|frame| &frame.variables)
-                            .find(|variable| variable.name == expression)
-                    });
-                if let Some(variable) = variable {
-                    self.respond(
-                        request,
-                        json!({
-                            "result": variable.value,
-                            "type": variable.type_name,
-                            "variablesReference": 0
-                        }),
-                    )
-                } else {
-                    self.respond_error(request, "当前作用域没有此变量")
-                }
+        let selected_frame = frame_id
+            .and_then(|id| snapshot.frames.iter().find(|frame| frame.id == id))
+            .or_else(|| snapshot.frames.first());
+        let direct = selected_frame
+            .and_then(|frame| frame.variables.iter().find(|v| v.name == expression))
+            .or_else(|| {
+                snapshot
+                    .frames
+                    .iter()
+                    .flat_map(|frame| &frame.variables)
+                    .find(|variable| variable.name == expression)
+            });
+        if let Some(variable) = direct {
+            let var_ref = self.register_expandable(&variable.value);
+            return self.respond(
+                request,
+                json!({
+                    "result": Vm::format_debug_value(&variable.value),
+                    "type": variable.value.type_name(),
+                    "variablesReference": var_ref
+                }),
+            );
+        }
+        let scope_vars = selected_frame
+            .map(|frame| frame.variables.as_slice())
+            .unwrap_or(&[]);
+        match Vm::evaluate_debug_expression(scope_vars, expression) {
+            Ok(value) => {
+                let var_ref = self.register_expandable(&value);
+                self.respond(
+                    request,
+                    json!({
+                        "result": Vm::format_debug_value(&value),
+                        "type": value.type_name(),
+                        "variablesReference": var_ref
+                    }),
+                )
             }
-            PausedState::Vm(snapshot) => {
-                let selected_frame = frame_id
-                    .and_then(|id| snapshot.frames.iter().find(|frame| frame.id == id))
-                    .or_else(|| snapshot.frames.first());
-                let direct = selected_frame
-                    .and_then(|frame| frame.variables.iter().find(|v| v.name == expression))
-                    .or_else(|| {
-                        snapshot
-                            .frames
-                            .iter()
-                            .flat_map(|frame| &frame.variables)
-                            .find(|variable| variable.name == expression)
-                    });
-                if let Some(variable) = direct {
-                    let var_ref = self.register_expandable(&variable.value);
-                    return self.respond(
-                        request,
-                        json!({
-                            "result": Vm::format_debug_value(&variable.value),
-                            "type": variable.value.type_name(),
-                            "variablesReference": var_ref
-                        }),
-                    );
-                }
-                let scope_vars = selected_frame
-                    .map(|frame| frame.variables.as_slice())
-                    .unwrap_or(&[]);
-                match Vm::evaluate_debug_expression(scope_vars, expression) {
-                    Ok(value) => {
-                        let var_ref = self.register_expandable(&value);
-                        self.respond(
-                            request,
-                            json!({
-                                "result": Vm::format_debug_value(&value),
-                                "type": value.type_name(),
-                                "variablesReference": var_ref
-                            }),
-                        )
-                    }
-                    Err(message) => self.respond_error(request, &message),
-                }
-            }
+            Err(message) => self.respond_error(request, &message),
         }
     }
 
@@ -656,19 +556,6 @@ impl<R: BufRead + 'static, W: Write + 'static> Protocol<R, W> {
     }
 }
 
-struct ProtocolHook<R, W> {
-    protocol: Rc<RefCell<Protocol<R, W>>>,
-}
-
-impl<R: BufRead + 'static, W: Write + 'static> DebugHook for ProtocolHook<R, W> {
-    fn before_statement(&mut self, snapshot: &DebugSnapshot) -> Result<(), String> {
-        self.protocol
-            .borrow_mut()
-            .before_statement_state(PausedState::Interpreter(snapshot))
-            .map_err(|error| error.to_string())
-    }
-}
-
 struct VmProtocolHook<R, W> {
     protocol: Rc<RefCell<Protocol<R, W>>>,
 }
@@ -677,7 +564,7 @@ impl<R: BufRead + 'static, W: Write + 'static> VmDebugHook for VmProtocolHook<R,
     fn before_statement(&mut self, snapshot: &VmDebugSnapshot) -> Result<(), String> {
         self.protocol
             .borrow_mut()
-            .before_statement_state(PausedState::Vm(snapshot))
+            .before_statement_state(snapshot)
             .map_err(|error| error.to_string())
     }
 }
@@ -835,7 +722,7 @@ mod tests {
     }
 
     #[test]
-    fn dap_vm_matches_interpreter_for_breakpoints_step_in_step_out_and_variables() {
+    fn dap_vm_supports_breakpoints_step_out_variables_and_rejects_legacy_interpreter() {
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -879,15 +766,10 @@ mod tests {
         };
 
         let default_events = trace_for(None);
-        let interp_events = trace_for(Some("interpreter"));
         let vm_events = trace_for(Some("vm"));
         assert_eq!(default_events, vm_events);
 
-        for (label, events) in [
-            ("default", &default_events),
-            ("interpreter", &interp_events),
-            ("vm", &vm_events),
-        ] {
+        for (label, events) in [("default", &default_events), ("vm", &vm_events)] {
             let stopped: Vec<&str> = events
                 .iter()
                 .filter(|m| m["type"] == "event" && m["event"] == "stopped")
@@ -962,17 +844,19 @@ mod tests {
             );
         }
 
-        // 拒绝未知调试运行时
-        let bad = run_dap_session(&[
-            json!({"seq":1,"type":"request","command":"initialize","arguments":{}}),
-            json!({"seq":2,"type":"request","command":"launch","arguments":{"program":program,"runtime":"unknown"}}),
-            json!({"seq":3,"type":"request","command":"disconnect","arguments":{}}),
-        ]);
-        let bad_launch = bad
-            .iter()
-            .find(|m| m["type"] == "response" && m["request_seq"] == 2)
-            .unwrap();
-        assert_eq!(bad_launch["success"], false);
+        // 拒绝旧树解释器及未知调试运行时
+        for rejected in ["interpreter", "unknown"] {
+            let bad = run_dap_session(&[
+                json!({"seq":1,"type":"request","command":"initialize","arguments":{}}),
+                json!({"seq":2,"type":"request","command":"launch","arguments":{"program":program,"runtime":rejected}}),
+                json!({"seq":3,"type":"request","command":"disconnect","arguments":{}}),
+            ]);
+            let bad_launch = bad
+                .iter()
+                .find(|m| m["type"] == "response" && m["request_seq"] == 2)
+                .unwrap();
+            assert_eq!(bad_launch["success"], false, "{rejected}");
+        }
 
         fs::remove_dir_all(root).unwrap();
     }

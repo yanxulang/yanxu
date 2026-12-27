@@ -136,7 +136,6 @@ fn json_string(value: serde_json::Value) -> *mut c_char {
 
 fn backend_name(backend: Backend) -> &'static str {
     match backend {
-        Backend::Tree => "tree",
         Backend::Bytecode => "bytecode",
     }
 }
