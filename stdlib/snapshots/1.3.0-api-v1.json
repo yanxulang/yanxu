@@ -39,7 +39,7 @@
         {"name":"下取整","signature":"法（数）：数"},{"name":"上取整","signature":"法（数）：数"},
         {"name":"四舍五入","signature":"法（数）：数"},{"name":"正弦","signature":"法（数）：数"},
         {"name":"余弦","signature":"法（数）：数"},{"name":"最小","signature":"法（数，数）：数"},
-        {"name":"最大","signature":"法（数，数）：数"}
+        {"name":"最大","signature":"法（数，数）：数"},{"name":"取模","signature":"法（数，数）：数","errors":["除数为零"]}
       ]
     },
     {
@@ -62,6 +62,13 @@
         {"name":"存在","signature":"法（文）：理","errors":["权限"]},
         {"name":"目录","signature":"法（文）：列<文>","errors":["权限","I/O"]},
         {"name":"创建目录","signature":"法（文）：空","errors":["权限","I/O"]},
+        {"name":"创建单目录","signature":"法（文）：空","errors":["权限","FILE_EXISTS","FILE_IO"]},
+        {"name":"打开","signature":"法（路径：文，模式：文）：数","errors":["权限","FILE_MODE","FILE_LIMIT","FILE_IO"]},
+        {"name":"流读","signature":"法（句柄：数，最大字节：数）：字节串","errors":["FILE_HANDLE","FILE_IO"]},
+        {"name":"流写","signature":"法（句柄：数，数据：字节串|文）：数","errors":["FILE_HANDLE","FILE_IO"]},
+        {"name":"流定位","signature":"法（句柄：数，偏移：数，基准：文）：数","errors":["FILE_HANDLE","FILE_SEEK","FILE_IO"]},
+        {"name":"流刷新","signature":"法（句柄：数）：空","errors":["FILE_HANDLE","FILE_IO"]},
+        {"name":"流关闭","signature":"法（句柄：数）：空","errors":["FILE_HANDLE","FILE_IO"]},
         {"name":"删除","signature":"法（文，递归：理）：空","errors":["权限","I/O","特殊文件"]},
         {"name":"快照","signature":"法（列<文>）：典<文，文>","errors":["权限","I/O"]},
         {"name":"检测变更","signature":"法（列<文>，典<文，文>）：典<文，任意>","errors":["权限","I/O"]}
@@ -80,7 +87,8 @@
         {"name":"获取","signature":"法（文）：文","errors":["NET_PERMISSION","NET_URL","NET_DNS","NET_CONNECT","NET_TLS","NET_TIMEOUT","NET_READ","NET_LIMIT","NET_PROTOCOL","NET_STATUS","NET_UTF8"]},
         {"name":"发文","signature":"法（文，文）：文","errors":["NET_PERMISSION","NET_URL","NET_DNS","NET_CONNECT","NET_TLS","NET_TIMEOUT","NET_WRITE","NET_READ","NET_LIMIT","NET_PROTOCOL","NET_STATUS","NET_UTF8"]},
         {"name":"请求","signature":"法（方法：文，地址：文，正文：文，超时毫秒：数，最大字节：数）：典<文，任意>","errors":["NET_PERMISSION","NET_URL","NET_DNS","NET_CONNECT","NET_TLS","NET_TIMEOUT","NET_WRITE","NET_READ","NET_LIMIT","NET_PROTOCOL","NET_STATUS","NET_UTF8"]},
-        {"name":"请求字节","signature":"法（方法：文，地址：文，首部：典<文，文>，正文：字节串?，超时毫秒：数，最大字节：数）：典<文，任意>","errors":["NET_PERMISSION","NET_HEADER","NET_URL","NET_DNS","NET_CONNECT","NET_TLS","NET_TIMEOUT","NET_WRITE","NET_READ","NET_LIMIT","NET_PROTOCOL","NET_STATUS"]}
+        {"name":"请求字节","signature":"法（方法：文，地址：文，首部：典<文，文>，正文：字节串?，超时毫秒：数，最大字节：数）：典<文，任意>","errors":["NET_PERMISSION","NET_HEADER","NET_URL","NET_DNS","NET_CONNECT","NET_TLS","NET_TIMEOUT","NET_WRITE","NET_READ","NET_LIMIT","NET_PROTOCOL","NET_STATUS"]},
+        {"name":"下载到文件","signature":"法（方法：文，地址：文，首部：典<文，文>，正文：字节串?，目标路径：文，超时毫秒：数）：典<文，任意>","errors":["NET_PERMISSION","NET_HEADER","NET_URL","NET_DNS","NET_CONNECT","NET_TLS","NET_TIMEOUT","NET_IO","NET_PROTOCOL"]}
       ]
     },
     {
@@ -88,7 +96,8 @@
       "members": [
         {"name":"TCP连接","signature":"法（地址：文，超时毫秒：数）：套接字","errors":["SOCKET_PERMISSION","SOCKET_ADDRESS","SOCKET_DNS","SOCKET_CONNECT","SOCKET_TIMEOUT","SOCKET_LIMIT","SOCKET_UNSUPPORTED"]},
         {"name":"TCP监听","signature":"法（地址：文）：套接字","errors":["SOCKET_PERMISSION","SOCKET_ADDRESS","SOCKET_DNS","SOCKET_BIND","SOCKET_LIMIT","SOCKET_UNSUPPORTED"]},
-        {"name":"接受","signature":"法（监听器：套接字，超时毫秒：数）：典<文，任意>","errors":["SOCKET_ACCEPT","SOCKET_TIMEOUT","SOCKET_LIMIT","SOCKET_STATE","SOCKET_UNSUPPORTED"]},
+        {"name":"TLS监听","signature":"法（地址：文，证书路径：文，私钥路径：文）：套接字","errors":["SOCKET_PERMISSION","SOCKET_ADDRESS","SOCKET_DNS","SOCKET_BIND","SOCKET_TLS","SOCKET_LIMIT","SOCKET_UNSUPPORTED"]},
+        {"name":"接受","signature":"法（监听器：套接字，超时毫秒：数）：典<文，任意>","errors":["SOCKET_ACCEPT","SOCKET_TIMEOUT","SOCKET_LIMIT","SOCKET_STATE","SOCKET_TLS","SOCKET_UNSUPPORTED"]},
         {"name":"发送","signature":"法（套接字，正文：文，超时毫秒：数）：数","errors":["SOCKET_TIMEOUT","SOCKET_WRITE","SOCKET_STATE","SOCKET_UNSUPPORTED"]},
         {"name":"接收","signature":"法（套接字，最大字节：数，超时毫秒：数）：文","errors":["SOCKET_TIMEOUT","SOCKET_READ","SOCKET_LIMIT","SOCKET_STATE","SOCKET_UTF8","SOCKET_UNSUPPORTED"]},
         {"name":"发送字节","signature":"法（套接字，数据：字节串，超时毫秒：数）：数","errors":["SOCKET_TIMEOUT","SOCKET_WRITE","SOCKET_STATE","SOCKET_UNSUPPORTED"]},
@@ -248,6 +257,50 @@
         {"name":"相差天数","signature":"法（开始：文，结束：文）：数","errors":["非法日期"]},
         {"name":"HTTP日期","signature":"法（Unix毫秒：数）：文","errors":["Unix 毫秒非安全非负整数或超出 IMF-fixdate 范围"]},
         {"name":"解析HTTP日期","signature":"法（文）：数?"}
+      ]
+    },
+    {
+      "name": "位运算", "permissions": [], "platforms": ["all"], "deterministic": true,
+      "members": [
+        {"name":"按位与","signature":"法（数，数）：数","errors":["BIT_ARGUMENT","BIT_RANGE"]},
+        {"name":"按位或","signature":"法（数，数）：数","errors":["BIT_ARGUMENT","BIT_RANGE"]},
+        {"name":"按位异或","signature":"法（数，数）：数","errors":["BIT_ARGUMENT","BIT_RANGE"]},
+        {"name":"按位非","signature":"法（数）：数","errors":["BIT_ARGUMENT","BIT_RANGE"]},
+        {"name":"左移","signature":"法（数，数）：数","errors":["BIT_ARGUMENT","BIT_RANGE","BIT_SHIFT"]},
+        {"name":"右移","signature":"法（数，数）：数","errors":["BIT_ARGUMENT","BIT_RANGE","BIT_SHIFT"]},
+        {"name":"无符号右移","signature":"法（数，数）：数","errors":["BIT_ARGUMENT","BIT_RANGE","BIT_SHIFT"]},
+        {"name":"循环左移","signature":"法（数，数）：数","errors":["BIT_ARGUMENT","BIT_RANGE","BIT_SHIFT"]},
+        {"name":"循环右移","signature":"法（数，数）：数","errors":["BIT_ARGUMENT","BIT_RANGE","BIT_SHIFT"]}
+      ]
+    },
+    {
+      "name": "整64", "permissions": [], "platforms": ["all"], "deterministic": true,
+      "members": [
+        {"name":"解析","signature":"法（文）：文","errors":["INT64_PARSE"]},
+        {"name":"从数","signature":"法（数）：文","errors":["INT64_PARSE","INT64_OVERFLOW"]},
+        {"name":"相加","signature":"法（文，文）：文","errors":["INT64_PARSE","INT64_OVERFLOW"]},
+        {"name":"相减","signature":"法（文，文）：文","errors":["INT64_PARSE","INT64_OVERFLOW"]},
+        {"name":"相乘","signature":"法（文，文）：文","errors":["INT64_PARSE","INT64_OVERFLOW"]},
+        {"name":"相除","signature":"法（文，文）：文","errors":["INT64_PARSE","INT64_DIV_ZERO","INT64_OVERFLOW"]},
+        {"name":"取模","signature":"法（文，文）：文","errors":["INT64_PARSE","INT64_DIV_ZERO","INT64_OVERFLOW"]},
+        {"name":"比较","signature":"法（文，文）：数","errors":["INT64_PARSE"]},
+        {"name":"按位与","signature":"法（文，文）：文","errors":["INT64_PARSE"]},
+        {"name":"按位或","signature":"法（文，文）：文","errors":["INT64_PARSE"]},
+        {"name":"按位异或","signature":"法（文，文）：文","errors":["INT64_PARSE"]},
+        {"name":"左移","signature":"法（文，数）：文","errors":["INT64_PARSE","INT64_SHIFT"]},
+        {"name":"右移","signature":"法（文，数）：文","errors":["INT64_PARSE","INT64_SHIFT"]}
+      ]
+    },
+    {
+      "name": "任务", "permissions": [], "platforms": ["all"], "deterministic": false,
+      "members": [
+        {"name":"休眠","signature":"法（毫秒：数）：空","deterministic":false,"errors":["毫秒数不在 0..60000"]},
+        {"name":"让出","signature":"法（）：空","deterministic":false},
+        {"name":"状态","signature":"法（任务）：文"},
+        {"name":"取消","signature":"法（任务）：理"},
+        {"name":"是否完成","signature":"法（任务）：理"},
+        {"name":"是否取消","signature":"法（任务）：理"},
+        {"name":"竞候","signature":"法（列<任务>）：任意","deterministic":false,"errors":["任务列表为空","结构化竞候"]}
       ]
     }
   ]

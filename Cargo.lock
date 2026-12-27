@@ -1363,6 +1363,8 @@ dependencies = [
  "proc-macro2",
  "quote",
  "regex",
+ "rustls",
+ "rustls-pki-types",
  "rustyline",
  "semver",
  "serde",

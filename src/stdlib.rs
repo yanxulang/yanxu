@@ -226,6 +226,7 @@ fn process_run_inner(
     let stdout_reader = thread::spawn(move || read_process_output(stdout));
     let stderr_reader = thread::spawn(move || read_process_output(stderr));
     let deadline = Instant::now() + Duration::from_millis(timeout_millis);
+    let mut backoff = Duration::from_micros(200);
     let status = loop {
         if let Some(status) = child
             .try_wait()
@@ -233,12 +234,14 @@ fn process_run_inner(
         {
             break status;
         }
-        if Instant::now() >= deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             let _ = child.kill();
             let _ = child.wait();
             return Err(format!("PROCESS_TIMEOUT：子进程超过 {timeout_millis} 毫秒"));
         }
-        thread::sleep(Duration::from_millis(5));
+        thread::sleep(backoff.min(remaining));
+        backoff = (backoff * 2).min(Duration::from_millis(20));
     };
     if let Some(writer) = stdin_writer {
         let _ = writer.join();
@@ -1800,13 +1803,36 @@ impl Drop for SocketLease {
 pub struct TcpStreamHandle {
     stream: TcpStream,
     read_buffer: Vec<u8>,
+    tls: Option<Box<rustls::ServerConnection>>,
     _lease: SocketLease,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl TcpStreamHandle {
+    fn write_chunk(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if let Some(tls) = self.tls.as_mut() {
+            let mut tls_stream = rustls::Stream::new(tls.as_mut(), &mut self.stream);
+            tls_stream.write(data)
+        } else {
+            self.stream.write(data)
+        }
+    }
+
+    fn read_chunk(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if let Some(tls) = self.tls.as_mut() {
+            let mut tls_stream = rustls::Stream::new(tls.as_mut(), &mut self.stream);
+            tls_stream.read(buf)
+        } else {
+            self.stream.read(buf)
+        }
+    }
 }
 
 #[cfg(not(target_family = "wasm"))]
 #[derive(Debug)]
 pub struct TcpListenerHandle {
     listener: TcpListener,
+    tls_config: Option<Arc<rustls::ServerConfig>>,
     lease: SocketLease,
 }
 
@@ -1905,6 +1931,7 @@ pub fn socket_tcp_connect_guarded(
                 return Ok(SocketHandle::TcpStream(TcpStreamHandle {
                     stream,
                     read_buffer: Vec::new(),
+                    tls: None,
                     _lease: lease,
                 }));
             }
@@ -1966,6 +1993,7 @@ pub fn socket_tcp_listen_guarded(
                 let lease = quota.acquire(true)?;
                 return Ok(SocketHandle::TcpListener(TcpListenerHandle {
                     listener,
+                    tls_config: None,
                     lease,
                 }));
             }
@@ -1985,6 +2013,72 @@ pub fn socket_tcp_listen_guarded(
     ))
 }
 
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn socket_tls_listen_guarded(
+    address: &str,
+    cert_path: &str,
+    key_path: &str,
+    base_dir: &Path,
+    permissions: &crate::permissions::PermissionSet,
+    quota: &SocketQuota,
+) -> Result<SocketHandle, SocketError> {
+    use rustls_pki_types::pem::PemObject as _;
+
+    permissions
+        .check_tcp_listen(address)
+        .map_err(socket_permission_error)?;
+    let cert_resolved = base_dir.join(cert_path);
+    let key_resolved = base_dir.join(key_path);
+    permissions
+        .check_file(&cert_resolved)
+        .map_err(|err| SocketError::new("SOCKET_PERMISSION", err.to_string()))?;
+    permissions
+        .check_file(&key_resolved)
+        .map_err(|err| SocketError::new("SOCKET_PERMISSION", err.to_string()))?;
+
+    let certs: Vec<rustls_pki_types::CertificateDer<'static>> =
+        rustls_pki_types::CertificateDer::pem_file_iter(&cert_resolved)
+            .map_err(|error| {
+                SocketError::new(
+                    "SOCKET_TLS",
+                    format!("读取 TLS 证书文件“{cert_path}”失败：{error}"),
+                )
+            })?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| {
+                SocketError::new(
+                    "SOCKET_TLS",
+                    format!("解析 TLS 证书 PEM 失败：{error}"),
+                )
+            })?;
+    if certs.is_empty() {
+        return Err(SocketError::new(
+            "SOCKET_TLS",
+            format!("TLS 证书文件“{cert_path}”未包含有效证书"),
+        ));
+    }
+    let key = rustls_pki_types::PrivateKeyDer::from_pem_file(&key_resolved).map_err(|error| {
+        SocketError::new(
+            "SOCKET_TLS",
+            format!("读取 TLS 私钥文件“{key_path}”失败：{error}"),
+        )
+    })?;
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let server_config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|error| SocketError::new("SOCKET_TLS", format!("初始化 TLS 协议版本失败：{error}")))?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|error| SocketError::new("SOCKET_TLS", format!("配置 TLS 证书与私钥失败：{error}")))?;
+
+    let mut handle = socket_tcp_listen_guarded(address, permissions, quota)?;
+    if let SocketHandle::TcpListener(ref mut listener_handle) = handle {
+        listener_handle.tls_config = Some(Arc::new(server_config));
+    }
+    Ok(handle)
+}
+
 #[cfg(target_family = "wasm")]
 pub fn socket_tcp_listen(_address: &str) -> Result<SocketHandle, SocketError> {
     Err(socket_unsupported())
@@ -1997,6 +2091,82 @@ pub fn socket_tcp_listen_guarded(
     _quota: &SocketQuota,
 ) -> Result<SocketHandle, SocketError> {
     Err(socket_unsupported())
+}
+
+#[cfg(target_family = "wasm")]
+pub(crate) fn socket_tls_listen_guarded(
+    _address: &str,
+    _cert_path: &str,
+    _key_path: &str,
+    _base_dir: &Path,
+    _permissions: &crate::permissions::PermissionSet,
+    _quota: &SocketQuota,
+) -> Result<SocketHandle, SocketError> {
+    Err(socket_unsupported())
+}
+
+#[cfg(unix)]
+fn wait_listener_readable(listener: &TcpListener, timeout: Duration) -> std::io::Result<bool> {
+    use std::os::fd::AsRawFd as _;
+    #[cfg(target_os = "macos")]
+    type NfdsT = u32;
+    #[cfg(not(target_os = "macos"))]
+    type NfdsT = std::ffi::c_ulong;
+    #[repr(C)]
+    struct PollFd {
+        fd: std::ffi::c_int,
+        events: i16,
+        revents: i16,
+    }
+    const POLLIN: i16 = 0x0001;
+    unsafe extern "C" {
+        fn poll(fds: *mut PollFd, nfds: NfdsT, timeout: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    let timeout_ms = timeout.as_millis().clamp(1, i32::MAX as u128) as std::ffi::c_int;
+    let mut pfd = PollFd {
+        fd: listener.as_raw_fd(),
+        events: POLLIN,
+        revents: 0,
+    };
+    let rc = unsafe { poll(&mut pfd, 1 as NfdsT, timeout_ms) };
+    if rc > 0 {
+        Ok(true)
+    } else if rc == 0 {
+        Ok(false)
+    } else {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            Ok(false)
+        } else {
+            Err(err)
+        }
+    }
+}
+
+#[cfg(windows)]
+fn wait_listener_readable(listener: &TcpListener, timeout: Duration) -> std::io::Result<bool> {
+    use std::os::windows::io::AsRawSocket as _;
+    use windows_sys::Win32::Networking::WinSock::{POLLRDNORM, WSAPOLLFD, WSAPoll};
+    let timeout_ms = timeout.as_millis().clamp(1, i32::MAX as u128) as i32;
+    let mut pfd = WSAPOLLFD {
+        fd: listener.as_raw_socket() as usize,
+        events: POLLRDNORM as i16,
+        revents: 0,
+    };
+    let rc = unsafe { WSAPoll(&mut pfd, 1, timeout_ms) };
+    if rc > 0 {
+        Ok(true)
+    } else if rc == 0 {
+        Ok(false)
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(all(not(unix), not(windows), not(target_family = "wasm")))]
+fn wait_listener_readable(_listener: &TcpListener, timeout: Duration) -> std::io::Result<bool> {
+    std::thread::sleep(timeout.min(Duration::from_millis(5)));
+    Ok(false)
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -2015,31 +2185,60 @@ pub fn socket_accept(
     let deadline = Instant::now() + timeout;
     loop {
         match listener_handle.listener.accept() {
-            Ok((stream, peer)) => {
+            Ok((mut stream, peer)) => {
                 stream.set_nonblocking(false).map_err(|error| {
                     socket_io_error("SOCKET_ACCEPT", "配置已接受 TCP 流", error)
                 })?;
                 stream.set_nodelay(true).map_err(|error| {
                     socket_io_error("SOCKET_ACCEPT", "配置已接受 TCP 流", error)
                 })?;
+                let tls = if let Some(tls_config) = &listener_handle.tls_config {
+                    let mut conn = rustls::ServerConnection::new(tls_config.clone()).map_err(
+                        |error| SocketError::new("SOCKET_TLS", format!("初始化 TLS 服务端连接失败：{error}")),
+                    )?;
+                    while conn.is_handshaking() {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            return Err(SocketError::new(
+                                "SOCKET_TIMEOUT",
+                                "TLS 服务端握手已超过超时上限",
+                            ));
+                        }
+                        stream
+                            .set_read_timeout(Some(remaining))
+                            .map_err(|error| socket_io_error("SOCKET_TLS", "配置 TLS 握手读超时", error))?;
+                        stream
+                            .set_write_timeout(Some(remaining))
+                            .map_err(|error| socket_io_error("SOCKET_TLS", "配置 TLS 握手写超时", error))?;
+                        conn.complete_io(&mut stream).map_err(|error| {
+                            SocketError::new("SOCKET_TLS", format!("TLS 服务端握手失败：{error}"))
+                        })?;
+                    }
+                    Some(Box::new(conn))
+                } else {
+                    None
+                };
                 let lease = listener_handle.lease.quota.acquire(false)?;
                 return Ok((
                     SocketHandle::TcpStream(TcpStreamHandle {
                         stream,
                         read_buffer: Vec::new(),
+                        tls,
                         _lease: lease,
                     }),
                     peer.to_string(),
                 ));
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                if Instant::now() >= deadline {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
                     return Err(SocketError::new(
                         "SOCKET_TIMEOUT",
                         "等待 TCP 连接已超过超时上限",
                     ));
                 }
-                std::thread::sleep(Duration::from_millis(1));
+                wait_listener_readable(&listener_handle.listener, remaining)
+                    .map_err(|error| socket_io_error("SOCKET_ACCEPT", "轮询 TCP 监听器", error))?;
             }
             Err(error) => {
                 return Err(socket_io_error("SOCKET_ACCEPT", "接受 TCP 连接", error));
@@ -2090,8 +2289,7 @@ pub fn socket_send_bytes(
             .set_write_timeout(Some(remaining))
             .map_err(|error| socket_io_error("SOCKET_WRITE", "配置 TCP 写超时", error))?;
         let count = stream_handle
-            .stream
-            .write(&bytes[written..])
+            .write_chunk(&bytes[written..])
             .map_err(|error| socket_io_error("SOCKET_WRITE", "写入 TCP 流", error))?;
         if count == 0 {
             return Err(SocketError::new("SOCKET_WRITE", "写入 TCP 流未产生进度"));
@@ -2141,8 +2339,7 @@ pub fn socket_receive_bytes(
         .map_err(|error| socket_io_error("SOCKET_READ", "配置 TCP 读超时", error))?;
     let mut bytes = vec![0; capacity];
     let length = stream_handle
-        .stream
-        .read(&mut bytes)
+        .read_chunk(&mut bytes)
         .map_err(|error| socket_io_error("SOCKET_READ", "读取 TCP 流", error))?;
     bytes.truncate(length);
     Ok(SocketRead {
@@ -2191,8 +2388,7 @@ pub fn socket_read_exact_bytes(
             .map_err(|error| socket_io_error("SOCKET_READ", "配置 TCP 读超时", error))?;
         let mut chunk = vec![0; capacity - bytes.len()];
         let length = stream_handle
-            .stream
-            .read(&mut chunk)
+            .read_chunk(&mut chunk)
             .map_err(|error| socket_io_error("SOCKET_READ", "精确读取 TCP 流", error))?;
         if length == 0 {
             return Err(SocketError::new(
@@ -2269,8 +2465,7 @@ pub fn socket_receive(
             .max(1);
         let mut bytes = vec![0; read_capacity];
         let length = stream_handle
-            .stream
-            .read(&mut bytes)
+            .read_chunk(&mut bytes)
             .map_err(|error| socket_io_error("SOCKET_READ", "读取 TCP 流", error))?;
         if length == 0 {
             if stream_handle.read_buffer.is_empty() {
@@ -2610,7 +2805,11 @@ pub fn socket_peer_address(_handle: &SocketHandle) -> Result<Option<String>, Soc
 #[cfg(not(target_family = "wasm"))]
 pub fn socket_close(handle: &mut SocketHandle) -> Result<(), SocketError> {
     let previous = std::mem::replace(handle, SocketHandle::Closed);
-    if let SocketHandle::TcpStream(stream) = previous {
+    if let SocketHandle::TcpStream(mut stream) = previous {
+        if let Some(tls) = stream.tls.as_mut() {
+            tls.send_close_notify();
+            let _ = tls.write_tls(&mut stream.stream);
+        }
         match stream.stream.shutdown(Shutdown::Both) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotConnected => {}
@@ -3024,6 +3223,194 @@ pub(crate) fn http_request_bytes_with_options_and_limits_guarded(
         });
     }
     unreachable!("redirect loop returns at its configured bound")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HttpDownloadResult {
+    pub status: u16,
+    pub url: String,
+    pub bytes: u64,
+    pub headers: Vec<(String, String)>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn http_download_to_file_guarded(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: Option<&[u8]>,
+    dest_path: &str,
+    timeout_millis: u64,
+    base_dir: &Path,
+    permissions: &crate::permissions::PermissionSet,
+) -> Result<HttpDownloadResult, NetworkError> {
+    use ureq::ResponseExt as _;
+
+    let mut parsed = Url::parse(url)
+        .map_err(|error| NetworkError::new("NET_URL", format!("网络地址无效：{error}")))?;
+    validate_http_url(&parsed)?;
+    if timeout_millis == 0 {
+        return Err(NetworkError::new("NET_URL", "网络超时须大于零毫秒"));
+    }
+    let resolved_dest = base_dir.join(dest_path);
+    permissions
+        .check_file(&resolved_dest)
+        .map_err(network_permission_error)?;
+    let mut method = ureq::http::Method::from_bytes(method.as_bytes())
+        .map_err(|error| NetworkError::new("NET_PROTOCOL", format!("HTTP 方法无效：{error}")))?;
+    let mut request_headers = validate_request_headers(headers)?;
+    let mut request_body = body.map(<[u8]>::to_vec);
+    let deadline = Instant::now() + Duration::from_millis(timeout_millis);
+    for redirect_count in 0..=HTTP_MAX_REDIRECTS {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(NetworkError::new(
+                "NET_TIMEOUT",
+                "HTTP 下载请求已超过调用级超时上限",
+            ));
+        }
+        permissions
+            .check_network(parsed.as_str())
+            .map_err(network_permission_error)?;
+        let denial = Arc::new(Mutex::new(None));
+        let resolver = PermissionResolver {
+            permissions: permissions.clone(),
+            denial: denial.clone(),
+        };
+        let config = ureq::Agent::config_builder()
+            .timeout_global(Some(remaining))
+            .max_redirects(0)
+            .max_redirects_will_error(false)
+            .http_status_as_error(false)
+            .proxy(None)
+            .build();
+        let agent = ureq::Agent::with_parts(
+            config,
+            ureq::unversioned::transport::DefaultConnector::default(),
+            resolver,
+        );
+        let mut request = ureq::http::Request::builder()
+            .method(method.clone())
+            .uri(parsed.as_str());
+        for (name, value) in &request_headers {
+            request = request.header(name, value);
+        }
+        let request = request
+            .body(request_body.as_deref().unwrap_or_default())
+            .map_err(|error| {
+                NetworkError::new("NET_URL", format!("不能建立 HTTP 请求：{error}"))
+            })?;
+        let mut response = match agent.run(request) {
+            Ok(response) => response,
+            Err(error) => {
+                if let Some(message) = denial.lock().expect("permission denial lock").take() {
+                    return Err(NetworkError::new("NET_PERMISSION", message));
+                }
+                return Err(network_error_from_ureq(error));
+            }
+        };
+        let status = response.status().as_u16();
+        if matches!(status, 301 | 302 | 303 | 307 | 308)
+            && let Some(location) = response.headers().get("location")
+        {
+            if redirect_count == HTTP_MAX_REDIRECTS {
+                return Err(NetworkError::new(
+                    "NET_PROTOCOL",
+                    format!("HTTP 重定向超过 {HTTP_MAX_REDIRECTS} 跳上限"),
+                ));
+            }
+            let location = location
+                .to_str()
+                .map_err(|_| NetworkError::new("NET_PROTOCOL", "HTTP Location 首部不是有效文字"))?;
+            let next = parsed.join(location).map_err(|error| {
+                NetworkError::new("NET_URL", format!("HTTP 重定向地址无效：{error}"))
+            })?;
+            validate_http_url(&next)?;
+            permissions
+                .check_network(next.as_str())
+                .map_err(network_permission_error)?;
+            if !same_http_origin(&parsed, &next) {
+                request_headers.retain(|(name, _)| {
+                    !matches!(
+                        name.as_str(),
+                        "authorization" | "cookie" | "proxy-authorization"
+                    )
+                });
+            }
+            if matches!(status, 301..=303)
+                && method != ureq::http::Method::GET
+                && method != ureq::http::Method::HEAD
+            {
+                method = ureq::http::Method::GET;
+                request_body = None;
+                request_headers.retain(|(name, _)| name != "content-type");
+            }
+            parsed = next;
+            continue;
+        }
+        let final_url = response.get_uri().to_string();
+        let resp_headers = response
+            .headers()
+            .iter()
+            .map(|(name, value)| {
+                (
+                    name.as_str().to_owned(),
+                    value.to_str().unwrap_or("<非文字首部>").to_owned(),
+                )
+            })
+            .collect::<Vec<_>>();
+        if let Some(parent) = resolved_dest.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|error| {
+                NetworkError::new("NET_IO", format!("创建下载父目录失败：{error}"))
+            })?;
+        }
+        let mut out_file = std::fs::File::create(&resolved_dest).map_err(|error| {
+            NetworkError::new("NET_IO", format!("创建下载文件“{dest_path}”失败：{error}"))
+        })?;
+        let mut reader = response.body_mut().as_reader();
+        let mut chunk = [0u8; 64 * 1024];
+        let mut total_bytes = 0u64;
+        loop {
+            let n = reader.read(&mut chunk).map_err(|error| {
+                NetworkError::new("NET_IO", format!("流式读取 HTTP 响应失败：{error}"))
+            })?;
+            if n == 0 {
+                break;
+            }
+            out_file.write_all(&chunk[..n]).map_err(|error| {
+                NetworkError::new("NET_IO", format!("写入下载文件失败：{error}"))
+            })?;
+            total_bytes += n as u64;
+        }
+        out_file.flush().map_err(|error| {
+            NetworkError::new("NET_IO", format!("刷新下载文件失败：{error}"))
+        })?;
+        return Ok(HttpDownloadResult {
+            status,
+            url: final_url,
+            bytes: total_bytes,
+            headers: resp_headers,
+        });
+    }
+    unreachable!("redirect loop returns at its configured bound")
+}
+
+#[cfg(target_family = "wasm")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn http_download_to_file_guarded(
+    _method: &str,
+    _url: &str,
+    _headers: &[(String, String)],
+    _body: Option<&[u8]>,
+    _dest_path: &str,
+    _timeout_millis: u64,
+    _base_dir: &Path,
+    _permissions: &crate::permissions::PermissionSet,
+) -> Result<HttpDownloadResult, NetworkError> {
+    Err(NetworkError::new("NET_UNSUPPORTED", "当前目标平台不支持网络访问"))
 }
 
 #[cfg(not(target_family = "wasm"))]

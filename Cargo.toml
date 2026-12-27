@@ -88,11 +88,13 @@ yanxu-package = { path = "crates/yanxu-package", version = "1.4.0" }
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 goblin = "0.10.7"
 libloading = "0.8"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = { version = "1", features = ["std"] }
 rustyline = "18.0.1"
 ureq = { version = "3.3", default-features = false, features = ["rustls"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 proc-macro2 = "1"
