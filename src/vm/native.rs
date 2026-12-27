@@ -114,6 +114,7 @@ pub(super) enum StandardNative {
     Assert,
     AssertEqual,
     AssertNotNil,
+    AssertThrows,
     PathJoin,
     PathParent,
     PathFileName,

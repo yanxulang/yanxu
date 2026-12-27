@@ -38,6 +38,7 @@ enum NativeKind {
     CancelTask,
     TaskStatus,
     JoinTasks,
+    AssertThrows,
 }
 
 #[derive(Clone, Copy)]
@@ -2052,6 +2053,31 @@ impl Interpreter {
                 Ok(Value::String(task.borrow().status().into()))
             }
             NativeKind::JoinTasks => self.join_tasks(&arguments[0]),
+            NativeKind::AssertThrows => {
+                ensure_callable(&arguments[0], "断言抛错之法")?;
+                let expected = match &arguments[1] {
+                    Value::String(text) => text.clone(),
+                    value => {
+                        return Err(RuntimeError::new(format!(
+                            "“断言抛错”第二个参数须为文，不可收{}",
+                            value.type_name()
+                        )));
+                    }
+                };
+                match self.call(arguments[0].clone(), Vec::new()) {
+                    Ok(_) => Err(RuntimeError::new("断言抛错失败：调用未抛出错误")),
+                    Err(error) => {
+                        let actual = error.message;
+                        if expected.is_empty() || actual.contains(&expected) {
+                            Ok(Value::String(actual))
+                        } else {
+                            Err(RuntimeError::new(format!(
+                                "断言抛错失败：期望错误包含“{expected}”，实得：{actual}"
+                            )))
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -3593,6 +3619,13 @@ fn standard_module(name: &str) -> Result<Rc<YanxuModule>, RuntimeError> {
             define_export_native(&environment, &mut exports, "断言", 2, native_assert);
             define_export_native(&environment, &mut exports, "相等", 2, native_assert_equal);
             define_export_native(&environment, &mut exports, "非空", 2, native_assert_not_nil);
+            define_export_intrinsic(
+                &environment,
+                &mut exports,
+                "断言抛错",
+                2,
+                NativeKind::AssertThrows,
+            );
         }
         "路径" => {
             define_export_native(&environment, &mut exports, "合并", 2, native_path_join);

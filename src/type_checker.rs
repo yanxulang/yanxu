@@ -3281,6 +3281,12 @@ fn standard_module_shape(name: &str) -> Option<ObjectShape> {
                     TypeSet::named("空"),
                 );
             }
+            insert_std_function(
+                &mut shape,
+                "断言抛错",
+                vec![TypeSet::named("法"), TypeSet::named("文")],
+                TypeSet::named("文"),
+            );
         }
         "路径" => {
             insert_std_function(

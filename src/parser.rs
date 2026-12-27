@@ -37,6 +37,20 @@ pub fn parse(tokens: Vec<Token>) -> Result<Vec<Stmt>, ParseError> {
     .program()
 }
 
+/// 带错误恢复的解析入口：遇到语法错误时记录诊断并同步到下一个语句/声明边界，
+/// 返回已经成功解析的部分 AST 与全部语法错误（供 LSP 等编辑器工具使用）。
+pub fn parse_recovering(tokens: Vec<Token>) -> (Vec<Stmt>, Vec<ParseError>) {
+    Parser {
+        tokens,
+        current: 0,
+        scope_depth: 0,
+        statement_depth: 0,
+        expression_depth: 0,
+        type_depth: 0,
+    }
+    .program_recovering()
+}
+
 struct ParsedExpr {
     expr: Expr,
     depth: usize,
@@ -58,6 +72,66 @@ impl Parser {
             statements.push(self.declaration()?);
         }
         Ok(statements)
+    }
+
+    fn program_recovering(&mut self) -> (Vec<Stmt>, Vec<ParseError>) {
+        const MAX_RECOVERED_ERRORS: usize = 64;
+        let mut statements = Vec::new();
+        let mut errors = Vec::new();
+        while !self.check(&TokenKind::Eof) {
+            let start_pos = self.current;
+            self.scope_depth = 0;
+            self.statement_depth = 0;
+            self.expression_depth = 0;
+            self.type_depth = 0;
+            match self.declaration() {
+                Ok(statement) => statements.push(statement),
+                Err(error) => {
+                    errors.push(error);
+                    if errors.len() >= MAX_RECOVERED_ERRORS {
+                        break;
+                    }
+                    self.synchronize(start_pos);
+                }
+            }
+        }
+        (statements, errors)
+    }
+
+    fn synchronize(&mut self, start_pos: usize) {
+        if self.current == start_pos && !self.check(&TokenKind::Eof) {
+            self.advance();
+        }
+        while !self.check(&TokenKind::Eof) {
+            if matches!(
+                self.previous().kind,
+                TokenKind::Semicolon | TokenKind::End
+            ) {
+                return;
+            }
+            if matches!(
+                self.peek().kind,
+                TokenKind::Public
+                    | TokenKind::Let
+                    | TokenKind::Const
+                    | TokenKind::Set
+                    | TokenKind::Function
+                    | TokenKind::Async
+                    | TokenKind::Class
+                    | TokenKind::Protocol
+                    | TokenKind::Import
+                    | TokenKind::If
+                    | TokenKind::While
+                    | TokenKind::For
+                    | TokenKind::Try
+                    | TokenKind::Return
+                    | TokenKind::Print
+                    | TokenKind::Throw
+            ) {
+                return;
+            }
+            self.advance();
+        }
     }
 
     fn declaration(&mut self) -> Result<Stmt, ParseError> {

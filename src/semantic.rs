@@ -144,21 +144,32 @@ impl SemanticIndex {
         let tokens = crate::lexer::scan_named(source, name).map_err(crate::YanxuError::Lex)?;
         let statements = crate::parser::parse(tokens.clone()).map_err(crate::YanxuError::Parse)?;
         crate::resolver::resolve(&statements).map_err(crate::YanxuError::Semantic)?;
+        Ok(Self::from_parts(source, tokens, &statements))
+    }
+
+    /// 容错构建语义索引：即使源码中存在局部未写完的语法错误，仍为所有有效声明建立符号与引用索引。
+    pub fn build_recovering(source: &str, name: &str) -> Option<Self> {
+        let tokens = crate::lexer::scan_named(source, name).ok()?;
+        let (statements, _) = crate::parser::parse_recovering(tokens.clone());
+        Some(Self::from_parts(source, tokens, &statements))
+    }
+
+    fn from_parts(source: &str, tokens: Vec<Token>, statements: &[Stmt]) -> Self {
         let mut builder = Builder {
             source,
             tokens: &tokens,
             symbols: Vec::new(),
             used_declarations: HashSet::new(),
         };
-        builder.statements(&statements, Scope::document(), 0, None, false);
+        builder.statements(statements, Scope::document(), 0, None, false);
         let symbols = builder.symbols;
         let occurrences = resolve_occurrences(&tokens, &symbols);
-        Ok(Self {
+        Self {
             source: source.into(),
             tokens,
             symbols,
             occurrences,
-        })
+        }
     }
 
     pub fn symbols(&self) -> &[Symbol] {

@@ -183,14 +183,12 @@ pub fn run_with_options(
     if options.timeout.is_zero() {
         return Err("超时须大于零".into());
     }
-    let (_, mut paths) = discover_with_root(path)?;
-    if let Some(filter) = options.filter.as_deref() {
-        paths.retain(|path| path.path().to_string_lossy().contains(filter));
-    }
+    let (_, paths) = discover_with_root(path)?;
     if paths.is_empty() {
         return Ok(Vec::new());
     }
 
+    let filter = options.filter.clone();
     let count = paths.len();
     let queue = Arc::new(Mutex::new(VecDeque::from(paths)));
     let (sender, receiver) = mpsc::channel();
@@ -200,13 +198,14 @@ pub fn run_with_options(
         let queue = queue.clone();
         let sender = sender.clone();
         let timeout = options.timeout;
+        let filter = filter.clone();
         worker_handles.push(thread::spawn(move || {
             loop {
                 let path = queue.lock().expect("test queue poisoned").pop_front();
                 let Some(path) = path else {
                     break;
                 };
-                let _ = sender.send(run_case_with_timeout(path, timeout));
+                let _ = sender.send(run_file_cases_with_timeout(path, timeout, filter.as_deref()));
             }
         }));
     }
@@ -214,10 +213,15 @@ pub fn run_with_options(
 
     let mut results = Vec::with_capacity(count);
     let mut failure = None;
+    let mut finished_files = 0usize;
     for _ in 0..count {
         match receiver.recv() {
-            Ok(Ok(result)) => results.push(result),
+            Ok(Ok(file_results)) => {
+                finished_files += 1;
+                results.extend(file_results);
+            }
             Ok(Err(error)) => {
+                finished_files += 1;
                 failure.get_or_insert(error);
             }
             Err(_) => {
@@ -234,7 +238,7 @@ pub fn run_with_options(
     if let Some(error) = failure {
         return Err(error);
     }
-    if results.len() != count {
+    if finished_files != count {
         return Err("测试工作线程没有返回全部结果".into());
     }
     results.sort_by(|left, right| left.path.cmp(&right.path));
@@ -267,16 +271,196 @@ pub fn machine_report(results: &[TestCaseResult]) -> Value {
     })
 }
 
-fn run_case_with_timeout(
+fn discover_test_functions(statements: &[crate::ast::Stmt]) -> Vec<String> {
+    statements
+        .iter()
+        .filter_map(|statement| match &statement.kind {
+            crate::ast::StmtKind::Function { name, params, .. }
+                if params.is_empty()
+                    && (name.starts_with("测试_") || name.starts_with("test_")) =>
+            {
+                Some(name.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn run_file_cases_with_timeout(
     file: crate::package::ResolvedPackageFileSnapshot,
+    timeout: Duration,
+    filter: Option<&str>,
+) -> Result<Vec<TestCaseResult>, String> {
+    let canonical = file.path().to_path_buf();
+    let file_matches = filter.is_none_or(|pattern| canonical.to_string_lossy().contains(pattern));
+    let opened_roots = file.opened_roots();
+    let resolved = file.open().map_err(|error| error.to_string())?;
+    let source = crate::package::read_resolved_module_source_snapshot(resolved)
+        .map_err(|error| format!("不能读取“{}”：{error}", canonical.display()))?;
+    let expected = expectations(&source);
+    let expected_failure = expected_failure(&source);
+    if expected.is_empty() && expected_failure.is_none()
+        && let Ok(statements) = crate::parse_named(&source, canonical.display().to_string())
+    {
+        let functions = discover_test_functions(&statements);
+        if !functions.is_empty() {
+            let mut results = Vec::new();
+            for func_name in functions {
+                let case_label = format!("{}::{func_name}", canonical.display());
+                if !file_matches && !filter.is_none_or(|pattern| case_label.contains(pattern)) {
+                    continue;
+                }
+                let result = run_function_case_with_timeout(
+                    &canonical,
+                    &opened_roots,
+                    &source,
+                    &func_name,
+                    timeout,
+                )?;
+                results.push(result);
+            }
+            return Ok(results);
+        }
+    }
+    if !file_matches {
+        return Ok(Vec::new());
+    }
+    let single = run_loaded_case_with_timeout(
+        canonical,
+        opened_roots,
+        source,
+        expected,
+        expected_failure,
+        timeout,
+    )?;
+    Ok(vec![single])
+}
+
+fn run_function_case_with_timeout(
+    canonical: &Path,
+    opened_roots: &crate::package::TrustedPackageRoots,
+    source: &str,
+    func_name: &str,
     timeout: Duration,
 ) -> Result<TestCaseResult, String> {
     #[cfg(test)]
     let _active = ActiveTestExecution::begin();
-    let path = file.path().to_path_buf();
+    let case_path = PathBuf::from(format!("{}::{func_name}", canonical.display()));
     let started = Instant::now();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run_case(file, started, timeout)
+        let mut combined = String::with_capacity(source.len() + func_name.len() + 16);
+        combined.push_str(source);
+        if !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        combined.push_str(func_name);
+        combined.push_str("（）；\n");
+        let mut vm = Vm::silent();
+        let default_budget = ExecutionBudget::default();
+        vm.set_budget(ExecutionBudget::new(
+            u64::MAX,
+            default_budget.max_call_depth,
+            default_budget.max_collection_elements,
+        ));
+        let execution = match crate::parse_named(&combined, canonical.display().to_string()) {
+            Ok(statements) => match bytecode::compile(&statements) {
+                Ok(chunk) => {
+                    let remaining = timeout
+                        .checked_sub(started.elapsed())
+                        .ok_or_else(|| "EXECUTION_TIMEOUT：读取和解析已耗尽测试时间预算".to_string())?;
+                    if remaining.is_zero() {
+                        return Err("EXECUTION_TIMEOUT：读取和解析已耗尽测试时间预算".into());
+                    }
+                    vm.set_time_limit(remaining);
+                    vm.execute_in_directory_with_opened_roots(
+                        &chunk,
+                        canonical.parent().unwrap_or_else(|| Path::new(".")),
+                        opened_roots,
+                    )
+                    .map_err(|error| error.to_string())
+                }
+                Err(error) => Err(error.to_string()),
+            },
+            Err(error) => Err(error.to_string()),
+        };
+        let (passed, status, detail) = match execution {
+            Ok(_) => (true, TestStatus::Passed, format!("测试函数 {func_name} 通过")),
+            Err(error) => (false, TestStatus::Failed, error),
+        };
+        Ok(TestCaseResult {
+            path: case_path.clone(),
+            passed,
+            status,
+            detail,
+            duration_ms: 0,
+        })
+    }))
+    .unwrap_or_else(|_| {
+        Ok(TestCaseResult {
+            path: case_path.clone(),
+            passed: false,
+            status: TestStatus::Failed,
+            detail: "测试执行时发生内部恐慌".into(),
+            duration_ms: 0,
+        })
+    });
+    let elapsed = started.elapsed();
+    let timed_out = elapsed >= timeout
+        || result
+            .as_ref()
+            .is_ok_and(|case| !case.passed && case.detail.contains("EXECUTION_TIMEOUT"));
+    if timed_out {
+        Ok(TestCaseResult {
+            path: case_path,
+            passed: false,
+            status: TestStatus::TimedOut,
+            detail: format!("超过 {} 毫秒", timeout.as_millis()),
+            duration_ms: elapsed.as_millis(),
+        })
+    } else {
+        result.map(|mut result| {
+            result.duration_ms = elapsed.as_millis();
+            result
+        })
+    }
+}
+
+#[cfg(test)]
+fn run_case_with_timeout(
+    file: crate::package::ResolvedPackageFileSnapshot,
+    timeout: Duration,
+) -> Result<TestCaseResult, String> {
+    let canonical = file.path().to_path_buf();
+    let opened_roots = file.opened_roots();
+    let resolved = file.open().map_err(|error| error.to_string())?;
+    let source = crate::package::read_resolved_module_source_snapshot(resolved)
+        .map_err(|error| format!("不能读取“{}”：{error}", canonical.display()))?;
+    let expected = expectations(&source);
+    let expected_failure = expected_failure(&source);
+    run_loaded_case_with_timeout(
+        canonical,
+        opened_roots,
+        source,
+        expected,
+        expected_failure,
+        timeout,
+    )
+}
+
+fn run_loaded_case_with_timeout(
+    canonical: PathBuf,
+    opened_roots: crate::package::TrustedPackageRoots,
+    source: String,
+    expected: Vec<String>,
+    expected_failure: Option<String>,
+    timeout: Duration,
+) -> Result<TestCaseResult, String> {
+    #[cfg(test)]
+    let _active = ActiveTestExecution::begin();
+    let path = canonical.clone();
+    let started = Instant::now();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_case(canonical, opened_roots, source, expected, expected_failure, started, timeout)
     }))
     .unwrap_or_else(|_| {
         Ok(TestCaseResult {
@@ -309,17 +493,14 @@ fn run_case_with_timeout(
 }
 
 fn run_case(
-    file: crate::package::ResolvedPackageFileSnapshot,
+    canonical: PathBuf,
+    opened_roots: crate::package::TrustedPackageRoots,
+    source: String,
+    expected: Vec<String>,
+    expected_failure: Option<String>,
     started: Instant,
     timeout: Duration,
 ) -> Result<TestCaseResult, String> {
-    let canonical = file.path().to_path_buf();
-    let opened_roots = file.opened_roots();
-    let resolved = file.open().map_err(|error| error.to_string())?;
-    let source = crate::package::read_resolved_module_source_snapshot(resolved)
-        .map_err(|error| format!("不能读取“{}”：{error}", canonical.display()))?;
-    let expected = expectations(&source);
-    let expected_failure = expected_failure(&source);
     let mut vm = Vm::silent();
     let default_budget = ExecutionBudget::default();
     vm.set_budget(ExecutionBudget::new(
