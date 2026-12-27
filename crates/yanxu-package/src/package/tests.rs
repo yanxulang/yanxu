@@ -6,6 +6,7 @@ mod pack_snapshot;
 mod registry_vendor;
 mod resolution;
 mod security_git;
+mod unit_coverage;
 
 pub(super) fn temp(name: &str) -> PathBuf {
     let unique = SystemTime::now()
