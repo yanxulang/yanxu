@@ -6,17 +6,51 @@ use std::process::ExitCode;
 use std::sync::OnceLock;
 use yanxu::budget::ExecutionBudget;
 use yanxu::interpreter::Interpreter;
-use yanxu::run_file_with;
+use yanxu::vm::Vm;
+use yanxu::{parse_named, run_file_with};
 
 fn fail(message: impl AsRef<str>) -> ExitCode {
     eprintln!("{}", message.as_ref());
     ExitCode::from(1)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EngineMode {
+    Vm,
+    Interpreter,
+}
+
 static MAX_STEPS_OVERRIDE: OnceLock<u64> = OnceLock::new();
+static ENGINE_OVERRIDE: OnceLock<EngineMode> = OnceLock::new();
 
 pub(crate) fn set_max_steps_override(max_steps: u64) {
     let _ = MAX_STEPS_OVERRIDE.set(max_steps);
+}
+
+pub(crate) fn set_engine_override(engine: EngineMode) {
+    let _ = ENGINE_OVERRIDE.set(engine);
+}
+
+pub(crate) fn parse_engine_mode(raw: &str) -> Result<EngineMode, String> {
+    let trimmed = raw.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "vm" | "bytecode" | "虚拟机" | "字节码" => Ok(EngineMode::Vm),
+        "interpreter" | "tree" | "解释器" | "树解释器" => Ok(EngineMode::Interpreter),
+        _ => Err(format!(
+            "不支持的执行引擎“{trimmed}”；请使用 vm（默认）或 interpreter"
+        )),
+    }
+}
+
+/// 命令行 --engine 优先，其次 YANXU_ENGINE 环境变量；未设置时默认使用字节码 VM。
+pub(crate) fn configured_engine() -> Result<EngineMode, String> {
+    if let Some(engine) = ENGINE_OVERRIDE.get() {
+        return Ok(*engine);
+    }
+    match env::var("YANXU_ENGINE") {
+        Ok(raw) if !raw.trim().is_empty() => parse_engine_mode(&raw),
+        _ => Ok(EngineMode::Vm),
+    }
 }
 
 pub(crate) fn parse_max_steps(raw: &str) -> Result<u64, String> {
@@ -52,6 +86,58 @@ pub(crate) fn configured_budget() -> Result<Option<ExecutionBudget>, String> {
         },
     };
     Ok(max_steps.map(budget_for_max_steps))
+}
+
+fn module_manifest_error(error: yanxu::package::ManifestError) -> String {
+    if error.code() == "PACKAGE000" {
+        error.to_string()
+    } else {
+        format!(
+            "[{}] {}：{}",
+            error.code(),
+            error.path.display(),
+            error.diagnostic_message()
+        )
+    }
+}
+
+pub(crate) fn run_file_vm(
+    vm: &mut Vm,
+    path: impl AsRef<Path>,
+) -> Result<ExitCode, String> {
+    let requested = path.as_ref();
+    let requested_absolute = if requested.is_absolute() {
+        requested.to_path_buf()
+    } else {
+        env::current_dir()
+            .map_err(|error| format!("不能定位当前目录：{error}"))?
+            .join(requested)
+    };
+    let current_base = requested_absolute
+        .parent()
+        .unwrap_or_else(|| Path::new("."));
+    let mut roots = yanxu::package::TrustedPackageRoots::default();
+    let (resolved, _) = roots
+        .resolve_import_file(current_base, &requested_absolute, false)
+        .map_err(module_manifest_error)?;
+    let canonical = resolved.path().to_path_buf();
+    let resolved = resolved.open().map_err(module_manifest_error)?;
+    let source = yanxu::package::read_resolved_module_source_snapshot(resolved)
+        .map_err(|error| format!("不能读取“{}”：{error}", canonical.display()))?;
+    let statements =
+        parse_named(&source, canonical.display().to_string()).map_err(|error| error.to_string())?;
+    let chunk = yanxu::bytecode::compile(&statements).map_err(|error| error.to_string())?;
+    let directory = canonical.parent().unwrap_or_else(|| Path::new("."));
+    match vm.execute_in_directory(&chunk, directory) {
+        Ok(_) => Ok(ExitCode::SUCCESS),
+        Err(error) => {
+            if let Some(code) = error.process_exit_code() {
+                Ok(ExitCode::from((code & 0xff) as u8))
+            } else {
+                Err(error.to_string())
+            }
+        }
+    }
 }
 
 pub(crate) fn package_info(path: &str) -> ExitCode {
@@ -113,6 +199,10 @@ pub(crate) fn package_info(path: &str) -> ExitCode {
 }
 
 pub(crate) fn package_run(path: &str, arguments: &[String]) -> ExitCode {
+    let engine = match configured_engine() {
+        Ok(engine) => engine,
+        Err(message) => return fail(message),
+    };
     let manifest = match yanxu::package::discover(path) {
         Ok(Some(manifest)) => manifest,
         Ok(None) => return fail(format!("未找到 {}", yanxu::package::MANIFEST_NAME)),
@@ -130,24 +220,38 @@ pub(crate) fn package_run(path: &str, arguments: &[String]) -> ExitCode {
         Err(error) => return fail(error.to_string()),
     };
     let manifest_max_steps = manifest.build.max_steps();
-    let mut interpreter = Interpreter::with_permissions(manifest.permissions);
-    match configured_budget() {
-        Ok(Some(budget)) => interpreter.set_budget(budget),
-        Ok(None) => {
-            if let Some(max_steps) = manifest_max_steps {
-                interpreter.set_budget(budget_for_max_steps(max_steps));
+    let effective_budget = match configured_budget() {
+        Ok(Some(budget)) => Some(budget),
+        Ok(None) => manifest_max_steps.map(budget_for_max_steps),
+        Err(message) => return fail(message),
+    };
+    match engine {
+        EngineMode::Vm => {
+            let mut vm = Vm::with_permissions(manifest.permissions);
+            if let Some(budget) = effective_budget {
+                vm.set_budget(budget);
+            }
+            vm.set_arguments(arguments.to_vec());
+            match run_file_vm(&mut vm, entry) {
+                Ok(code) => code,
+                Err(error) => fail(error),
             }
         }
-        Err(message) => return fail(message),
-    }
-    interpreter.set_arguments(arguments.to_vec());
-    match run_file_with(&mut interpreter, entry) {
-        Ok(_) => ExitCode::SUCCESS,
-        Err(error) => {
-            if let Some(code) = error.process_exit_code() {
-                ExitCode::from((code & 0xff) as u8)
-            } else {
-                fail(error.to_string())
+        EngineMode::Interpreter => {
+            let mut interpreter = Interpreter::with_permissions(manifest.permissions);
+            if let Some(budget) = effective_budget {
+                interpreter.set_budget(budget);
+            }
+            interpreter.set_arguments(arguments.to_vec());
+            match run_file_with(&mut interpreter, entry) {
+                Ok(_) => ExitCode::SUCCESS,
+                Err(error) => {
+                    if let Some(code) = error.process_exit_code() {
+                        ExitCode::from((code & 0xff) as u8)
+                    } else {
+                        fail(error.to_string())
+                    }
+                }
             }
         }
     }

@@ -2,8 +2,8 @@
 //!
 //! 传输和消息结构遵循 Debug Adapter Protocol 的核心约定，支持初始化、启动、
 //! 源码断点、继续、单步（`next`/`stepIn`/`stepOut`）、调用栈、作用域变量及断开。
-//! 默认通过树解释器运行，亦可通过 `launch.arguments.runtime = "vm"`（或 `"虚拟机"`）
-//! 在字节码虚拟机上调试，两者共享一致的语句前快照协议。
+//! 默认通过字节码虚拟机（`vm`）运行，亦可通过 `launch.arguments.runtime = "interpreter"`
+//! （或 `"解释器"`）切回树解释器调试，两者共享一致的语句前快照协议。
 
 use crate::interpreter::{DebugHook, DebugSnapshot, Interpreter};
 use crate::vm::Vm;
@@ -51,7 +51,7 @@ impl<R: BufRead + 'static, W: Write + 'static> Protocol<R, W> {
             writer,
             sequence: 1,
             program: None,
-            runtime: DebugRuntime::Interpreter,
+            runtime: DebugRuntime::Vm,
             breakpoints: HashMap::new(),
             stop_on_entry: false,
             step_depth: None,
@@ -97,12 +97,12 @@ impl<R: BufRead + 'static, W: Write + 'static> Protocol<R, W> {
                     .pointer("/arguments/runtime")
                     .and_then(Value::as_str)
                 {
-                    None | Some("interpreter" | "解释器") => DebugRuntime::Interpreter,
-                    Some("vm" | "bytecode" | "虚拟机") => DebugRuntime::Vm,
+                    None | Some("vm" | "bytecode" | "虚拟机") => DebugRuntime::Vm,
+                    Some("interpreter" | "解释器") => DebugRuntime::Interpreter,
                     Some(other) => {
                         self.respond_error(
                             request,
-                            &format!("不支持的调试运行时“{other}”，仅支持 interpreter 或 vm"),
+                            &format!("不支持的调试运行时“{other}”，仅支持 vm 或 interpreter"),
                         )?;
                         return Ok(RequestAction::Continue);
                     }
@@ -612,10 +612,14 @@ mod tests {
         )
         .unwrap();
 
-        let trace_for = |runtime: &str| {
+        let trace_for = |runtime: Option<&str>| {
+            let launch_args = match runtime {
+                Some(rt) => json!({"program": program, "runtime": rt}),
+                None => json!({"program": program}),
+            };
             let messages = [
                 json!({"seq":1,"type":"request","command":"initialize","arguments":{}}),
-                json!({"seq":2,"type":"request","command":"launch","arguments":{"program":program,"runtime":runtime}}),
+                json!({"seq":2,"type":"request","command":"launch","arguments":launch_args}),
                 json!({"seq":3,"type":"request","command":"setBreakpoints","arguments":{"source":{"path":helper},"breakpoints":[{"line":3}]}}),
                 json!({"seq":4,"type":"request","command":"configurationDone","arguments":{}}),
                 json!({"seq":5,"type":"request","command":"stackTrace","arguments":{"threadId":1}}),
@@ -630,10 +634,16 @@ mod tests {
             run_dap_session(&messages)
         };
 
-        let interp_events = trace_for("interpreter");
-        let vm_events = trace_for("vm");
+        let default_events = trace_for(None);
+        let interp_events = trace_for(Some("interpreter"));
+        let vm_events = trace_for(Some("vm"));
+        assert_eq!(default_events, vm_events);
 
-        for (label, events) in [("interpreter", &interp_events), ("vm", &vm_events)] {
+        for (label, events) in [
+            ("default", &default_events),
+            ("interpreter", &interp_events),
+            ("vm", &vm_events),
+        ] {
             let stopped: Vec<&str> = events
                 .iter()
                 .filter(|m| m["type"] == "event" && m["event"] == "stopped")

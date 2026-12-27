@@ -1,6 +1,8 @@
 //! `.yx` 规格测试发现、并发执行与报告。
 
-use crate::interpreter::Interpreter;
+use crate::budget::ExecutionBudget;
+use crate::bytecode;
+use crate::vm::Vm;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -286,7 +288,11 @@ fn run_case_with_timeout(
         })
     });
     let elapsed = started.elapsed();
-    if elapsed >= timeout {
+    let timed_out = elapsed >= timeout
+        || result
+            .as_ref()
+            .is_ok_and(|case| !case.passed && case.detail.contains("EXECUTION_TIMEOUT"));
+    if timed_out {
         Ok(TestCaseResult {
             path,
             passed: false,
@@ -314,28 +320,36 @@ fn run_case(
         .map_err(|error| format!("不能读取“{}”：{error}", canonical.display()))?;
     let expected = expectations(&source);
     let expected_failure = expected_failure(&source);
-    let mut interpreter = Interpreter::silent();
+    let mut vm = Vm::silent();
+    let default_budget = ExecutionBudget::default();
+    vm.set_budget(ExecutionBudget::new(
+        u64::MAX,
+        default_budget.max_call_depth,
+        default_budget.max_collection_elements,
+    ));
     let execution = match crate::parse_named(&source, canonical.display().to_string()) {
-        Ok(statements) => {
-            let remaining = timeout
-                .checked_sub(started.elapsed())
-                .ok_or_else(|| "EXECUTION_TIMEOUT：读取和解析已耗尽测试时间预算".to_string())?;
-            if remaining.is_zero() {
-                return Err("EXECUTION_TIMEOUT：读取和解析已耗尽测试时间预算".into());
-            }
-            interpreter.set_time_limit(remaining);
-            interpreter
-                .execute_in_directory_with_opened_roots(
-                    &statements,
+        Ok(statements) => match bytecode::compile(&statements) {
+            Ok(chunk) => {
+                let remaining = timeout
+                    .checked_sub(started.elapsed())
+                    .ok_or_else(|| "EXECUTION_TIMEOUT：读取和解析已耗尽测试时间预算".to_string())?;
+                if remaining.is_zero() {
+                    return Err("EXECUTION_TIMEOUT：读取和解析已耗尽测试时间预算".into());
+                }
+                vm.set_time_limit(remaining);
+                vm.execute_in_directory_with_opened_roots(
+                    &chunk,
                     canonical.parent().unwrap_or_else(|| Path::new(".")),
                     &opened_roots,
                 )
-                .map_err(crate::YanxuError::Runtime)
-        }
-        Err(error) => Err(error),
+                .map_err(|error| error.to_string())
+            }
+            Err(error) => Err(error.to_string()),
+        },
+        Err(error) => Err(error.to_string()),
     };
     let (raw_passed, detail) = match execution {
-        Ok(_) if expected.is_empty() || expected == interpreter.output() => (
+        Ok(_) if expected.is_empty() || expected == vm.output() => (
             true,
             if expected.is_empty() {
                 "执行成功".into()
@@ -345,9 +359,9 @@ fn run_case(
         ),
         Ok(_) => (
             false,
-            format!("期望 {:?}，实得 {:?}", expected, interpreter.output()),
+            format!("期望 {:?}，实得 {:?}", expected, vm.output()),
         ),
-        Err(error) => (false, error.to_string()),
+        Err(error) => (false, error),
     };
 
     let (passed, status, detail) = match (expected_failure, raw_passed) {
