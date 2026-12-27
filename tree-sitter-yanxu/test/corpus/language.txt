@@ -473,4 +473,83 @@
           (expression
             (identifier)))))))
 
+==================
+Lambda、字符串插值、默认变长参数与解构
+==================
 
+法 拼接（前：文，隔：文 为 「-」，...段：文）：文 则
+    定 翻 为 法（项）=> 插「{前}{隔}{项}」；
+    定 （甲，【首，...余】） 为 （前，段）；
+    归 翻（首）；
+终
+
+---
+
+(source_file
+  (function_declaration
+    name: (identifier)
+    (parameter
+      (identifier)
+      (type_annotation
+        (type
+          (named_type
+            (type_path
+              (identifier))))))
+    (parameter
+      (identifier)
+      (type_annotation
+        (type
+          (named_type
+            (type_path
+              (identifier)))))
+      (expression
+        (string)))
+    (parameter
+      (identifier)
+      (type_annotation
+        (type
+          (named_type
+            (type_path
+              (identifier))))))
+    (type_annotation
+      (type
+        (named_type
+          (type_path
+            (identifier)))))
+    (declaration
+      (identifier)
+      (expression
+        (lambda_expression
+          (parameter
+            (identifier))
+          (expression
+            (interpolated_string
+              (interpolation
+                (expression
+                  (identifier)))
+              (interpolation
+                (expression
+                  (identifier)))
+              (interpolation
+                (expression
+                  (identifier))))))))
+    (declaration
+      (tuple_pattern
+        (identifier)
+        (list_pattern
+          (identifier)
+          (rest_pattern
+            (identifier))))
+      (expression
+        (tuple
+          (expression
+            (identifier))
+          (expression
+            (identifier)))))
+    (return_statement
+      (expression
+        (call_expression
+          (expression
+            (identifier))
+          (expression
+            (identifier)))))))

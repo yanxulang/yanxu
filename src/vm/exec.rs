@@ -5,7 +5,7 @@ use crate::bytecode::{
     ProtocolPrototype,
 };
 use crate::source::Span;
-use crate::type_model::{ModuleId, RuntimeType, TypeId, TypeLink};
+use crate::type_model::{ModuleId, RuntimeType, RuntimeTypePath, TypeId, TypeLink};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -345,6 +345,17 @@ pub(super) enum ExecOp {
     BuildList(u32),
     BuildTuple(u32),
     BuildMap(u32),
+    FormatString(u32),
+    CheckLen {
+        is_tuple: bool,
+        min: u32,
+        exact: bool,
+    },
+    SliceRest {
+        prefix: u32,
+        suffix: u32,
+    },
+    IndexFromEnd(u32),
     Index,
     IndexLocalLocal {
         obj: u16,
@@ -373,6 +384,7 @@ pub(super) enum ExecOp {
     IsType(u32),
     JumpIfFalse(u32),
     JumpIfTrue(u32),
+    JumpIfArgPresent(u32),
     Jump(u32),
     LoopExit(u32),
     MakeClosure(u32),
@@ -410,6 +422,9 @@ pub(super) struct ExecFunction {
     pub(super) return_subject: Rc<str>,
     pub(super) param_names: Vec<Rc<str>>,
     pub(super) param_types: Vec<Option<FastType>>,
+    pub(super) min_arity: usize,
+    pub(super) variadic: bool,
+    pub(super) variadic_elem_type: Option<FastType>,
     pub(super) return_type: Option<FastType>,
     pub(super) exec_chunk: Rc<ExecChunk>,
     pub(super) span: Span,
@@ -463,6 +478,21 @@ impl ExecFunction {
         let name: Rc<str> = Rc::from(proto.name.as_str());
         let frame_name: Rc<str> = Rc::from(format!("法“{}”", proto.name));
         let return_subject: Rc<str> = Rc::from(format!("法“{}”之归值", proto.name));
+        let variadic = proto.parameters.last().is_some_and(|p| p.variadic);
+        let min_arity = proto
+            .parameters
+            .iter()
+            .filter(|p| !p.has_default && !p.variadic)
+            .count();
+        let variadic_elem_type = if variadic {
+            proto
+                .parameters
+                .last()
+                .and_then(|p| p.type_ref.as_ref())
+                .map(FastType::from_runtime)
+        } else {
+            None
+        };
         let param_names = proto
             .parameters
             .iter()
@@ -471,7 +501,21 @@ impl ExecFunction {
         let param_types = proto
             .parameters
             .iter()
-            .map(|param| param.type_ref.as_ref().map(FastType::from_runtime))
+            .map(|param| {
+                if param.variadic {
+                    param.type_ref.as_ref().map(|elem| {
+                        FastType::from_runtime(&RuntimeType::Generic {
+                            base: TypeLink {
+                                source: RuntimeTypePath::new(vec!["列".into()]),
+                                target: None,
+                            },
+                            arguments: vec![elem.clone()],
+                        })
+                    })
+                } else {
+                    param.type_ref.as_ref().map(FastType::from_runtime)
+                }
+            })
             .collect::<Vec<_>>();
         let return_type = proto.return_type.as_ref().map(FastType::from_runtime);
         let has_this_slot = proto.owner_class.is_some() && !proto.is_static;
@@ -489,6 +533,9 @@ impl ExecFunction {
             return_subject,
             param_names,
             param_types,
+            min_arity,
+            variadic,
+            variadic_elem_type,
             return_type,
             exec_chunk,
             span: proto.span.clone(),
@@ -497,6 +544,31 @@ impl ExecFunction {
             is_async: proto.is_async,
             visibility: proto.visibility,
         })
+    }
+
+    pub(super) fn fixed_arity(&self) -> usize {
+        if self.variadic {
+            self.param_names.len().saturating_sub(1)
+        } else {
+            self.param_names.len()
+        }
+    }
+
+    pub(super) fn accepts_arity(&self, count: usize) -> bool {
+        if count < self.min_arity {
+            return false;
+        }
+        self.variadic || count <= self.param_names.len()
+    }
+
+    pub(super) fn arity_description(&self) -> String {
+        if self.variadic {
+            format!("至少 {}", self.min_arity)
+        } else if self.min_arity == self.param_names.len() {
+            format!("{}", self.param_names.len())
+        } else {
+            format!("{} 至 {}", self.min_arity, self.param_names.len())
+        }
     }
 }
 
@@ -857,6 +929,21 @@ fn lower_common_op(
         Instruction::BuildList(count) => ExecOp::BuildList(*count as u32),
         Instruction::BuildTuple(count) => ExecOp::BuildTuple(*count as u32),
         Instruction::BuildMap(count) => ExecOp::BuildMap(*count as u32),
+        Instruction::FormatString(count) => ExecOp::FormatString(*count as u32),
+        Instruction::CheckLen {
+            is_tuple,
+            min,
+            exact,
+        } => ExecOp::CheckLen {
+            is_tuple: *is_tuple,
+            min: *min as u32,
+            exact: *exact,
+        },
+        Instruction::SliceRest { prefix, suffix } => ExecOp::SliceRest {
+            prefix: *prefix as u32,
+            suffix: *suffix as u32,
+        },
+        Instruction::IndexFromEnd(offset) => ExecOp::IndexFromEnd(*offset as u32),
         Instruction::Index => ExecOp::Index,
         Instruction::Slice => ExecOp::Slice,
         Instruction::SetIndex => ExecOp::SetIndex,
@@ -876,6 +963,7 @@ fn lower_common_op(
         Instruction::IsType(rt) => ExecOp::IsType(push_type(Some(rt))),
         Instruction::JumpIfFalse(target) => ExecOp::JumpIfFalse(*target as u32),
         Instruction::JumpIfTrue(target) => ExecOp::JumpIfTrue(*target as u32),
+        Instruction::JumpIfArgPresent(target) => ExecOp::JumpIfArgPresent(*target as u32),
         Instruction::Jump(target) => ExecOp::Jump(*target as u32),
         Instruction::LoopExit {
             target,
@@ -977,6 +1065,7 @@ fn can_use_fast_slots(code: &[Instruction]) -> bool {
             Instruction::Jump(target)
             | Instruction::JumpIfFalse(target)
             | Instruction::JumpIfTrue(target)
+            | Instruction::JumpIfArgPresent(target)
             | Instruction::IteratorNext(target) => {
                 if *target > len {
                     return false;
@@ -1029,6 +1118,7 @@ fn fuse_fast_slot_ops(ops: &mut [ExecOp], loop_exits: &[LoopExitSpec]) {
             ExecOp::Jump(target)
             | ExecOp::JumpIfFalse(target)
             | ExecOp::JumpIfTrue(target)
+            | ExecOp::JumpIfArgPresent(target)
             | ExecOp::IteratorNext(target)
             | ExecOp::TryBegin(target)
             | ExecOp::FinallyBegin(target) => Some(target as usize),
@@ -1143,6 +1233,7 @@ fn find_empty_scope_pairs(code: &[Instruction]) -> Vec<bool> {
             Instruction::Jump(t)
             | Instruction::JumpIfFalse(t)
             | Instruction::JumpIfTrue(t)
+            | Instruction::JumpIfArgPresent(t)
             | Instruction::IteratorNext(t)
             | Instruction::TryBegin(t) => {
                 if *t > len {

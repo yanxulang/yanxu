@@ -1,5 +1,15 @@
 use crate::source::Span;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InterpTokenPart {
+    Literal(String),
+    Expr {
+        source: String,
+        line: usize,
+        column: usize,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum TokenKind {
@@ -12,6 +22,7 @@ pub enum TokenKind {
     Comma,
     Colon,
     Dot,
+    DotDotDot,
     Semicolon,
     Pipe,
     Question,
@@ -40,6 +51,7 @@ pub enum TokenKind {
     GreaterGreaterGreaterEqual,
     Bang,
     EqualEqual,
+    FatArrow,
     BangEqual,
     Greater,
     GreaterEqual,
@@ -47,6 +59,7 @@ pub enum TokenKind {
     LessEqual,
     Identifier(String),
     String(String),
+    InterpString(Vec<InterpTokenPart>),
     Int(i64),
     Number(f64),
     Let,

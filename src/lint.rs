@@ -1,6 +1,6 @@
 //! 非破坏性默认静态 Lint（仅产出警告，不影响既有代码编译与退出码）。
 
-use crate::ast::{Expr, ExprKind, Stmt, StmtKind};
+use crate::ast::{Expr, ExprKind, InterpolationPart, LambdaBody, Stmt, StmtKind};
 use crate::source::Span;
 use std::collections::{HashMap, HashSet};
 
@@ -125,6 +125,30 @@ impl LintAnalyzer {
                     scope.insert(name.clone(), ScopeSlot::Shadowed);
                 }
             }
+            StmtKind::Destructure {
+                pattern,
+                value,
+                mutable,
+            } => {
+                self.visit_expr(value);
+                for (name, span) in pattern.bound_names() {
+                    if in_function {
+                        let id = self.bindings.len();
+                        self.bindings.push(LocalBinding {
+                            name: name.to_owned(),
+                            mutable: *mutable,
+                            span: span.clone(),
+                            used: false,
+                            mutated: false,
+                        });
+                        if let Some(scope) = self.scopes.last_mut() {
+                            scope.insert(name.to_owned(), ScopeSlot::Local(id));
+                        }
+                    } else if let Some(scope) = self.scopes.last_mut() {
+                        scope.insert(name.to_owned(), ScopeSlot::Shadowed);
+                    }
+                }
+            }
             StmtKind::Set { target, value } => {
                 self.visit_expr(value);
                 match &target.kind {
@@ -228,11 +252,15 @@ impl LintAnalyzer {
                     scope.insert(name.clone(), ScopeSlot::Shadowed);
                 }
                 let start_bindings = self.bindings.len();
-                let mut param_scope = HashMap::new();
+                self.scopes.push(HashMap::new());
                 for param in params {
-                    param_scope.insert(param.name.clone(), ScopeSlot::Shadowed);
+                    if let Some(default) = &param.default {
+                        self.visit_expr(default);
+                    }
+                    if let Some(scope) = self.scopes.last_mut() {
+                        scope.insert(param.name.clone(), ScopeSlot::Shadowed);
+                    }
                 }
-                self.scopes.push(param_scope);
                 self.visit_block(body, true);
                 self.scopes.pop();
                 self.emit_function_binding_warnings(start_bindings);
@@ -303,6 +331,31 @@ impl LintAnalyzer {
     fn visit_expr(&mut self, expr: &Expr) {
         match &expr.kind {
             ExprKind::Literal(_) | ExprKind::This | ExprKind::Super { .. } => {}
+            ExprKind::StringInterpolation(parts) => {
+                for part in parts {
+                    if let InterpolationPart::Expr(inner) = part {
+                        self.visit_expr(inner);
+                    }
+                }
+            }
+            ExprKind::Lambda { params, body, .. } => {
+                let start_bindings = self.bindings.len();
+                self.scopes.push(HashMap::new());
+                for param in params {
+                    if let Some(default) = &param.default {
+                        self.visit_expr(default);
+                    }
+                    if let Some(scope) = self.scopes.last_mut() {
+                        scope.insert(param.name.clone(), ScopeSlot::Shadowed);
+                    }
+                }
+                match body {
+                    LambdaBody::Expr(inner) => self.visit_expr(inner),
+                    LambdaBody::Block(stmts) => self.visit_block(stmts, true),
+                }
+                self.scopes.pop();
+                self.emit_function_binding_warnings(start_bindings);
+            }
             ExprKind::Variable(name) => self.mark_used(name),
             ExprKind::List(items) | ExprKind::Tuple(items) => {
                 for item in items {

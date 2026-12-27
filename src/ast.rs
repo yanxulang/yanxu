@@ -138,11 +138,86 @@ impl TypeRef {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Parameter {
     pub name: String,
     pub type_ref: Option<TypeRef>,
+    pub default: Option<Expr>,
+    pub variadic: bool,
     pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum InterpolationPart {
+    Literal(String),
+    Expr(Box<Expr>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum LambdaBody {
+    Expr(Box<Expr>),
+    Block(Vec<Stmt>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pattern {
+    pub kind: PatternKind,
+    pub span: Span,
+}
+
+impl Pattern {
+    pub fn new(kind: PatternKind, span: Span) -> Self {
+        Self { kind, span }
+    }
+
+    pub fn bound_names(&self) -> Vec<(&str, &Span)> {
+        let mut names = Vec::new();
+        self.collect_bound_names(&mut names);
+        names
+    }
+
+    fn collect_bound_names<'a>(&'a self, out: &mut Vec<(&'a str, &'a Span)>) {
+        match &self.kind {
+            PatternKind::Wildcard => {}
+            PatternKind::Identifier { name, .. } => out.push((name.as_str(), &self.span)),
+            PatternKind::Tuple(items) => {
+                for item in items {
+                    item.collect_bound_names(out);
+                }
+            }
+            PatternKind::List {
+                prefix,
+                rest,
+                suffix,
+            } => {
+                for item in prefix {
+                    item.collect_bound_names(out);
+                }
+                if let Some(rest_pat) = rest {
+                    rest_pat.collect_bound_names(out);
+                }
+                for item in suffix {
+                    item.collect_bound_names(out);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum PatternKind {
+    Wildcard,
+    Identifier {
+        name: String,
+        type_ref: Option<TypeRef>,
+    },
+    Tuple(Vec<Pattern>),
+    List {
+        prefix: Vec<Pattern>,
+        rest: Option<Box<Pattern>>,
+        suffix: Vec<Pattern>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -189,6 +264,7 @@ impl Expr {
 #[non_exhaustive]
 pub enum ExprKind {
     Literal(Literal),
+    StringInterpolation(Vec<InterpolationPart>),
     Variable(String),
     This,
     Super {
@@ -197,6 +273,12 @@ pub enum ExprKind {
     List(Vec<Expr>),
     Tuple(Vec<Expr>),
     Map(Vec<(Expr, Expr)>),
+    Lambda {
+        params: Vec<Parameter>,
+        return_type: Option<TypeRef>,
+        body: LambdaBody,
+        is_async: bool,
+    },
     Unary {
         operator: TokenKind,
         right: Box<Expr>,
@@ -261,6 +343,11 @@ pub enum StmtKind {
     Let {
         name: String,
         type_ref: Option<TypeRef>,
+        value: Expr,
+        mutable: bool,
+    },
+    Destructure {
+        pattern: Pattern,
         value: Expr,
         mutable: bool,
     },

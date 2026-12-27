@@ -14,7 +14,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(not(target_family = "wasm"))]
-const SUMMARY_CACHE_SCHEMA_VERSION: u32 = 2;
+const SUMMARY_CACHE_SCHEMA_VERSION: u32 = 3;
 #[cfg(not(target_family = "wasm"))]
 const SUMMARY_CACHE_DIR_NAME: &str = "type-summary-v1";
 #[cfg(not(target_family = "wasm"))]
@@ -84,7 +84,7 @@ enum CachedStaticType {
     Map(Box<CachedTypeSet>, Box<CachedTypeSet>),
     Iterator(Box<CachedTypeSet>),
     Iterable(Box<CachedTypeSet>),
-    Function(Vec<CachedTypeSet>, Box<CachedTypeSet>),
+    Function(Box<CachedFunctionType>),
     Task(Box<CachedTypeSet>),
 }
 
@@ -96,6 +96,10 @@ struct CachedTypeSet {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CachedFunctionType {
     params: Vec<CachedTypeSet>,
+    #[serde(default)]
+    min_arity: Option<usize>,
+    #[serde(default)]
+    variadic: Option<CachedTypeSet>,
     result: CachedTypeSet,
 }
 
@@ -184,13 +188,9 @@ impl CachedStaticType {
             StaticType::Iterable(inner) => {
                 Self::Iterable(Box::new(CachedTypeSet::from_type_set(inner)?))
             }
-            StaticType::Function(params, result) => Self::Function(
-                params
-                    .iter()
-                    .map(CachedTypeSet::from_type_set)
-                    .collect::<Option<Vec<_>>>()?,
-                Box::new(CachedTypeSet::from_type_set(result)?),
-            ),
+            StaticType::Function(function) => {
+                Self::Function(Box::new(CachedFunctionType::from_function(function)?))
+            }
             StaticType::Task(inner) => Self::Task(Box::new(CachedTypeSet::from_type_set(inner)?)),
             // Type variables are internal to generic builtin schemes and never belong
             // in persisted module interfaces; fail closed if encountered.
@@ -216,10 +216,7 @@ impl CachedStaticType {
             }
             Self::Iterator(inner) => StaticType::Iterator(Box::new(inner.to_type_set())),
             Self::Iterable(inner) => StaticType::Iterable(Box::new(inner.to_type_set())),
-            Self::Function(params, result) => StaticType::Function(
-                params.iter().map(CachedTypeSet::to_type_set).collect(),
-                Box::new(result.to_type_set()),
-            ),
+            Self::Function(function) => StaticType::Function(Box::new(function.to_function())),
             Self::Task(inner) => StaticType::Task(Box::new(inner.to_type_set())),
         }
     }
@@ -253,19 +250,29 @@ impl CachedTypeSet {
 
 impl CachedFunctionType {
     fn from_function(function: &FunctionType) -> Option<Self> {
+        let variadic = match &function.variadic {
+            Some(ty) => Some(CachedTypeSet::from_type_set(ty)?),
+            None => None,
+        };
         Some(Self {
             params: function
                 .params
                 .iter()
                 .map(CachedTypeSet::from_type_set)
                 .collect::<Option<Vec<_>>>()?,
+            min_arity: Some(function.min_arity),
+            variadic,
             result: CachedTypeSet::from_type_set(&function.result)?,
         })
     }
 
     fn to_function(&self) -> FunctionType {
+        let params: Vec<TypeSet> = self.params.iter().map(CachedTypeSet::to_type_set).collect();
+        let min_arity = self.min_arity.unwrap_or(params.len()).min(params.len());
         FunctionType {
-            params: self.params.iter().map(CachedTypeSet::to_type_set).collect(),
+            params,
+            min_arity,
+            variadic: self.variadic.as_ref().map(CachedTypeSet::to_type_set),
             result: self.result.to_type_set(),
         }
     }

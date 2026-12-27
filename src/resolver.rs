@@ -1,4 +1,4 @@
-use crate::ast::{Expr, ExprKind, Stmt, StmtKind};
+use crate::ast::{Expr, ExprKind, InterpolationPart, LambdaBody, Stmt, StmtKind};
 use crate::source::Span;
 use std::collections::HashSet;
 use std::fmt;
@@ -50,9 +50,10 @@ impl Resolver {
 
     fn statement(&mut self, statement: &Stmt) -> Result<(), SemanticError> {
         match &statement.kind {
-            StmtKind::Let { value, .. } | StmtKind::Throw(value) | StmtKind::Print(value) => {
-                self.expression(value)
-            }
+            StmtKind::Let { value, .. }
+            | StmtKind::Destructure { value, .. }
+            | StmtKind::Throw(value)
+            | StmtKind::Print(value) => self.expression(value),
             StmtKind::Set { target, value } | StmtKind::CompoundSet { target, value, .. } => {
                 self.expression(target)?;
                 self.expression(value)
@@ -113,6 +114,9 @@ impl Resolver {
                             format!("法“{name}”重复使用参数“{}”", parameter.name),
                             parameter.span.clone(),
                         ));
+                    }
+                    if let Some(default) = &parameter.default {
+                        self.expression(default)?;
                     }
                 }
                 let params: Vec<String> = params.iter().map(|param| param.name.clone()).collect();
@@ -235,6 +239,40 @@ impl Resolver {
     fn expression(&mut self, expression: &Expr) -> Result<(), SemanticError> {
         match &expression.kind {
             ExprKind::Literal(_) | ExprKind::Variable(_) => Ok(()),
+            ExprKind::StringInterpolation(parts) => {
+                for part in parts {
+                    if let InterpolationPart::Expr(expr) = part {
+                        self.expression(expr)?;
+                    }
+                }
+                Ok(())
+            }
+            ExprKind::Lambda { params, body, .. } => {
+                let mut names = HashSet::new();
+                for parameter in params {
+                    if !names.insert(parameter.name.clone()) {
+                        return Err(self.error(
+                            format!("匿名法重复使用参数“{}”", parameter.name),
+                            parameter.span.clone(),
+                        ));
+                    }
+                    if let Some(default) = &parameter.default {
+                        self.expression(default)?;
+                    }
+                }
+                let param_names: Vec<String> =
+                    params.iter().map(|param| param.name.clone()).collect();
+                let saved_loop_depth = self.loop_depth;
+                self.loop_depth = 0;
+                self.function_depth += 1;
+                let result = match body {
+                    LambdaBody::Expr(expr) => self.expression(expr),
+                    LambdaBody::Block(stmts) => self.scope(stmts, &param_names),
+                };
+                self.function_depth -= 1;
+                self.loop_depth = saved_loop_depth;
+                result
+            }
             ExprKind::This => {
                 if self.class_depth == 0 {
                     Err(self.error("“此”只能用于类之法内", expression.span.clone()))
@@ -303,6 +341,11 @@ fn declared_names(statement: &Stmt) -> Vec<(String, Span)> {
         | StmtKind::Function { name, .. }
         | StmtKind::Class { name, .. }
         | StmtKind::Protocol { name, .. } => vec![(name.clone(), statement.span.clone())],
+        StmtKind::Destructure { pattern, .. } => pattern
+            .bound_names()
+            .into_iter()
+            .map(|(name, span)| (name.to_owned(), span.clone()))
+            .collect(),
         StmtKind::Import { alias, .. } => vec![(alias.clone(), statement.span.clone())],
         StmtKind::ImportMembers { members, .. } => members
             .iter()

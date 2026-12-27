@@ -362,12 +362,17 @@ fn package_member_completion_items(
     let public = statements
         .iter()
         .filter(|statement| statement.public)
-        .filter_map(|statement| match &statement.kind {
+        .flat_map(|statement| match &statement.kind {
             crate::ast::StmtKind::Let { name, .. }
             | crate::ast::StmtKind::Function { name, .. }
             | crate::ast::StmtKind::Class { name, .. }
-            | crate::ast::StmtKind::Protocol { name, .. } => Some(name.as_str()),
-            _ => None,
+            | crate::ast::StmtKind::Protocol { name, .. } => vec![name.as_str()],
+            crate::ast::StmtKind::Destructure { pattern, .. } => pattern
+                .bound_names()
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect(),
+            _ => Vec::new(),
         })
         .collect::<std::collections::HashSet<_>>();
     if session
@@ -3457,7 +3462,7 @@ fn classify_semantic_token(
             }
             Some((7, 0)) // variable
         }
-        TokenKind::String(_) => Some((9, 0)),
+        TokenKind::String(_) | TokenKind::InterpString(_) => Some((9, 0)),
         TokenKind::Int(_) | TokenKind::Number(_) => Some((10, 0)),
         TokenKind::Plus
         | TokenKind::Minus
@@ -3485,6 +3490,8 @@ fn classify_semantic_token(
         | TokenKind::GreaterGreaterGreaterEqual
         | TokenKind::Bang
         | TokenKind::EqualEqual
+        | TokenKind::FatArrow
+        | TokenKind::DotDotDot
         | TokenKind::BangEqual
         | TokenKind::Less
         | TokenKind::LessEqual

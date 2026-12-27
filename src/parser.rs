@@ -1,9 +1,10 @@
 use crate::ast::{
-    Expr, ExprKind, FieldDecl, Literal, Parameter, Stmt, StmtKind, TypeKind, TypePath,
-    TypePathSegment, TypeRef, Visibility,
+    Expr, ExprKind, FieldDecl, InterpolationPart, LambdaBody, Literal, Parameter, Pattern,
+    PatternKind, Stmt, StmtKind, TypeKind, TypePath, TypePathSegment, TypeRef, Visibility,
 };
 use crate::source::Span;
-use crate::token::{Token, TokenKind};
+use crate::token::{InterpTokenPart, Token, TokenKind};
+use std::collections::HashSet;
 use std::fmt;
 
 const MAX_SYNTAX_DEPTH: usize = 32;
@@ -146,6 +147,7 @@ impl Parser {
             if !matches!(
                 statement.kind,
                 StmtKind::Let { .. }
+                    | StmtKind::Destructure { .. }
                     | StmtKind::Function { .. }
                     | StmtKind::Class { .. }
                     | StmtKind::Protocol { .. }
@@ -180,11 +182,17 @@ impl Parser {
         if self.matches(&TokenKind::Const) {
             return self.let_statement(self.previous().span.clone(), false);
         }
-        if self.matches(&TokenKind::Function) {
-            return self.function_statement(self.previous().span.clone(), false);
+        if self.check(&TokenKind::Function)
+            && !matches!(self.peek_offset_kind(1), Some(TokenKind::LeftParen))
+        {
+            let start = self.advance().span.clone();
+            return self.function_statement(start, false);
         }
-        if self.matches(&TokenKind::Async) {
-            let start = self.previous().span.clone();
+        if self.check(&TokenKind::Async)
+            && !(matches!(self.peek_offset_kind(1), Some(TokenKind::Function))
+                && matches!(self.peek_offset_kind(2), Some(TokenKind::LeftParen)))
+        {
+            let start = self.advance().span.clone();
             self.consume(&TokenKind::Function, "“异”之后须有“法”")?;
             return self.function_statement(start, true);
         }
@@ -201,6 +209,31 @@ impl Parser {
     }
 
     fn let_statement(&mut self, start: Span, mutable: bool) -> Result<Stmt, ParseError> {
+        if self.check(&TokenKind::LeftParen) || self.check(&TokenKind::LeftBracket) {
+            let pattern = self.binding_pattern(0)?;
+            let mut seen = HashSet::new();
+            for (name, span) in pattern.bound_names() {
+                if !seen.insert(name) {
+                    return Err(ParseError {
+                        message: format!("解构模式中变量名“{name}”重复"),
+                        line: span.line,
+                        column: span.column,
+                        span: span.clone(),
+                    });
+                }
+            }
+            self.consume(&TokenKind::Be, "解构模式之后须有“为”")?;
+            let value = self.expression()?;
+            self.end_statement()?;
+            return Ok(self.stmt(
+                start,
+                StmtKind::Destructure {
+                    pattern,
+                    value,
+                    mutable,
+                },
+            ));
+        }
         let (name, _) = self.identifier_token(if mutable {
             "“令”之后须有变量名"
         } else {
@@ -221,25 +254,169 @@ impl Parser {
         ))
     }
 
-    fn function_statement(&mut self, start: Span, is_async: bool) -> Result<Stmt, ParseError> {
-        let (name, _) = self.identifier_token("“法”之后须有函数名")?;
-        self.consume(&TokenKind::LeftParen, "函数名之后须有左括号")?;
+    fn binding_pattern(&mut self, depth: usize) -> Result<Pattern, ParseError> {
+        if depth >= MAX_SYNTAX_DEPTH {
+            return Err(self.error_here(SYNTAX_DEPTH_ERROR));
+        }
+        if self.matches(&TokenKind::LeftParen) {
+            let open = self.previous().span.clone();
+            if self.check(&TokenKind::RightParen) {
+                return Err(self.error_here("解构元组至少须有一项"));
+            }
+            let first = self.binding_pattern(depth + 1)?;
+            if !self.matches(&TokenKind::Comma) {
+                return Err(
+                    self.error_here("解构元组须以逗号分隔多项，单元素元组请写为“（名称，）”")
+                );
+            }
+            let mut items = vec![first];
+            while !self.check(&TokenKind::RightParen) {
+                items.push(self.binding_pattern(depth + 1)?);
+                if !self.matches(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            let close = self
+                .consume(&TokenKind::RightParen, "解构元组末尾须有右括号")?
+                .span
+                .clone();
+            return Ok(Pattern::new(
+                PatternKind::Tuple(items),
+                open.through(&close),
+            ));
+        }
+        if self.matches(&TokenKind::LeftBracket) {
+            let open = self.previous().span.clone();
+            let mut prefix = Vec::new();
+            let mut rest: Option<Box<Pattern>> = None;
+            let mut suffix = Vec::new();
+            if !self.check(&TokenKind::RightBracket) {
+                loop {
+                    if self.matches(&TokenKind::DotDotDot) {
+                        let dots_span = self.previous().span.clone();
+                        if rest.is_some() {
+                            return Err(ParseError {
+                                message: "列表解构模式至多只能有一个“...”剩余绑定".into(),
+                                line: dots_span.line,
+                                column: dots_span.column,
+                                span: dots_span,
+                            });
+                        }
+                        let (name, name_span) =
+                            self.identifier_token("“...”之后须有剩余绑定名或“_”")?;
+                        if name == "_" {
+                            rest = Some(Box::new(Pattern::new(
+                                PatternKind::Wildcard,
+                                dots_span.through(&name_span),
+                            )));
+                        } else {
+                            let type_ref = self.optional_type_ref()?;
+                            let end_span = type_ref
+                                .as_ref()
+                                .map_or_else(|| name_span.clone(), |ty| ty.span.clone());
+                            rest = Some(Box::new(Pattern::new(
+                                PatternKind::Identifier { name, type_ref },
+                                dots_span.through(&end_span),
+                            )));
+                        }
+                    } else {
+                        let item = self.binding_pattern(depth + 1)?;
+                        if rest.is_some() {
+                            suffix.push(item);
+                        } else {
+                            prefix.push(item);
+                        }
+                    }
+                    if !self.matches(&TokenKind::Comma) {
+                        break;
+                    }
+                    if self.check(&TokenKind::RightBracket) {
+                        break;
+                    }
+                }
+            }
+            let close = self
+                .consume(&TokenKind::RightBracket, "解构列表末尾须有右方括号")?
+                .span
+                .clone();
+            return Ok(Pattern::new(
+                PatternKind::List {
+                    prefix,
+                    rest,
+                    suffix,
+                },
+                open.through(&close),
+            ));
+        }
+        let (name, span) = self.identifier_token("解构模式此处须有绑定名、“_”或嵌套模式")?;
+        if name == "_" {
+            return Ok(Pattern::new(PatternKind::Wildcard, span));
+        }
+        let type_ref = self.optional_type_ref()?;
+        let full_span = type_ref
+            .as_ref()
+            .map_or_else(|| span.clone(), |ty| span.through(&ty.span));
+        Ok(Pattern::new(
+            PatternKind::Identifier { name, type_ref },
+            full_span,
+        ))
+    }
+
+    fn parse_parameters(&mut self, allow_defaults: bool) -> Result<Vec<Parameter>, ParseError> {
         let mut params = Vec::new();
+        let mut seen_default = false;
+        let mut seen_variadic = false;
         if !self.check(&TokenKind::RightParen) {
             loop {
                 if params.len() >= 255 {
                     return Err(self.error_here("函数至多可收 255 个参数"));
                 }
+                if seen_variadic {
+                    return Err(self.error_here("变长参数须为最后一个参数"));
+                }
+                let variadic_span = if self.matches(&TokenKind::DotDotDot) {
+                    Some(self.previous().span.clone())
+                } else {
+                    None
+                };
+                let variadic = variadic_span.is_some();
                 let (param_name, param_span) = self.identifier_token("此处须有参数名")?;
                 let type_ref = self.optional_type_ref()?;
-                let span = type_ref.as_ref().map_or_else(
-                    || param_span.clone(),
-                    |type_ref| param_span.through(&type_ref.span),
-                );
+                let default = if self.matches(&TokenKind::Be) {
+                    if !allow_defaults {
+                        return Err(self.error_previous("协之法签名不可含默认参数值"));
+                    }
+                    if variadic {
+                        return Err(self.error_previous("变长参数不可设置默认值"));
+                    }
+                    seen_default = true;
+                    Some(self.expression()?)
+                } else {
+                    if !variadic && seen_default {
+                        return Err(ParseError {
+                            message: "必选参数不可出现在默认参数之后".into(),
+                            line: param_span.line,
+                            column: param_span.column,
+                            span: param_span,
+                        });
+                    }
+                    None
+                };
+                if variadic {
+                    seen_variadic = true;
+                }
+                let start_span = variadic_span.unwrap_or_else(|| param_span.clone());
+                let end_span = default
+                    .as_ref()
+                    .map(|expr| expr.span.clone())
+                    .or_else(|| type_ref.as_ref().map(|ty| ty.span.clone()))
+                    .unwrap_or(param_span);
                 params.push(Parameter {
                     name: param_name,
                     type_ref,
-                    span,
+                    default,
+                    variadic,
+                    span: start_span.through(&end_span),
                 });
                 if !self.matches(&TokenKind::Comma) {
                     break;
@@ -249,6 +426,13 @@ impl Parser {
                 }
             }
         }
+        Ok(params)
+    }
+
+    fn function_statement(&mut self, start: Span, is_async: bool) -> Result<Stmt, ParseError> {
+        let (name, _) = self.identifier_token("“法”之后须有函数名")?;
+        self.consume(&TokenKind::LeftParen, "函数名之后须有左括号")?;
+        let params = self.parse_parameters(true)?;
         self.consume(&TokenKind::RightParen, "参数之后须有右括号")?;
         let return_type = self.optional_type_ref()?;
         self.consume(&TokenKind::Then, "函数正文之前须有“则”")?;
@@ -408,25 +592,7 @@ impl Parser {
     fn protocol_method(&mut self, start: Span, is_async: bool) -> Result<Stmt, ParseError> {
         let (name, _) = self.identifier_token("“法”之后须有签名名")?;
         self.consume(&TokenKind::LeftParen, "法签名名之后须有左括号")?;
-        let mut params = Vec::new();
-        if !self.check(&TokenKind::RightParen) {
-            loop {
-                let (param_name, param_span) = self.identifier_token("此处须有参数名")?;
-                let type_ref = self.optional_type_ref()?;
-                let span = type_ref.as_ref().map_or_else(
-                    || param_span.clone(),
-                    |type_ref| param_span.through(&type_ref.span),
-                );
-                params.push(Parameter {
-                    name: param_name,
-                    type_ref,
-                    span,
-                });
-                if !self.matches(&TokenKind::Comma) {
-                    break;
-                }
-            }
-        }
+        let params = self.parse_parameters(false)?;
         self.consume(&TokenKind::RightParen, "法签名参数之后须有右括号")?;
         let return_type = self.optional_type_ref()?;
         self.end_statement()?;
@@ -975,6 +1141,12 @@ impl Parser {
             TokenKind::String(value) => {
                 self.parsed_expr(ExprKind::Literal(Literal::String(value)), span, 1)
             }
+            TokenKind::InterpString(parts) => self.interp_string_expression(parts, span),
+            TokenKind::Function => self.lambda_expression(span, false),
+            TokenKind::Async => {
+                self.consume(&TokenKind::Function, "“异”之后须有“法”")?;
+                self.lambda_expression(span, true)
+            }
             TokenKind::Identifier(name) => self.parsed_expr(ExprKind::Variable(name), span, 1),
             TokenKind::This => self.parsed_expr(ExprKind::This, span, 1),
             TokenKind::Super => {
@@ -992,6 +1164,95 @@ impl Parser {
                 span,
             }),
         }
+    }
+
+    fn interp_string_expression(
+        &mut self,
+        parts: Vec<InterpTokenPart>,
+        span: Span,
+    ) -> Result<ParsedExpr, ParseError> {
+        let mut parsed_parts = Vec::with_capacity(parts.len());
+        let mut max_depth = 0usize;
+        for part in parts {
+            match part {
+                InterpTokenPart::Literal(text) => {
+                    parsed_parts.push(InterpolationPart::Literal(text));
+                }
+                InterpTokenPart::Expr {
+                    source,
+                    line,
+                    column,
+                } => {
+                    let tokens =
+                        crate::lexer::scan_fragment(&source, span.source.clone(), line, column)
+                            .map_err(|error| ParseError {
+                                message: error.message,
+                                line: error.line,
+                                column: error.column,
+                                span: error.span,
+                            })?;
+                    let mut sub = Parser {
+                        tokens,
+                        current: 0,
+                        scope_depth: self.scope_depth,
+                        statement_depth: self.statement_depth,
+                        expression_depth: self.expression_depth,
+                        type_depth: self.type_depth,
+                    };
+                    let expr = sub.parsed_expression()?;
+                    if !sub.check(&TokenKind::Eof) {
+                        return Err(sub.error_here("插值占位中只能包含单个表达式"));
+                    }
+                    max_depth = max_depth.max(expr.depth);
+                    parsed_parts.push(InterpolationPart::Expr(Box::new(expr.expr)));
+                }
+            }
+        }
+        self.parsed_expr(
+            ExprKind::StringInterpolation(parsed_parts),
+            span,
+            max_depth.saturating_add(1),
+        )
+    }
+
+    fn lambda_expression(&mut self, start: Span, is_async: bool) -> Result<ParsedExpr, ParseError> {
+        self.consume(&TokenKind::LeftParen, "匿名法“法”之后须有左括号")?;
+        let params = self.parse_parameters(true)?;
+        self.consume(&TokenKind::RightParen, "匿名法参数之后须有右括号")?;
+        let return_type = self.optional_type_ref()?;
+        if self.matches(&TokenKind::FatArrow) {
+            let body = self.parsed_expression()?;
+            let span = start.through(&body.expr.span);
+            let depth = body.depth.saturating_add(1);
+            return self.parsed_expr(
+                ExprKind::Lambda {
+                    params,
+                    return_type,
+                    body: LambdaBody::Expr(Box::new(body.expr)),
+                    is_async,
+                },
+                span,
+                depth,
+            );
+        }
+        if self.matches(&TokenKind::Then) {
+            let body = self.block_until(&[TokenKind::End])?;
+            let close = self
+                .consume(&TokenKind::End, "匿名法正文末尾须有“终”")?
+                .span
+                .clone();
+            return self.parsed_expr(
+                ExprKind::Lambda {
+                    params,
+                    return_type,
+                    body: LambdaBody::Block(body),
+                    is_async,
+                },
+                start.through(&close),
+                1,
+            );
+        }
+        Err(self.error_here("匿名法参数之后须有“=>”或“则”"))
     }
 
     fn group_or_tuple(&mut self, open: Span) -> Result<ParsedExpr, ParseError> {
@@ -1296,6 +1557,12 @@ impl Parser {
 
     fn peek(&self) -> &Token {
         &self.tokens[self.current]
+    }
+
+    fn peek_offset_kind(&self, offset: usize) -> Option<&TokenKind> {
+        self.tokens
+            .get(self.current + offset)
+            .map(|token| &token.kind)
     }
 
     fn previous(&self) -> &Token {

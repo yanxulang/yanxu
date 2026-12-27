@@ -1370,8 +1370,14 @@ fn render_parameters(output: &mut String, parameters: &[Parameter], context: &Ty
     }
     output.push_str("参数：\n\n");
     for parameter in parameters {
+        let prefix = if parameter.variadic { "..." } else { "" };
+        let suffix = if parameter.default.is_some() {
+            "（可选）"
+        } else {
+            ""
+        };
         output.push_str(&format!(
-            "- `{}`：{}\n",
+            "- `{prefix}{}`：{}{suffix}\n",
             parameter.name,
             context.render_optional(parameter.type_ref.as_ref())
         ));
@@ -1671,7 +1677,8 @@ fn render_builtin_types(output: &mut String) {
 
 fn render_parameter_plain(parameter: &Parameter) -> String {
     format!(
-        "{}{}",
+        "{}{}{}",
+        if parameter.variadic { "..." } else { "" },
         parameter.name,
         render_type_plain(parameter.type_ref.as_ref())
     )

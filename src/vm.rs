@@ -57,6 +57,7 @@ pub enum VmValue {
     Socket(Rc<RefCell<crate::stdlib::SocketHandle>>),
     NativeModuleV2(Rc<native_abi_v2::NativeExtensionV2>),
     NativeResource(u64),
+    MissingArg,
 }
 
 impl fmt::Debug for VmValue {
@@ -73,7 +74,7 @@ impl PartialEq for VmValue {
 
 impl VmValue {
     fn truthy(&self) -> bool {
-        !matches!(self, Self::Nil | Self::Bool(false))
+        !matches!(self, Self::Nil | Self::Bool(false) | Self::MissingArg)
     }
 
     pub fn type_name(&self) -> String {
@@ -98,6 +99,7 @@ impl VmValue {
             Self::Socket(_) => "套接字".into(),
             Self::NativeModuleV2(_) => "原生模块".into(),
             Self::NativeResource(_) => "原生资源".into(),
+            Self::MissingArg => "<缺失参数>".into(),
         }
     }
 
@@ -185,6 +187,7 @@ impl VmValue {
             }
             Self::NativeModuleV2(module) => write!(formatter, "<原生模块 {}>", module.name()),
             Self::NativeResource(handle) => write!(formatter, "<原生资源 {handle}>"),
+            Self::MissingArg => formatter.write_str("<缺失参数>"),
         }
     }
 }
@@ -2325,6 +2328,15 @@ impl Vm {
                     }
                     None => Err(error(&exec.spans[offset], "值栈为空")),
                 },
+                ExecOp::JumpIfArgPresent(target) => match self.stack.pop() {
+                    Some(value) => {
+                        if !matches!(value, VmValue::MissingArg) {
+                            ip = target as usize;
+                        }
+                        Ok(())
+                    }
+                    None => Err(error(&exec.spans[offset], "值栈为空")),
+                },
                 ExecOp::Jump(target) => {
                     ip = target as usize;
                     Ok(())
@@ -2349,13 +2361,13 @@ impl Vm {
 
                         if let Some((closure, instance)) = fast_call_kind {
                             let func = &closure.function;
-                            if arg_count != func.param_names.len() {
+                            if !func.accepts_arity(arg_count) {
                                 Err(error(
                                     &exec.spans[offset],
                                     format!(
                                         "“{}”应收 {} 个参数，实得 {} 个",
                                         func.name,
-                                        func.param_names.len(),
+                                        func.arity_description(),
                                         arg_count
                                     ),
                                 ))
@@ -2629,6 +2641,137 @@ impl Vm {
                             self.stack.push(map_val);
                             Ok(())
                         })
+                }
+                ExecOp::FormatString(count) => {
+                    let count = count as usize;
+                    let span = &exec.spans[offset];
+                    self.take(count, span).and_then(|values| {
+                        use std::fmt::Write as _;
+                        let mut buf = String::new();
+                        for value in &values {
+                            let _ = write!(buf, "{value}");
+                        }
+                        let result = VmValue::String(buf);
+                        self.ensure_value_budget_fast(&result, span)?;
+                        self.stack.push(result);
+                        Ok(())
+                    })
+                }
+                ExecOp::CheckLen {
+                    is_tuple,
+                    min,
+                    exact,
+                } => {
+                    let min = min as usize;
+                    let span = &exec.spans[offset];
+                    match self.stack.last() {
+                        Some(VmValue::Tuple(items)) if is_tuple => {
+                            let len = items.len();
+                            if (exact && len != min) || (!exact && len < min) {
+                                Err(error(
+                                    span,
+                                    if exact {
+                                        format!("解构元须含 {min} 项，实含 {len} 项")
+                                    } else {
+                                        format!("解构元须至少含 {min} 项，实含 {len} 项")
+                                    },
+                                ))
+                            } else {
+                                Ok(())
+                            }
+                        }
+                        Some(VmValue::List(items)) if !is_tuple => {
+                            let len = items.borrow().len();
+                            if (exact && len != min) || (!exact && len < min) {
+                                Err(error(
+                                    span,
+                                    if exact {
+                                        format!("解构列须含 {min} 项，实含 {len} 项")
+                                    } else {
+                                        format!("解构列须至少含 {min} 项，实含 {len} 项")
+                                    },
+                                ))
+                            } else {
+                                Ok(())
+                            }
+                        }
+                        Some(value) => Err(error(
+                            span,
+                            format!(
+                                "解构须为{}，实为 {}",
+                                if is_tuple { "元" } else { "列" },
+                                value.type_name()
+                            ),
+                        )),
+                        None => Err(error(span, "值栈为空")),
+                    }
+                }
+                ExecOp::SliceRest { prefix, suffix } => {
+                    let prefix = prefix as usize;
+                    let suffix = suffix as usize;
+                    let span = &exec.spans[offset];
+                    match self.stack.pop() {
+                        Some(VmValue::List(items)) => {
+                            let rest = {
+                                let borrow = items.borrow();
+                                let len = borrow.len();
+                                if prefix + suffix > len {
+                                    Err(error(
+                                        span,
+                                        format!(
+                                            "解构列须至少含 {} 项，实含 {len} 项",
+                                            prefix + suffix
+                                        ),
+                                    ))
+                                } else {
+                                    Ok(borrow[prefix..len - suffix].to_vec())
+                                }
+                            };
+                            rest.and_then(|rest_items| {
+                                self.resources
+                                    .check_collection(rest_items.len())
+                                    .map_err(|message| error(span, message))?;
+                                let list = self.alloc_list(rest_items);
+                                self.stack.push(list);
+                                Ok(())
+                            })
+                        }
+                        Some(value) => Err(error(
+                            span,
+                            format!("解构须为列，实为 {}", value.type_name()),
+                        )),
+                        None => Err(error(span, "值栈为空")),
+                    }
+                }
+                ExecOp::IndexFromEnd(from_end) => {
+                    let from_end = from_end as usize;
+                    let span = &exec.spans[offset];
+                    match self.stack.pop() {
+                        Some(VmValue::List(items)) => {
+                            let borrow = items.borrow();
+                            if from_end == 0 || from_end > borrow.len() {
+                                Err(error(span, "列表下标越界"))
+                            } else {
+                                let value = borrow[borrow.len() - from_end].clone();
+                                drop(borrow);
+                                self.stack.push(value);
+                                Ok(())
+                            }
+                        }
+                        Some(VmValue::Tuple(items)) => {
+                            if from_end == 0 || from_end > items.len() {
+                                Err(error(span, "元组下标越界"))
+                            } else {
+                                self.stack.push(items[items.len() - from_end].clone());
+                                Ok(())
+                            }
+                        }
+                        Some(value) => Err(error(
+                            span,
+                            format!("{}不可按尾部下标读取", value.type_name()),
+                        )),
+                        None => Err(error(span, "值栈为空")),
+                    }
                 }
                 ExecOp::Index => match (self.stack.pop(), self.stack.pop()) {
                     (Some(index), Some(object)) => {
@@ -3538,8 +3681,11 @@ impl Vm {
             ));
         }
 
+        let fixed = func.fixed_arity();
+        let provided_fixed = arg_count.min(fixed);
+
         // Validate parameter types before mutating stack/locals so errors leave caller stack intact.
-        for (idx, param_type) in func.param_types.iter().enumerate() {
+        for (idx, param_type) in func.param_types.iter().take(provided_fixed).enumerate() {
             if let Some(expected) = param_type {
                 let value = &self.stack[callee_idx + 1 + idx];
                 match expected.fast_matches(value) {
@@ -3564,10 +3710,65 @@ impl Vm {
                 }
             }
         }
+        if func.variadic
+            && arg_count > fixed
+            && let Some(elem_type) = &func.variadic_elem_type
+        {
+            let var_name = &func.param_names[fixed];
+            for idx in fixed..arg_count {
+                let value = &self.stack[callee_idx + 1 + idx];
+                match elem_type.fast_matches(value) {
+                    Some(true) => {}
+                    Some(false) => {
+                        return Err(self.type_mismatch_error(
+                            &format!("变长参数“{var_name}”"),
+                            elem_type,
+                            value,
+                            call_span,
+                        ));
+                    }
+                    None => {
+                        self.ensure_fast_type_slow(
+                            &format!("变长参数“{var_name}”"),
+                            elem_type,
+                            value,
+                            &closure.closure,
+                            call_span,
+                        )?;
+                    }
+                }
+            }
+        }
+
+        let needs_pack = func.variadic || arg_count < func.param_names.len();
+        let packed_args: Option<Vec<VmValue>> = if needs_pack {
+            let mut raw = self.stack.split_off(callee_idx + 1);
+            self.stack.pop(); // pop callee
+            let mut bound = Vec::with_capacity(func.param_names.len());
+            let rest = if raw.len() > fixed {
+                raw.split_off(fixed)
+            } else {
+                Vec::new()
+            };
+            bound.extend(raw);
+            while bound.len() < fixed {
+                bound.push(VmValue::MissingArg);
+            }
+            if func.variadic {
+                self.resources
+                    .check_collection(rest.len())
+                    .map_err(|message| error(call_span, message))?;
+                bound.push(self.alloc_list(rest));
+            }
+            Some(bound)
+        } else {
+            None
+        };
 
         let new_local_base = self.locals.len();
         #[cfg(feature = "full-toolchain")]
         let mut debug_param_slots = 0u16;
+        let param_count = func.param_names.len();
         let frame_env =
             if exec_chunk.uses_fast_slots && exec_chunk.has_this_slot == instance.is_some() {
                 let total_slots = exec_chunk.local_meta.len();
@@ -3575,9 +3776,13 @@ impl Vm {
                 if let Some(inst) = instance {
                     self.locals.push(VmValue::Instance(inst));
                 }
-                self.locals.extend(self.stack.drain(callee_idx + 1..));
-                self.stack.pop(); // pop callee
-                let filled = usize::from(exec_chunk.has_this_slot) + arg_count;
+                if let Some(bound) = packed_args {
+                    self.locals.extend(bound);
+                } else {
+                    self.locals.extend(self.stack.drain(callee_idx + 1..));
+                    self.stack.pop(); // pop callee
+                }
+                let filled = usize::from(exec_chunk.has_this_slot) + param_count;
                 #[cfg(feature = "full-toolchain")]
                 {
                     debug_param_slots = filled.min(usize::from(u16::MAX)) as u16;
@@ -3602,24 +3807,43 @@ impl Vm {
                             },
                         );
                     }
-                    for ((name, fast_type), value) in func
-                        .param_names
-                        .iter()
-                        .zip(func.param_types.iter())
-                        .zip(self.stack.drain(callee_idx + 1..))
-                    {
-                        env_mut.insert(
-                            name.to_string(),
-                            Binding {
-                                value,
-                                mutable: true,
-                                fast_type: fast_type.clone(),
-                                type_environment: Some(Rc::downgrade(&closure.closure)),
-                            },
-                        );
+                    if let Some(bound) = packed_args {
+                        for ((name, fast_type), value) in func
+                            .param_names
+                            .iter()
+                            .zip(func.param_types.iter())
+                            .zip(bound)
+                        {
+                            env_mut.insert(
+                                name.to_string(),
+                                Binding {
+                                    value,
+                                    mutable: true,
+                                    fast_type: fast_type.clone(),
+                                    type_environment: Some(Rc::downgrade(&closure.closure)),
+                                },
+                            );
+                        }
+                    } else {
+                        for ((name, fast_type), value) in func
+                            .param_names
+                            .iter()
+                            .zip(func.param_types.iter())
+                            .zip(self.stack.drain(callee_idx + 1..))
+                        {
+                            env_mut.insert(
+                                name.to_string(),
+                                Binding {
+                                    value,
+                                    mutable: true,
+                                    fast_type: fast_type.clone(),
+                                    type_environment: Some(Rc::downgrade(&closure.closure)),
+                                },
+                            );
+                        }
+                        self.stack.pop(); // pop callee
                     }
                 }
-                self.stack.pop(); // pop callee
                 environment
             };
 
@@ -4456,13 +4680,13 @@ impl Vm {
         span: &Span,
         _directory: &Path,
     ) -> Result<VmValue, VmError> {
-        if arguments.len() != closure.function.param_names.len() {
+        if !closure.function.accepts_arity(arguments.len()) {
             return Err(error(
                 span,
                 format!(
                     "“{}”应收 {} 个参数，实得 {} 个",
                     closure.function.name,
-                    closure.function.param_names.len(),
+                    closure.function.arity_description(),
                     arguments.len()
                 ),
             ));
@@ -4499,17 +4723,17 @@ impl Vm {
         &mut self,
         closure: Rc<VmClosure>,
         instance: Option<Rc<RefCell<VmInstance>>>,
-        arguments: Vec<VmValue>,
+        mut arguments: Vec<VmValue>,
         span: &Span,
     ) -> Result<(), VmError> {
         let func = &closure.function;
-        if arguments.len() != func.param_names.len() {
+        if !func.accepts_arity(arguments.len()) {
             return Err(error(
                 span,
                 format!(
                     "“{}”应收 {} 个参数，实得 {} 个",
                     func.name,
-                    func.param_names.len(),
+                    func.arity_description(),
                     arguments.len()
                 ),
             ));
@@ -4530,7 +4754,14 @@ impl Vm {
         let stack_base = self.stack.len();
         let new_local_base = self.locals.len();
 
-        for (idx, (param_type, value)) in func.param_types.iter().zip(arguments.iter()).enumerate()
+        let fixed = func.fixed_arity();
+        let provided_fixed = arguments.len().min(fixed);
+        for (idx, (param_type, value)) in func
+            .param_types
+            .iter()
+            .take(provided_fixed)
+            .zip(arguments.iter())
+            .enumerate()
         {
             if let Some(expected) = param_type
                 && let Err(err) = self.ensure_fast_type_for_var(
@@ -4545,6 +4776,47 @@ impl Vm {
                 return Err(err);
             }
         }
+        if func.variadic
+            && arguments.len() > fixed
+            && let Some(elem_type) = &func.variadic_elem_type
+        {
+            let var_name = &func.param_names[fixed];
+            for value in &arguments[fixed..] {
+                if let Err(err) = self.ensure_fast_type_with_subject(
+                    &format!("变长参数“{var_name}”"),
+                    elem_type,
+                    value,
+                    &closure.closure,
+                    span,
+                ) {
+                    self.resources.leave_call();
+                    return Err(err);
+                }
+            }
+        }
+
+        let bound_args = if func.variadic || arguments.len() < func.param_names.len() {
+            let mut bound = Vec::with_capacity(func.param_names.len());
+            let rest = if arguments.len() > fixed {
+                arguments.split_off(fixed)
+            } else {
+                Vec::new()
+            };
+            bound.extend(arguments);
+            while bound.len() < fixed {
+                bound.push(VmValue::MissingArg);
+            }
+            if func.variadic {
+                if let Err(message) = self.resources.check_collection(rest.len()) {
+                    self.resources.leave_call();
+                    return Err(error(span, message));
+                }
+                bound.push(self.alloc_list(rest));
+            }
+            bound
+        } else {
+            arguments
+        };
 
         let exec_chunk = &func.exec_chunk;
         #[cfg(feature = "full-toolchain")]
@@ -4556,9 +4828,9 @@ impl Vm {
                 if let Some(inst) = instance {
                     self.locals.push(VmValue::Instance(inst));
                 }
-                let arg_count = arguments.len();
-                self.locals.extend(arguments);
-                let filled = usize::from(exec_chunk.has_this_slot) + arg_count;
+                let param_count = bound_args.len();
+                self.locals.extend(bound_args);
+                let filled = usize::from(exec_chunk.has_this_slot) + param_count;
                 #[cfg(feature = "full-toolchain")]
                 {
                     debug_param_slots = filled.min(usize::from(u16::MAX)) as u16;
@@ -4587,7 +4859,7 @@ impl Vm {
                         .param_names
                         .iter()
                         .zip(func.param_types.iter())
-                        .zip(arguments)
+                        .zip(bound_args)
                     {
                         env_mut.insert(
                             name.to_string(),

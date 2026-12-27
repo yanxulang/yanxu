@@ -17,8 +17,44 @@ module.exports = grammar({
       $.try_statement, $.throw_statement, $.expression_statement
     ),
 
-    declaration: $ => seq(optional('公'), choice('令', '定'), $.identifier,
-      optional($.type_annotation), '为', $.expression, choice('；', ';')),
+    declaration: $ => seq(
+      optional('公'),
+      choice('令', '定'),
+      choice(
+        seq($.identifier, optional($.type_annotation)),
+        $.tuple_pattern,
+        $.list_pattern
+      ),
+      '为',
+      $.expression,
+      choice('；', ';')
+    ),
+    _pattern: $ => choice(
+      $.tuple_pattern,
+      $.list_pattern,
+      seq($.identifier, optional($.type_annotation))
+    ),
+    tuple_pattern: $ => seq(
+      choice('（', '('),
+      $._pattern,
+      choice(',', '，'),
+      optional(seq(
+        $._pattern,
+        repeat(seq(choice(',', '，'), $._pattern)),
+        optional(choice(',', '，'))
+      )),
+      choice('）', ')')
+    ),
+    rest_pattern: $ => seq('...', $.identifier, optional($.type_annotation)),
+    list_pattern: $ => seq(
+      choice('【', '['),
+      optional(seq(
+        choice($.rest_pattern, $._pattern),
+        repeat(seq(choice(',', '，'), choice($.rest_pattern, $._pattern))),
+        optional(choice(',', '，'))
+      )),
+      choice('】', ']')
+    ),
     assignment: $ => seq('置', $.expression, '为', $.expression, choice('；', ';')),
     compound_assignment: $ => seq(
       $.expression,
@@ -41,7 +77,12 @@ module.exports = grammar({
     function_declaration: $ => seq(optional('公'), optional('异'), '法', field('name', $.identifier), choice('（', '('),
       optional(commaSep1($.parameter)), choice('）', ')'), optional($.type_annotation), '则',
       repeat($._statement), '终'),
-    parameter: $ => seq($.identifier, optional($.type_annotation)),
+    parameter: $ => seq(
+      optional('...'),
+      $.identifier,
+      optional($.type_annotation),
+      optional(seq('为', $.expression))
+    ),
     class_declaration: $ => seq(optional('公'), '类', field('name', $.identifier),
       optional(seq('承', field('superclass', $.type_path))),
       optional(seq('纳', commaSep1(field('protocol', $.type_path)))),
@@ -92,10 +133,29 @@ module.exports = grammar({
     type_path: $ => prec.right(10, seq($.identifier, repeat(seq('.', $.identifier)))),
 
     expression: $ => choice(
-      $.identifier, $.number, $.string, '真', '假', '空', '此', $.super_expression,
+      $.identifier, $.number, $.string, $.interpolated_string, $.lambda_expression,
+      '真', '假', '空', '此', $.super_expression,
       $.list, $.tuple, $.map, $.unary_expression, $.await_expression, $.binary_expression,
       $.type_test_expression, $.call_expression, $.member_expression, $.index_expression
     ),
+    interpolated_string: $ => choice(
+      seq('插「', repeat(choice(/[^」{}\\]+/, /\\./, '{{', '}}', $.interpolation)), '」'),
+      seq('插"', repeat(choice(/[^"{}\\]+/, /\\./, '{{', '}}', $.interpolation)), '"'),
+      seq('插“', repeat(choice(/[^”{}\\]+/, /\\./, '{{', '}}', $.interpolation)), '”')
+    ),
+    interpolation: $ => seq('{', $.expression, '}'),
+    lambda_expression: $ => prec.right(0, seq(
+      optional('异'),
+      '法',
+      choice('（', '('),
+      optional(commaSep1($.parameter)),
+      choice('）', ')'),
+      optional($.type_annotation),
+      choice(
+        seq('=>', $.expression),
+        seq('则', repeat($._statement), '终')
+      )
+    )),
     super_expression: $ => prec(13, seq('父', '.', $.identifier)),
     type_test_expression: $ => prec.left(4, seq($.expression, '是', $.type)),
     list: $ => seq(choice('【', '['), optional(commaSep($.expression)), choice('】', ']')),

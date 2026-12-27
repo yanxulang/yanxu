@@ -270,6 +270,27 @@ impl Builder<'_> {
                         methods,
                     );
                 }
+                StmtKind::Destructure {
+                    pattern, mutable, ..
+                } => {
+                    for (name, span) in pattern.bound_names() {
+                        self.add(
+                            name,
+                            if *mutable {
+                                SymbolKind::Variable
+                            } else {
+                                SymbolKind::Constant
+                            },
+                            span,
+                            scope,
+                            depth,
+                            "任意".into(),
+                            format!("{} {name}", if *mutable { "令" } else { "定" }),
+                            container,
+                            methods,
+                        );
+                    }
+                }
                 StmtKind::For {
                     name,
                     type_ref,
@@ -608,9 +629,15 @@ fn function_signature(
         params
             .iter()
             .map(|parameter| format!(
-                "{}：{}",
+                "{}{}：{}{}",
+                if parameter.variadic { "..." } else { "" },
                 parameter.name,
-                type_name(parameter.type_ref.as_ref())
+                type_name(parameter.type_ref.as_ref()),
+                if parameter.default.is_some() {
+                    "（可选）"
+                } else {
+                    ""
+                }
             ))
             .collect::<Vec<_>>()
             .join("，"),
@@ -628,7 +655,14 @@ fn function_type(params: &[Parameter], result: Option<&TypeRef>, is_async: bool)
         "法（{}）：{}",
         params
             .iter()
-            .map(|parameter| type_name(parameter.type_ref.as_ref()))
+            .map(|parameter| {
+                let ty = type_name(parameter.type_ref.as_ref());
+                if parameter.variadic {
+                    format!("...{ty}")
+                } else {
+                    ty
+                }
+            })
             .collect::<Vec<_>>()
             .join("，"),
         if is_async {
@@ -647,9 +681,15 @@ fn infer_expr(expression: &Expr) -> String {
     match &expression.kind {
         ExprKind::Literal(Literal::Int(_)) => "整".into(),
         ExprKind::Literal(Literal::Number(_)) => "浮".into(),
-        ExprKind::Literal(Literal::String(_)) => "文".into(),
+        ExprKind::Literal(Literal::String(_)) | ExprKind::StringInterpolation(_) => "文".into(),
         ExprKind::Literal(Literal::Bool(_)) => "理".into(),
         ExprKind::Literal(Literal::Nil) => "空".into(),
+        ExprKind::Lambda {
+            params,
+            return_type,
+            is_async,
+            ..
+        } => function_type(params, return_type.as_ref(), *is_async),
         ExprKind::List(items) => format!(
             "列<{}>",
             items.first().map_or_else(|| "任意".into(), infer_expr)
