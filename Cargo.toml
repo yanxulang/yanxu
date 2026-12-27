@@ -42,6 +42,7 @@ include = [
 [workspace]
 members = [
     "crates/yanxu-package",
+    "crates/yanxu-native-sdk",
     "examples/native-extension-rust",
     "examples/native-extension-v2-rust",
 ]

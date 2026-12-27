@@ -1386,6 +1386,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "yanxu-native-sdk"
+version = "1.5.0"
+
+[[package]]
 name = "yanxu-native-v2-example"
 version = "0.1.0"
 
