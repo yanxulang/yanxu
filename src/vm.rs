@@ -988,7 +988,10 @@ pub struct Vm {
     debug_hook: Option<Box<dyn crate::interpreter::DebugHook>>,
     debug_defined_locals: HashSet<(usize, u16)>,
     utf8_slot_cache: Vec<Utf8SlotEntry>,
+    source_module_loader: Option<SourceModuleLoader>,
 }
+
+type SourceModuleLoader = fn(&mut Vm, &str, &Path, &Span) -> Result<Rc<VmModule>, VmError>;
 
 const DEFAULT_GC_THRESHOLD: usize = 4096;
 const UTF8_SLOT_STRIDE: usize = 64;
@@ -1114,6 +1117,7 @@ impl Vm {
             debug_hook: None,
             debug_defined_locals: HashSet::new(),
             utf8_slot_cache: Vec::with_capacity(UTF8_SLOT_CACHE_CAPACITY),
+            source_module_loader: None,
         };
         for (name, arity, kind) in [
             ("时刻", 0, NativeKind::Clock),
@@ -1281,6 +1285,7 @@ impl Vm {
             std::mem::replace(&mut self.package_module_roots, package_module_roots);
         let previous_opened_module_roots_only =
             std::mem::replace(&mut self.opened_module_roots_only, opened_roots.is_some());
+        let previous_source_loader = self.source_module_loader.replace(Self::load_source_module);
         let exec_chunk = ExecChunk::compile_top_level(chunk);
         let result = self.run_exec_chunk(
             exec_chunk,
@@ -1290,6 +1295,7 @@ impl Vm {
             Rc::new(directory),
             None,
         );
+        self.source_module_loader = previous_source_loader;
         self.package_root = previous_package_root;
         self.package_module_roots = previous_package_module_roots;
         self.opened_module_roots_only = previous_opened_module_roots_only;
@@ -6579,6 +6585,18 @@ impl Vm {
         if let Some(id) = requested.strip_prefix("归档:") {
             return self.load_application_module(id, directory, span);
         }
+        let Some(loader) = self.source_module_loader else {
+            return Err(error(span, "当前运行时仅支持导入归档模块或标准库"));
+        };
+        loader(self, requested, directory, span)
+    }
+
+    fn load_source_module(
+        &mut self,
+        requested: &str,
+        directory: &Path,
+        span: &Span,
+    ) -> Result<Rc<VmModule>, VmError> {
         let (joined, package_import) = if let Some(name) = requested.strip_prefix("包:") {
             let (dependency, capabilities) = if self.opened_module_roots_only {
                 crate::package::resolve_dependency_scoped_with_opened_capabilities(

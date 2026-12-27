@@ -319,9 +319,25 @@ pub fn compile_application(
     input: impl AsRef<Path>,
     profile: &str,
 ) -> Result<ApplicationArchive, ApplicationError> {
+    compile_application_for_target(input, profile, None)
+}
+
+pub fn compile_application_for_target(
+    input: impl AsRef<Path>,
+    profile: &str,
+    target: Option<&str>,
+) -> Result<ApplicationArchive, ApplicationError> {
     if !matches!(profile, "debug" | "release") {
         return Err(application_error("构建配置只可为 debug 或 release"));
     }
+    let resolved_target = match target {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            validate_target_triple(trimmed)?;
+            trimmed.to_owned()
+        }
+        None => package::current_target(),
+    };
     let input = input.as_ref();
     let manifest = package::discover(input).map_err(package_error)?;
     if let Some(manifest) = manifest {
@@ -367,7 +383,8 @@ pub fn compile_application(
                 let lock_checksum = checksum_file(&manifest.root.join(package::LOCK_NAME)).ok();
                 let summary =
                     PermissionSummary::from_permissions(&manifest.permissions, &manifest.root);
-                let native_modules = collect_native_modules(&graph, &capabilities)?;
+                let native_modules =
+                    collect_native_modules(&graph, &capabilities, &resolved_target)?;
                 let application = manifest
                     .application
                     .as_ref()
@@ -392,6 +409,7 @@ pub fn compile_application(
                     licenses,
                     lock_checksum,
                     profile,
+                    resolved_target.clone(),
                 )
             },
         );
@@ -425,7 +443,28 @@ pub fn compile_application(
         BTreeMap::new(),
         None,
         profile,
+        resolved_target,
     )
+}
+
+fn validate_target_triple(target: &str) -> Result<(), ApplicationError> {
+    if target.is_empty() || target.len() > 128 {
+        return Err(application_error("目标三元组长度无效"));
+    }
+    let parts: Vec<&str> = target.split('-').collect();
+    if parts.len() < 3
+        || parts.iter().any(|part| {
+            part.is_empty()
+                || !part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+        })
+    {
+        return Err(application_error(format!(
+            "无效的目标三元组“{target}”；示例：x86_64-unknown-linux-gnu、aarch64-apple-darwin、x86_64-pc-windows-msvc"
+        )));
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -444,6 +483,7 @@ fn compile_resolved_application(
     licenses: BTreeMap<String, String>,
     lock_checksum: Option<String>,
     profile: &str,
+    target: String,
 ) -> Result<ApplicationArchive, ApplicationError> {
     let mut trusted_package_roots = package::TrustedPackageRoots::default();
     if let Some(capabilities) = &resolution_capabilities {
@@ -483,7 +523,7 @@ fn compile_resolved_application(
         format_version: YXB_FORMAT_VERSION,
         bytecode_format: bytecode::BYTECODE_FORMAT_VERSION,
         package: package_info,
-        target: package::current_target(),
+        target,
         profile: profile.into(),
         runtime_version: env!("CARGO_PKG_VERSION").into(),
         build_commit: crate::build_info::COMMIT_SHA.into(),
@@ -951,12 +991,19 @@ fn insert_resource_file(
 fn collect_native_modules(
     graph: &ResolutionGraph,
     capabilities: &package::ResolutionCapabilities,
+    target: &str,
 ) -> Result<BTreeMap<String, ApplicationNativeModule>, ApplicationError> {
-    if graph.target != package::current_target() {
+    let has_native = graph
+        .packages
+        .values()
+        .any(|dependency| dependency.locked.native.is_some());
+    if !has_native {
+        return Ok(BTreeMap::new());
+    }
+    if graph.target != target {
         return Err(application_error(format!(
-            "锁定依赖目标 {} 与当前目标 {} 不符",
-            graph.target,
-            package::current_target()
+            "锁定依赖目标 {} 与构建目标 {} 不符；含原生扩展的应用须在对应目标平台锁定依赖",
+            graph.target, target
         )));
     }
     let mut roots = package::TrustedPackageRoots::new();
@@ -975,7 +1022,7 @@ fn collect_native_modules(
                 package::NATIVE_ARTIFACT_MAX_COUNT
             )));
         }
-        if artifact.target != graph.target || !matches!(artifact.abi, 1 | 2) {
+        if artifact.target != target || !matches!(artifact.abi, 1 | 2) {
             return Err(application_error(format!(
                 "锁定原生制品 {} 的目标或 ABI 无效",
                 dependency.locked.name
@@ -1727,6 +1774,152 @@ pub fn read_archive(path: impl AsRef<Path>) -> Result<ApplicationArchive, Applic
     deserialize(&bytes)
 }
 
+pub fn validate_runtime_binary(
+    runtime: impl AsRef<Path>,
+    target: &str,
+) -> Result<(), ApplicationError> {
+    let runtime = runtime.as_ref();
+    let metadata = fs::metadata(runtime).map_err(|error| {
+        application_error(format!("不能检查运行时 {}：{error}", runtime.display()))
+    })?;
+    if !metadata.is_file() || metadata.len() == 0 {
+        return Err(application_error(format!(
+            "运行时 {} 必须是非空普通文件",
+            runtime.display()
+        )));
+    }
+    let bytes = fs::read(runtime).map_err(io_error)?;
+    if bytes.ends_with(STANDALONE_MAGIC) {
+        return Err(application_error(
+            "运行时已包含嵌入的 YXB 载荷，不能再次作为基础运行时打包",
+        ));
+    }
+    let Some(architecture) = target.split('-').next() else {
+        return Err(application_error("目标三元组缺少架构"));
+    };
+    let valid = if target.contains("windows") {
+        pe_machine(&bytes).is_some_and(|machine| {
+            matches!(
+                (architecture, machine),
+                ("x86_64", 0x8664) | ("aarch64", 0xaa64)
+            )
+        })
+    } else if target.contains("linux") {
+        bytes.starts_with(b"\x7fELF")
+            && bytes.get(4) == Some(&2)
+            && bytes.get(5) == Some(&1)
+            && bytes.get(18..20).is_some_and(|machine| {
+                let machine = u16::from_le_bytes([machine[0], machine[1]]);
+                matches!((architecture, machine), ("x86_64", 62) | ("aarch64", 183))
+            })
+    } else if target.contains("apple-darwin") {
+        macho_has_architecture(&bytes, architecture)
+    } else {
+        true
+    };
+    if !valid {
+        return Err(application_error(format!(
+            "运行时 {} 的二进制格式或架构与目标 {target} 不符",
+            runtime.display()
+        )));
+    }
+    Ok(())
+}
+
+fn pe_machine(bytes: &[u8]) -> Option<u16> {
+    if !bytes.starts_with(b"MZ") || bytes.len() < 0x40 {
+        return None;
+    }
+    let offset = u32::from_le_bytes(bytes.get(0x3c..0x40)?.try_into().ok()?) as usize;
+    if bytes.get(offset..offset + 4)? != b"PE\0\0" {
+        return None;
+    }
+    let machine = bytes.get(offset + 4..offset + 6)?;
+    Some(u16::from_le_bytes([machine[0], machine[1]]))
+}
+
+fn macho_has_architecture(bytes: &[u8], architecture: &str) -> bool {
+    let expected = match architecture {
+        "x86_64" => 0x0100_0007_u32,
+        "aarch64" => 0x0100_000c_u32,
+        _ => return false,
+    };
+    if bytes.starts_with(&[0xcf, 0xfa, 0xed, 0xfe]) {
+        return bytes
+            .get(4..8)
+            .is_some_and(|value| u32::from_le_bytes(value.try_into().unwrap()) == expected);
+    }
+    if bytes.starts_with(&[0xca, 0xfe, 0xba, 0xbe]) || bytes.starts_with(&[0xca, 0xfe, 0xba, 0xbf])
+    {
+        let is_64 = bytes.starts_with(&[0xca, 0xfe, 0xba, 0xbf]);
+        let count = bytes
+            .get(4..8)
+            .map(|value| u32::from_be_bytes(value.try_into().unwrap()) as usize)
+            .unwrap_or(0);
+        if count > 64 {
+            return false;
+        }
+        let entry_size = if is_64 { 32 } else { 20 };
+        return (0..count).any(|index| {
+            let offset = 8 + index * entry_size;
+            bytes
+                .get(offset..offset + 4)
+                .is_some_and(|value| u32::from_be_bytes(value.try_into().unwrap()) == expected)
+        });
+    }
+    false
+}
+
+#[cfg(target_os = "macos")]
+fn macho64_has_code_signature(bytes: &[u8]) -> bool {
+    if !bytes.starts_with(&[0xcf, 0xfa, 0xed, 0xfe]) || bytes.len() < 32 {
+        return false;
+    }
+    let ncmds = u32::from_le_bytes(bytes[16..20].try_into().unwrap()) as usize;
+    let mut offset = 32usize;
+    for _ in 0..ncmds {
+        if offset + 8 > bytes.len() {
+            break;
+        }
+        let cmd = u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+        let cmdsize = u32::from_le_bytes(bytes[offset + 4..offset + 8].try_into().unwrap()) as usize;
+        if cmd == 0x1d {
+            return true;
+        }
+        if cmdsize < 8 || offset + cmdsize > bytes.len() {
+            break;
+        }
+        offset += cmdsize;
+    }
+    false
+}
+
+#[cfg(target_os = "macos")]
+fn ensure_macos_base_runtime_signed(bytes: Vec<u8>, temp_dir: &Path) -> Result<Vec<u8>, ApplicationError> {
+    if !bytes.starts_with(&[0xcf, 0xfa, 0xed, 0xfe]) || macho64_has_code_signature(&bytes) {
+        return Ok(bytes);
+    }
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let sign_path = temp_dir.join(format!(
+        ".yanxu-sign-{}-{nonce}",
+        std::process::id()
+    ));
+    fs::write(&sign_path, &bytes).map_err(io_error)?;
+    let status = std::process::Command::new("codesign")
+        .args(["-s", "-", "--force"])
+        .arg(&sign_path)
+        .status();
+    let result = match status {
+        Ok(status) if status.success() => fs::read(&sign_path).map_err(io_error),
+        _ => Ok(bytes),
+    };
+    let _ = fs::remove_file(&sign_path);
+    result
+}
+
 pub fn write_standalone(
     runtime: impl AsRef<Path>,
     archive: &ApplicationArchive,
@@ -1734,23 +1927,65 @@ pub fn write_standalone(
 ) -> Result<(), ApplicationError> {
     let runtime = runtime.as_ref();
     let mut bytes = fs::read(runtime).map_err(io_error)?;
+    if bytes.ends_with(STANDALONE_MAGIC) {
+        return Err(application_error(
+            "运行时已包含嵌入的 YXB 载荷，不能再次作为基础运行时打包",
+        ));
+    }
+    let output = output.as_ref();
+    let parent = output
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(io_error)?;
+    #[cfg(target_os = "macos")]
+    {
+        bytes = ensure_macos_base_runtime_signed(bytes, parent)?;
+    }
     let application = serialize(archive)?;
     bytes.extend_from_slice(&application);
     bytes.extend_from_slice(&(application.len() as u64).to_le_bytes());
     bytes.extend_from_slice(STANDALONE_MAGIC);
-    let output = output.as_ref();
-    if let Some(parent) = output.parent() {
-        fs::create_dir_all(parent).map_err(io_error)?;
-    }
-    fs::write(output, bytes).map_err(io_error)?;
+
+    // 写入同目录临时文件后原子重命名，确保 macOS Apple Silicon 每次重建都获得新 inode，
+    // 避免覆盖旧文件触发 amfid vnode 签名缓存失效（SIGKILL）。
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let file_name = output
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("yanxu-standalone");
+    let temp_output = parent.join(format!(
+        ".{file_name}.tmp-{}-{nonce}",
+        std::process::id()
+    ));
+    fs::write(&temp_output, bytes).map_err(io_error)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        let mode = fs::metadata(runtime)
+        let mut mode = fs::metadata(runtime)
             .map_err(io_error)?
             .permissions()
             .mode();
-        fs::set_permissions(output, fs::Permissions::from_mode(mode)).map_err(io_error)?;
+        if !archive.target.contains("windows") {
+            mode |= 0o755;
+        }
+        if let Err(error) = fs::set_permissions(&temp_output, fs::Permissions::from_mode(mode)) {
+            let _ = fs::remove_file(&temp_output);
+            return Err(io_error(error));
+        }
+    }
+    #[cfg(windows)]
+    {
+        if output.exists() {
+            let _ = fs::remove_file(output);
+        }
+    }
+    if let Err(error) = fs::rename(&temp_output, output) {
+        let _ = fs::remove_file(&temp_output);
+        return Err(io_error(error));
     }
     Ok(())
 }
@@ -2554,7 +2789,8 @@ mod tests {
         let (graph, capabilities) =
             package::resolve_graph_with_capabilities(&manifest, false).unwrap();
 
-        let modules = collect_native_modules(&graph, &capabilities).unwrap();
+        let modules =
+            collect_native_modules(&graph, &capabilities, &package::current_target()).unwrap();
         let module = modules.get("原生包").unwrap();
         assert_eq!(module.file, format!("native/{checksum}/é.bin"));
         assert_eq!(normalize_resource_key(&module.file).unwrap(), module.file);

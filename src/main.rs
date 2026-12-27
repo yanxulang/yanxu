@@ -1133,7 +1133,7 @@ fn help() {
   yanxu 查 [目录] [--json]  项目级或单文件静态检查并输出结构化诊断 JSON
   yanxu 字节 <文卷> [-- 参数...]  显式以字节码 VM 执行（可配 --反汇编）
   yanxu 编 <文卷或包目录> [-o 输出] [--release] [--standalone|--bundle]
-                         编译完整 YXB、独立程序或当前平台桌面应用 Bundle
+                         编译完整 YXB、独立程序或桌面应用 Bundle（支持 --target 与 --runtime 跨平台构建）
   yanxu 行 <应用.yxb、文卷或包目录> [-- 参数...]
                          以字节码 VM 运行预编译应用
   yanxu 格 [--写] <文卷>  格式化

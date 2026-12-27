@@ -313,10 +313,86 @@ fn default_standalone_runtime() -> Result<PathBuf, yanxu::application::Applicati
     Ok(current)
 }
 
+fn target_exe_suffix(target: &str) -> &'static str {
+    if target.contains("windows") {
+        ".exe"
+    } else {
+        ""
+    }
+}
+
+fn user_home_dir() -> Option<PathBuf> {
+    env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+fn resolve_standalone_runtime(
+    explicit: Option<PathBuf>,
+    target: &str,
+    validate_target: bool,
+) -> Result<PathBuf, yanxu::application::ApplicationError> {
+    if let Some(path) = explicit {
+        if validate_target {
+            yanxu::application::validate_runtime_binary(&path, target)?;
+        }
+        return Ok(path);
+    }
+    if target == yanxu::package::current_target() {
+        return default_standalone_runtime();
+    }
+    let runtime_name = format!("yanxu-runtime{}", target_exe_suffix(target));
+    let mut searched = Vec::new();
+    if let Some(dir) = env::var_os("YANXU_RUNTIME_DIR").filter(|value| !value.is_empty()) {
+        let base = PathBuf::from(dir);
+        searched.push(base.join(target).join(&runtime_name));
+        searched.push(base.join(format!("yanxu-runtime-{target}{}", target_exe_suffix(target))));
+    }
+    if let Ok(current) = env::current_exe()
+        && let Some(parent) = current.parent()
+    {
+        searched.push(parent.join("runtimes").join(target).join(&runtime_name));
+    }
+    if let Some(home) = user_home_dir() {
+        searched.push(
+            home.join(".yanxu")
+                .join("runtimes")
+                .join(env!("CARGO_PKG_VERSION"))
+                .join(target)
+                .join(&runtime_name),
+        );
+        searched.push(
+            home.join(".yanxu")
+                .join("runtimes")
+                .join(target)
+                .join(&runtime_name),
+        );
+    }
+    for candidate in &searched {
+        if candidate.is_file() {
+            if validate_target {
+                yanxu::application::validate_runtime_binary(candidate, target)?;
+            }
+            return Ok(candidate.clone());
+        }
+    }
+    let hints = searched
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect::<Vec<_>>()
+        .join("、");
+    Err(yanxu::application::ApplicationError {
+        message: format!(
+            "跨平台构建目标 {target} 缺少对应的 {runtime_name} 运行时；请通过 --runtime <路径> 指定，或放置于 YANXU_RUNTIME_DIR / 缓存目录（已查找：{hints}）"
+        ),
+    })
+}
+
 pub(crate) fn compile_command(arguments: &[String]) -> ExitCode {
     let Some(input) = arguments.first() else {
         return fail(
-            "用法：yanxu compile <文卷或包目录> [-o 输出] [--release] [--standalone|--bundle] [--runtime 路径]",
+            "用法：yanxu compile <文卷或包目录> [-o 输出] [--release] [--standalone|--bundle] [--target 目标三元组] [--runtime 路径]",
         );
     };
     let mut output = None;
@@ -324,6 +400,7 @@ pub(crate) fn compile_command(arguments: &[String]) -> ExitCode {
     let mut standalone = false;
     let mut bundle = false;
     let mut runtime = None;
+    let mut target: Option<String> = None;
     let mut index = 1;
     while index < arguments.len() {
         match arguments[index].as_str() {
@@ -337,6 +414,13 @@ pub(crate) fn compile_command(arguments: &[String]) -> ExitCode {
             "--release" | "--发布" => profile = "release",
             "--standalone" | "--独立" => standalone = true,
             "--bundle" | "--应用包" => bundle = true,
+            "--target" | "--目标" => {
+                index += 1;
+                let Some(value) = arguments.get(index) else {
+                    return fail("--target 后须给出目标三元组");
+                };
+                target = Some(value.clone());
+            }
             "--runtime" | "--运行时" => {
                 index += 1;
                 let Some(path) = arguments.get(index) else {
@@ -344,7 +428,16 @@ pub(crate) fn compile_command(arguments: &[String]) -> ExitCode {
                 };
                 runtime = Some(PathBuf::from(path));
             }
-            option => return fail(format!("不识构建选项“{option}”")),
+            option => {
+                if let Some(value) = option
+                    .strip_prefix("--target=")
+                    .or_else(|| option.strip_prefix("--目标="))
+                {
+                    target = Some(value.to_owned());
+                } else {
+                    return fail(format!("不识构建选项“{option}”"));
+                }
+            }
         }
         index += 1;
     }
@@ -354,7 +447,11 @@ pub(crate) fn compile_command(arguments: &[String]) -> ExitCode {
     if runtime.is_some() && !bundle && !standalone {
         return fail("--runtime 只可与 --standalone 或 --bundle 一同使用");
     }
-    let archive = match yanxu::application::compile_application(input, profile) {
+    let archive = match yanxu::application::compile_application_for_target(
+        input,
+        profile,
+        target.as_deref(),
+    ) {
         Ok(archive) => archive,
         Err(error) => return fail(error.to_string()),
     };
@@ -364,7 +461,7 @@ pub(crate) fn compile_command(arguments: &[String]) -> ExitCode {
             Ok(output) => output,
             Err(error) => return fail(error.to_string()),
         },
-        None => default_application_output(input, standalone),
+        None => default_application_output(input, standalone, &archive.target),
     };
     if bundle
         && output.exists()
@@ -383,11 +480,7 @@ pub(crate) fn compile_command(arguments: &[String]) -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if bundle {
-        let runtime = match runtime {
-            Some(explicit) => Ok(explicit),
-            None => default_standalone_runtime(),
-        };
-        let runtime = match runtime {
+        let runtime = match resolve_standalone_runtime(runtime, &archive.target, false) {
             Ok(runtime) => runtime,
             Err(error) => return fail(format!("不能定位言序运行时：{error}")),
         };
@@ -402,10 +495,7 @@ pub(crate) fn compile_command(arguments: &[String]) -> ExitCode {
         };
     }
     let result = if standalone {
-        let runtime_path = match runtime {
-            Some(explicit) => Ok(explicit),
-            None => default_standalone_runtime(),
-        };
+        let runtime_path = resolve_standalone_runtime(runtime, &archive.target, true);
         runtime_path
             .and_then(|runtime| yanxu::application::write_standalone(runtime, &archive, &output))
     } else {
@@ -428,7 +518,7 @@ pub(crate) fn compile_command(arguments: &[String]) -> ExitCode {
     }
 }
 
-fn default_application_output(input: &str, standalone: bool) -> PathBuf {
+fn default_application_output(input: &str, standalone: bool, target: &str) -> PathBuf {
     let path = Path::new(input);
     let name = if path.is_dir() {
         path.file_name()
@@ -440,7 +530,7 @@ fn default_application_output(input: &str, standalone: bool) -> PathBuf {
             .unwrap_or("应用")
     };
     if standalone {
-        let suffix = env::consts::EXE_SUFFIX;
+        let suffix = target_exe_suffix(target);
         PathBuf::from(format!("{name}{suffix}"))
     } else {
         PathBuf::from(format!("{name}.yxb"))
