@@ -1,5 +1,12 @@
 # 变更记录
 
+## 2.0.0-rc.1
+
+### M9 RC.1：`yanxu-native-sdk` 生产加固与 `yanxu 迁移` 生态实测打磨
+
+- **`yanxu-native-sdk` ABI v2 宿主桥接修复与增强**：修正 `Host::has_permission` 返回值判定（对齐虚拟机 `native_host_has_permission` 的非零即授权约定 `!= 0`，修复此前误判 `== 0` 反转权限的问题）；新增 `RawNativeHostPrefix`、`validate_raw_host` 与 `Host::validate_raw` 安全前缀校验（避免越界读取较旧宿主表）、`ModuleBuilder::function_with_context`（支持上下文分发型大型原生扩展如 `yanxu-gui`/`yanxu-platform`）以及 `OwnedResource::from_boxed` 零拷贝资源封装。
+- **`yanxu 迁移` 生态级打磨与 `--兼容1.5` 双轨模式**：新增 `--兼容1.5`（别名 `--compat-15`）模式，允许生态库一键补全双兼容容器注解（数值统一推导为 `数` 并跳过 2.0 专属 `否则若` 改写），确保同一源码分支同时通过 `1.5.0 LTS` 与 `2.0.0` 检查；新增 **`YXM006`** 规则自动将 1.x 循环标志变量 `令 继续` / `令 跳出` 重命名为 `继续标志` / `跳出标志`（不影响 2.0 原生 `继续；`/`跳出；` 语句）；补齐 `逐 项：典` 与解构模式中的裸容器重写，并对可变 `令`/非只读字段及嵌套异构容器采用安全浅层推导以避免不变性误伤。
+
 ## 2.0.0-beta.1
 
 ### 类型系统健全化、协变只读视图与 `yanxu 迁移` 自动迁移工具（YXP-0006 · M8 D4 — M8 全量收官）

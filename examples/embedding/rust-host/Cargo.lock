@@ -1349,7 +1349,7 @@ dependencies = [
 
 [[package]]
 name = "yanxu"
-version = "2.0.0-beta.1"
+version = "2.0.0-rc.1"
 dependencies = [
  "base64",
  "editpe",
@@ -1379,7 +1379,7 @@ dependencies = [
 
 [[package]]
 name = "yanxu-package"
-version = "2.0.0-beta.1"
+version = "2.0.0-rc.1"
 dependencies = [
  "cap-fs-ext",
  "cap-std",

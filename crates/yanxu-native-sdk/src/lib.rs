@@ -90,6 +90,14 @@ pub type HostPumpFn = unsafe extern "C" fn(*mut c_void, usize, *mut RawNativeErr
 pub type HostPermissionFn = unsafe extern "C" fn(*mut c_void, *const u8, usize) -> i32;
 pub type HostResourceGetFn = unsafe extern "C" fn(*mut c_void, u64, *mut *mut c_void) -> i32;
 
+/// 宿主表前缀（用于完整读取 `RawNativeHost` 之前的 ABI 版本与结构体大小校验）。
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RawNativeHostPrefix {
+    pub abi_version: u32,
+    pub struct_size: usize,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct RawNativeHost {
@@ -188,13 +196,17 @@ impl OwnedResource {
     }
 
     pub fn with_parent<T: 'static>(type_name: &'static str, parent: u64, value: T) -> Self {
+        Self::from_boxed(type_name, parent, Box::new(value))
+    }
+
+    pub fn from_boxed<T: 'static>(type_name: &'static str, parent: u64, value: Box<T>) -> Self {
         unsafe extern "C" fn drop_boxed<T>(pointer: *mut c_void) {
             if !pointer.is_null() {
                 drop(unsafe { Box::from_raw(pointer.cast::<T>()) });
             }
         }
         Self {
-            raw: Box::into_raw(Box::new(value)).cast(),
+            raw: Box::into_raw(value).cast(),
             type_name,
             parent,
             drop_resource: drop_boxed::<T>,
@@ -635,6 +647,27 @@ pub unsafe extern "C" fn free_raw_value(value: *mut RawValue) {
     *raw = RawValue::default();
 }
 
+/// 在完整解引用 `RawNativeHost` 之前先校验 ABI 版本与结构体前缀大小，防止越界读取较旧宿主表。
+///
+/// # Safety
+/// 若 `ptr` 非空，至少须指向合法的 `RawNativeHostPrefix`（并在大小达标时指向完整 `RawNativeHost`）。
+pub unsafe fn validate_raw_host(ptr: *const RawNativeHost) -> SdkResult<RawNativeHost> {
+    let prefix = unsafe { ptr.cast::<RawNativeHostPrefix>().as_ref() }
+        .ok_or_else(|| SdkError::new("NATIVE_HOST_ABI", "缺少宿主表指针"))?;
+    if prefix.abi_version != ABI_VERSION
+        || prefix.struct_size < std::mem::size_of::<RawNativeHost>()
+    {
+        return Err(SdkError::new(
+            "NATIVE_HOST_ABI",
+            format!(
+                "宿主 ABI 版本或结构体大小不匹配：abi={}, size={}",
+                prefix.abi_version, prefix.struct_size
+            ),
+        ));
+    }
+    Ok(unsafe { ptr.read() })
+}
+
 /// 宿主能力与回调桥接的安全包装。
 #[derive(Clone, Copy)]
 pub struct Host<'a> {
@@ -650,6 +683,21 @@ impl<'a> Host<'a> {
         }
     }
 
+    /// 校验宿主表 ABI 版本与前缀大小后构造 `Host`。
+    ///
+    /// # Safety
+    /// 若 `ptr` 非空，至少须指向合法的 `RawNativeHostPrefix`（并在大小达标时指向当前调用期内有效的 `RawNativeHost`）。
+    pub unsafe fn validate_raw(ptr: *const RawNativeHost) -> SdkResult<Self> {
+        let _ = unsafe { validate_raw_host(ptr) }?;
+        Ok(Self {
+            raw: unsafe { ptr.as_ref() },
+        })
+    }
+
+    pub fn raw(&self) -> Option<&'a RawNativeHost> {
+        self.raw
+    }
+
     pub fn has_permission(&self, name: &str) -> bool {
         let Some(host) = self.raw else {
             return false;
@@ -657,7 +705,7 @@ impl<'a> Host<'a> {
         let Some(check) = host.has_permission else {
             return false;
         };
-        unsafe { check(host.context, name.as_ptr(), name.len()) == STATUS_OK }
+        unsafe { check(host.context, name.as_ptr(), name.len()) != 0 }
     }
 
     pub fn retain_callback(&self, handle: u64) -> SdkResult<()> {
@@ -886,11 +934,20 @@ impl ModuleBuilder {
         self
     }
 
-    pub fn function(mut self, name: &'static str, call: RawNativeCall) -> Self {
+    pub fn function(self, name: &'static str, call: RawNativeCall) -> Self {
+        self.function_with_context(name, ptr::null_mut(), call)
+    }
+
+    pub fn function_with_context(
+        mut self,
+        name: &'static str,
+        context: *mut c_void,
+        call: RawNativeCall,
+    ) -> Self {
         self.functions.push(RawNativeFunction {
             name: name.as_ptr(),
             name_length: name.len(),
-            context: ptr::null_mut(),
+            context,
             call: Some(call),
         });
         self
@@ -1104,5 +1161,104 @@ mod tests {
         assert_eq!(module.constant_count, 1);
         assert_eq!(module.resource_type_count, 1);
         assert!(module.free_value.is_some());
+    }
+
+    #[test]
+    fn host_has_permission_treats_nonzero_as_granted_and_zero_as_denied() {
+        unsafe extern "C" fn check_perm(_ctx: *mut c_void, name: *const u8, len: usize) -> i32 {
+            let perm = unsafe { slice::from_raw_parts(name, len) };
+            i32::from(perm == b"gui" || perm == b"clipboard")
+        }
+        let raw_host = RawNativeHost {
+            abi_version: ABI_VERSION,
+            struct_size: std::mem::size_of::<RawNativeHost>(),
+            context: ptr::null_mut(),
+            callback_retain: None,
+            callback_release: None,
+            callback_post: None,
+            wake: None,
+            pump: None,
+            has_permission: Some(check_perm),
+            resource_get: None,
+            event_loop_id: 1,
+            owner_thread_token: 2,
+        };
+        let host = unsafe { Host::validate_raw(&raw const raw_host) }.expect("valid host");
+        assert!(host.has_permission("gui"));
+        assert!(host.has_permission("clipboard"));
+        assert!(!host.has_permission("filesystem"));
+    }
+
+    #[test]
+    fn validate_raw_host_rejects_null_wrong_abi_and_undersized_prefix() {
+        assert!(unsafe { validate_raw_host(ptr::null()) }.is_err());
+
+        let undersized = RawNativeHostPrefix {
+            abi_version: ABI_VERSION,
+            struct_size: std::mem::size_of::<RawNativeHostPrefix>(),
+        };
+        let undersized_ptr = (&raw const undersized).cast::<RawNativeHost>();
+        assert_eq!(
+            unsafe { validate_raw_host(undersized_ptr) }
+                .err()
+                .unwrap()
+                .code,
+            "NATIVE_HOST_ABI"
+        );
+
+        let wrong_abi = RawNativeHostPrefix {
+            abi_version: 1,
+            struct_size: std::mem::size_of::<RawNativeHost>(),
+        };
+        let wrong_abi_ptr = (&raw const wrong_abi).cast::<RawNativeHost>();
+        assert_eq!(
+            unsafe { validate_raw_host(wrong_abi_ptr) }
+                .err()
+                .unwrap()
+                .code,
+            "NATIVE_HOST_ABI"
+        );
+    }
+
+    #[test]
+    fn module_builder_function_with_context_and_owned_resource_from_boxed() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct Guard(Arc<AtomicBool>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mut raw = SdkValue::Resource(OwnedResource::from_boxed(
+            "sdk.guard",
+            7,
+            Box::new(Guard(Arc::clone(&dropped))),
+        ))
+        .into_raw();
+        assert_eq!(raw.kind, KIND_RESOURCE);
+        assert!(!dropped.load(Ordering::SeqCst));
+        unsafe { free_raw_value(&mut raw) };
+        assert!(dropped.load(Ordering::SeqCst));
+
+        unsafe extern "C" fn noop(
+            _ctx: *mut c_void,
+            _args: *const RawValue,
+            _count: usize,
+            _host: *const RawNativeHost,
+            _out: *mut RawValue,
+            _err: *mut RawNativeError,
+        ) -> i32 {
+            STATUS_OK
+        }
+        let module_ptr = ModuleBuilder::new("ctx-test")
+            .function_with_context("op", 0x1234usize as *mut c_void, noop)
+            .build_leaked();
+        let module = unsafe { &*module_ptr };
+        let funcs = unsafe { slice::from_raw_parts(module.functions, module.function_count) };
+        assert_eq!(funcs[0].context, 0x1234usize as *mut c_void);
     }
 }
