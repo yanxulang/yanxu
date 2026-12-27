@@ -4,7 +4,7 @@
 [![Release](https://img.shields.io/github/v/release/YanXuLang/yanxu?include_prereleases)](https://github.com/YanXuLang/yanxu/releases)
 [![License](https://img.shields.io/badge/license-MIT-c43b2f)](LICENSE)
 
-言序是一门面向现代软件工程的中文编程语言。它使用中文关键字、标识符与诊断信息，同时提供静态检查、模块与包、结构化错误、字节码虚拟机、自包含应用和可嵌入运行时。1.3.0 在严格保持 1.x 向后兼容的前提下，补齐独立 CLI 应用分发与运行时底座：随安装包同步提供精简独立宿主 `yanxu-runtime`（独立二进制减重 56%）、清单级 `[构建] 最大步数` 与正交 CLI 权限 `[权限] 文件 = ["*"]`、原生稳定键排序 `按排序`、字符串原语 `标准:文字.{包含, 查找, 比较}`、目录变更检测 `标准:文件.{快照, 检测变更}`，以及多文件门面穿透 LSP、跨文件重命名与字节码 VM 调试（DAP）。
+言序是一门面向现代软件工程的中文编程语言。它使用中文关键字、标识符与诊断信息，同时提供静态检查、模块与包、结构化错误、字节码虚拟机、自包含应用和可嵌入运行时。1.4.0 在严格保持 1.x 向后兼容的前提下，将 CLI、测试运行器、DAP 调试器与 REPL 全面收敛至字节码 VM 默认执行，实现全容器循环引用 GC 与安全点自动回收、零拷贝 O(1) 字符串索引与切片、紧凑二进制 YXB 打包、`compile --target` 跨平台分发、保留注释与优先级感知的格式化器、`package protocol --stdin`、补齐类型检查健全性与 CLI/OS/文件系统/归档/正则标准库原语，并全面增强 LSP 监听失效与 REPL 交互体验。
 
 - [官方网站](https://yanxu.dev/)
 - [语言文档](https://docs.yanxu.dev/)

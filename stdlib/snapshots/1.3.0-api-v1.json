@@ -111,8 +111,7 @@
       "members": [
         {"name":"断言","signature":"法（理，文）：空","errors":["断言失败"]},
         {"name":"相等","signature":"法（任意，任意）：空","errors":["不相等"]},
-        {"name":"非空","signature":"法（任意，文）：空","errors":["值为空"]},
-        {"name":"断言抛错","signature":"法（法，文）：文","errors":["未抛出错误","错误信息不匹配"]}
+        {"name":"非空","signature":"法（任意，文）：空","errors":["值为空"]}
       ]
     },
     {
