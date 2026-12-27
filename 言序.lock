@@ -1,7 +1,7 @@
 lock_version = 2
-manifest_checksum = "eb0cf206d6b38c59903a46e16f4f803dbd4c3f9f918ac2bb313bf31ada2bdf4b"
+manifest_checksum = "578675169a83f409438c1035f4385d1a33a93ff0d7899578a7cc88d4df1bc88f"
 target = "x86_64-unknown-linux-gnu"
-generator = "1.3.0"
+generator = "1.4.0"
 package = []
 
 [root_dependencies]

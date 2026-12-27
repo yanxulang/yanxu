@@ -108,6 +108,17 @@ impl VmValue {
 
 impl fmt::Display for VmValue {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut active = Vec::new();
+        self.fmt_with_visited(formatter, &mut active)
+    }
+}
+
+impl VmValue {
+    fn fmt_with_visited(
+        &self,
+        formatter: &mut fmt::Formatter<'_>,
+        active: &mut Vec<usize>,
+    ) -> fmt::Result {
         match self {
             Self::Number(number) if number.fract() == 0.0 => write!(formatter, "{number:.0}"),
             Self::Number(number) => write!(formatter, "{number}"),
@@ -116,17 +127,38 @@ impl fmt::Display for VmValue {
             Self::Bool(true) => formatter.write_str("真"),
             Self::Bool(false) => formatter.write_str("假"),
             Self::Nil => formatter.write_str("空"),
-            Self::List(items) => render_items(formatter, &items.borrow(), '【', '】'),
-            Self::Tuple(items) => render_items(formatter, items, '（', '）'),
+            Self::List(items) => {
+                let ptr = Rc::as_ptr(items) as usize;
+                if active.contains(&ptr) {
+                    return formatter.write_str("【<循环引用>】");
+                }
+                active.push(ptr);
+                let result = render_items(formatter, &items.borrow(), '【', '】', active);
+                active.pop();
+                result
+            }
+            Self::Tuple(items) => render_items(formatter, items, '（', '）', active),
             Self::Map(map) => {
-                let rendered = map
-                    .borrow()
-                    .entries
-                    .iter()
-                    .map(|(key, value)| format!("{key}：{value}"))
-                    .collect::<Vec<_>>()
-                    .join("，");
-                write!(formatter, "{{{rendered}}}")
+                let ptr = Rc::as_ptr(map) as usize;
+                if active.contains(&ptr) {
+                    return formatter.write_str("{<循环引用>}");
+                }
+                active.push(ptr);
+                let result = (|| {
+                    formatter.write_str("{")?;
+                    let borrow = map.borrow();
+                    for (index, (key, value)) in borrow.entries.iter().enumerate() {
+                        if index > 0 {
+                            formatter.write_str("，")?;
+                        }
+                        key.fmt_with_visited(formatter, active)?;
+                        formatter.write_str("：")?;
+                        value.fmt_with_visited(formatter, active)?;
+                    }
+                    formatter.write_str("}")
+                })();
+                active.pop();
+                result
             }
             Self::Closure(function) => write!(formatter, "<法 {}>", function.function.name),
             Self::BoundMethod(function, _) => write!(formatter, "<法 {}>", function.function.name),
@@ -327,6 +359,11 @@ impl VmMap {
             entries: Vec::new(),
             index: None,
         }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.index = None;
     }
 
     fn from_entries(entries: Vec<(VmValue, VmValue)>) -> Self {
@@ -919,6 +956,14 @@ pub struct Vm {
     echo: bool,
     frames: Vec<CallFrame>,
     heap_environments: Vec<Weak<RefCell<Environment>>>,
+    heap_lists: Vec<Weak<RefCell<Vec<VmValue>>>>,
+    heap_maps: Vec<Weak<RefCell<VmMap>>>,
+    heap_instances: Vec<Weak<RefCell<VmInstance>>>,
+    heap_classes: Vec<Weak<VmClass>>,
+    heap_tasks: Vec<Weak<RefCell<VmTask>>>,
+    heap_iterators: Vec<Weak<RefCell<VmIterator>>>,
+    gc_allocations_since_sweep: usize,
+    gc_threshold: usize,
     gc_stats: GcStats,
     property_cache: HashSet<(u64, String, bool)>,
     cache_stats: CacheStats,
@@ -941,7 +986,86 @@ pub struct Vm {
     native_extensions_v2: HashMap<String, Rc<native_abi_v2::NativeExtensionV2>>,
     host_state: Box<VmHostState>,
     debug_hook: Option<Box<dyn crate::interpreter::DebugHook>>,
+    vm_debug_hook: Option<Box<dyn VmDebugHook>>,
+    output_hook: Option<OutputHook>,
     debug_defined_locals: HashSet<(usize, u16)>,
+    utf8_slot_cache: Vec<Utf8SlotEntry>,
+    source_module_loader: Option<SourceModuleLoader>,
+}
+
+type OutputHook = Box<dyn FnMut(&str)>;
+
+pub(crate) struct VmDebugVariable {
+    pub(crate) name: String,
+    pub(crate) value: VmValue,
+}
+
+pub(crate) struct VmDebugFrame {
+    pub(crate) id: usize,
+    pub(crate) name: String,
+    pub(crate) span: Span,
+    pub(crate) variables: Vec<VmDebugVariable>,
+}
+
+pub(crate) struct VmDebugSnapshot {
+    pub(crate) span: Span,
+    pub(crate) frames: Vec<VmDebugFrame>,
+}
+
+pub(crate) trait VmDebugHook {
+    fn before_statement(&mut self, snapshot: &VmDebugSnapshot) -> Result<(), String>;
+}
+
+type SourceModuleLoader = fn(&mut Vm, &str, &Path, &Span) -> Result<Rc<VmModule>, VmError>;
+
+const DEFAULT_GC_THRESHOLD: usize = 4096;
+const UTF8_SLOT_STRIDE: usize = 64;
+const UTF8_SLOT_CACHE_CAPACITY: usize = 8;
+
+struct Utf8SlotEntry {
+    abs_slot: usize,
+    ptr: usize,
+    byte_len: usize,
+    char_len: usize,
+    checkpoints: Vec<usize>,
+}
+
+impl Utf8SlotEntry {
+    fn build(abs_slot: usize, text: &str) -> Self {
+        let mut checkpoints = Vec::with_capacity(text.len() / UTF8_SLOT_STRIDE + 1);
+        let mut char_len = 0_usize;
+        for (byte_idx, _) in text.char_indices() {
+            if char_len.is_multiple_of(UTF8_SLOT_STRIDE) {
+                checkpoints.push(byte_idx);
+            }
+            char_len += 1;
+        }
+        Self {
+            abs_slot,
+            ptr: text.as_ptr() as usize,
+            byte_len: text.len(),
+            char_len,
+            checkpoints,
+        }
+    }
+
+    fn byte_offset_for_char(&self, text: &str, index: usize) -> Option<usize> {
+        if index == self.char_len {
+            return Some(text.len());
+        }
+        if index > self.char_len {
+            return None;
+        }
+        let base_byte = self.checkpoints[index / UTF8_SLOT_STRIDE];
+        let rem = index % UTF8_SLOT_STRIDE;
+        if rem == 0 {
+            return Some(base_byte);
+        }
+        text[base_byte..]
+            .char_indices()
+            .nth(rem)
+            .map(|(rel, _)| base_byte + rel)
+    }
 }
 
 impl Vm {
@@ -983,6 +1107,14 @@ impl Vm {
             echo,
             frames: Vec::with_capacity(16),
             heap_environments: vec![Rc::downgrade(&globals)],
+            heap_lists: Vec::new(),
+            heap_maps: Vec::new(),
+            heap_instances: Vec::new(),
+            heap_classes: Vec::new(),
+            heap_tasks: Vec::new(),
+            heap_iterators: Vec::new(),
+            gc_allocations_since_sweep: 0,
+            gc_threshold: DEFAULT_GC_THRESHOLD,
             gc_stats: GcStats {
                 allocated_environments: 1,
                 collected_environments: 0,
@@ -1008,7 +1140,11 @@ impl Vm {
             native_extensions_v2: HashMap::new(),
             host_state,
             debug_hook: None,
+            vm_debug_hook: None,
+            output_hook: None,
             debug_defined_locals: HashSet::new(),
+            utf8_slot_cache: Vec::with_capacity(UTF8_SLOT_CACHE_CAPACITY),
+            source_module_loader: None,
         };
         for (name, arity, kind) in [
             ("时刻", 0, NativeKind::Clock),
@@ -1052,12 +1188,39 @@ impl Vm {
         self.debug_defined_locals.clear();
     }
 
+    pub(crate) fn set_vm_debug_hook(&mut self, hook: Box<dyn VmDebugHook>) {
+        self.vm_debug_hook = Some(hook);
+        self.debug_defined_locals.clear();
+    }
+
+    pub(crate) fn clear_vm_debug_hook(&mut self) {
+        self.vm_debug_hook = None;
+        self.debug_defined_locals.clear();
+    }
+
+    pub(crate) fn set_output_hook(&mut self, hook: Box<dyn FnMut(&str)>) {
+        self.output_hook = Some(hook);
+    }
+
+    pub(crate) fn clear_output_hook(&mut self) {
+        self.output_hook = None;
+    }
+
+    #[inline]
+    fn has_debug_hook(&self) -> bool {
+        self.debug_hook.is_some() || self.vm_debug_hook.is_some()
+    }
+
     pub fn output(&self) -> &[String] {
         &self.output
     }
 
     pub fn set_budget(&mut self, budget: crate::budget::ExecutionBudget) {
         self.resources.set_budget(budget);
+    }
+
+    pub(crate) fn set_time_limit(&mut self, limit: std::time::Duration) {
+        self.resources.set_time_limit(Some(limit));
     }
 
     pub(crate) fn set_host_resource_limits(&mut self, limits: crate::budget::HostResourceLimits) {
@@ -1172,6 +1335,7 @@ impl Vm {
             std::mem::replace(&mut self.package_module_roots, package_module_roots);
         let previous_opened_module_roots_only =
             std::mem::replace(&mut self.opened_module_roots_only, opened_roots.is_some());
+        let previous_source_loader = self.source_module_loader.replace(Self::load_source_module);
         let exec_chunk = ExecChunk::compile_top_level(chunk);
         let result = self.run_exec_chunk(
             exec_chunk,
@@ -1181,6 +1345,7 @@ impl Vm {
             Rc::new(directory),
             None,
         );
+        self.source_module_loader = previous_source_loader;
         self.package_root = previous_package_root;
         self.package_module_roots = previous_package_module_roots;
         self.opened_module_roots_only = previous_opened_module_roots_only;
@@ -1308,6 +1473,13 @@ impl Vm {
         let mut directory = self.frames.last().expect("active frame").directory.clone();
 
         loop {
+            if target_depth == 0 && self.gc_allocations_since_sweep >= self.gc_threshold {
+                self.collect_garbage_with_active(Some((
+                    &current_env,
+                    &last,
+                    pending_error.as_ref(),
+                )));
+            }
             let op = match exec.ops.get(ip) {
                 Some(&op) => op,
                 None => {
@@ -1366,7 +1538,7 @@ impl Vm {
                 continue;
             }
 
-            if self.debug_hook.is_some()
+            if self.has_debug_hook()
                 && !matches!(op, ExecOp::Halt | ExecOp::Nop)
                 && let Err(message) = self.notify_debug_hook(&exec, offset, &current_env)
             {
@@ -1400,14 +1572,18 @@ impl Vm {
                             format!("“{}”乃定值，不可改写", meta.name),
                         ))
                     } else if meta.type_idx == NO_TYPE {
-                        self.locals[local_base + usize::from(slot)] = value.clone();
+                        let abs_slot = local_base + usize::from(slot);
+                        self.invalidate_utf8_slot(abs_slot);
+                        self.locals[abs_slot] = value.clone();
                         last = value;
                         Ok(())
                     } else {
                         let expected = &exec.types[meta.type_idx as usize];
                         match expected.fast_matches(&value) {
                             Some(true) => {
-                                self.locals[local_base + usize::from(slot)] = value.clone();
+                                let abs_slot = local_base + usize::from(slot);
+                                self.invalidate_utf8_slot(abs_slot);
+                                self.locals[abs_slot] = value.clone();
                                 last = value;
                                 Ok(())
                             }
@@ -1426,7 +1602,9 @@ impl Vm {
                                     &exec.spans[offset],
                                 )
                                 .map(|()| {
-                                    self.locals[local_base + usize::from(slot)] = value.clone();
+                                    let abs_slot = local_base + usize::from(slot);
+                                    self.invalidate_utf8_slot(abs_slot);
+                                    self.locals[abs_slot] = value.clone();
                                     last = value;
                                 }),
                         }
@@ -1460,8 +1638,10 @@ impl Vm {
                         }
                     };
                     if let Ok(()) = check {
-                        self.locals[local_base + usize::from(slot)] = value.clone();
-                        if self.debug_hook.is_some() {
+                        let abs_slot = local_base + usize::from(slot);
+                        self.invalidate_utf8_slot(abs_slot);
+                        self.locals[abs_slot] = value.clone();
+                        if self.has_debug_hook() {
                             self.debug_defined_locals.insert((self.frames.len(), slot));
                         }
                         last = value;
@@ -1571,6 +1751,10 @@ impl Vm {
                         let line = value.to_string();
                         if self.echo {
                             println!("{line}");
+                        }
+                        if let Some(mut hook) = self.output_hook.take() {
+                            hook(&line);
+                            self.output_hook = Some(hook);
                         }
                         self.output.push(line);
                         last = value;
@@ -1986,8 +2170,8 @@ impl Vm {
                         .map_err(|message| error(span, message))
                         .and_then(|()| {
                             let values = self.take(count, span)?;
-                            self.stack
-                                .push(VmValue::List(Rc::new(RefCell::new(values))));
+                            let list = self.alloc_list(values);
+                            self.stack.push(list);
                             Ok(())
                         })
                 }
@@ -2015,40 +2199,108 @@ impl Vm {
                             for pair in values.as_chunks::<2>().0 {
                                 map_insert(&mut map, pair[0].clone(), pair[1].clone(), span)?;
                             }
-                            self.stack.push(VmValue::Map(Rc::new(RefCell::new(map))));
+                            let map_val = self.alloc_map(map);
+                            self.stack.push(map_val);
                             Ok(())
                         })
                 }
                 ExecOp::Index => match (self.stack.pop(), self.stack.pop()) {
                     (Some(index), Some(object)) => {
-                        index_value(object, index, &exec.spans[offset]).map(|v| self.stack.push(v))
+                        index_value(&object, &index, &exec.spans[offset])
+                            .map(|v| self.stack.push(v))
                     }
                     _ => Err(error(&exec.spans[offset], "值栈为空")),
                 },
+                ExecOp::IndexLocalLocal { obj, idx } => {
+                    ip += 2;
+                    let span = &exec.spans[offset + 2];
+                    let res = self
+                        .resources
+                        .charge_step()
+                        .and_then(|()| self.resources.charge_step())
+                        .map_err(|message| error(span, message))
+                        .and_then(|()| {
+                            self.index_local_with_slot(
+                                local_base + usize::from(obj),
+                                local_base + usize::from(idx),
+                                span,
+                            )
+                        });
+                    res.map(|v| self.stack.push(v))
+                }
+                ExecOp::IndexLocalConst { obj, constant } => {
+                    ip += 2;
+                    let span = &exec.spans[offset + 2];
+                    let res = self
+                        .resources
+                        .charge_step()
+                        .and_then(|()| self.resources.charge_step())
+                        .map_err(|message| error(span, message))
+                        .and_then(|()| {
+                            let idx_val = exec
+                                .constants
+                                .get(constant as usize)
+                                .ok_or_else(|| error(span, "常量池下标越界"))?;
+                            self.index_local_with_value(
+                                local_base + usize::from(obj),
+                                idx_val,
+                                span,
+                            )
+                        });
+                    res.map(|v| self.stack.push(v))
+                }
                 ExecOp::Slice => match (self.stack.pop(), self.stack.pop(), self.stack.pop()) {
                     (Some(end), Some(start), Some(object)) => {
                         let span = &exec.spans[offset];
-                        slice_value(object, start, end, span).and_then(|value| {
+                        slice_value(&object, &start, &end, span).and_then(|value| {
                             self.ensure_value_budget_fast(&value, span)?;
+                            self.track_value_tree(&value);
                             self.stack.push(value);
                             Ok(())
                         })
                     }
                     _ => Err(error(&exec.spans[offset], "值栈为空")),
                 },
+                ExecOp::SliceLocal { obj, start, end } => {
+                    ip += 3;
+                    let span = &exec.spans[offset + 3];
+                    self.resources
+                        .charge_step()
+                        .and_then(|()| self.resources.charge_step())
+                        .and_then(|()| self.resources.charge_step())
+                        .map_err(|message| error(span, message))
+                        .and_then(|()| {
+                            let value = self.slice_local_slots(
+                                local_base + usize::from(obj),
+                                local_base + usize::from(start),
+                                local_base + usize::from(end),
+                                span,
+                            )?;
+                            self.ensure_value_budget_fast(&value, span)?;
+                            self.track_value_tree(&value);
+                            self.stack.push(value);
+                            Ok(())
+                        })
+                }
                 ExecOp::SetIndex => match (self.stack.pop(), self.stack.pop(), self.stack.pop()) {
                     (Some(value), Some(index), Some(object)) => self
                         .set_index(object, index, value.clone(), &exec.spans[offset])
                         .map(|()| last = value),
                     _ => Err(error(&exec.spans[offset], "值栈为空")),
                 },
-                ExecOp::GetSuper(name) => self
-                    .get_super(
+                ExecOp::GetSuper(name) => {
+                    let this_slot = exec
+                        .has_this_slot
+                        .then(|| self.locals.get(local_base))
+                        .flatten();
+                    self.get_super(
                         &current_env,
+                        this_slot,
                         &exec.names[name as usize],
                         &exec.spans[offset],
                     )
-                    .map(|value| self.stack.push(value)),
+                    .map(|value| self.stack.push(value))
+                }
                 ExecOp::IsType(type_idx) => match self.stack.pop() {
                     Some(value) => {
                         let expected = &exec.types[type_idx as usize];
@@ -2210,6 +2462,18 @@ impl Vm {
                     }
                     None => Err(error(&exec.spans[offset], "没有待绑定之误")),
                 },
+                ExecOp::BindErrorLocal(slot) => match pending_error.take() {
+                    Some(value) => {
+                        let abs_slot = local_base + usize::from(slot);
+                        self.invalidate_utf8_slot(abs_slot);
+                        self.locals[abs_slot] = value;
+                        if self.has_debug_hook() {
+                            self.debug_defined_locals.insert((self.frames.len(), slot));
+                        }
+                        Ok(())
+                    }
+                    None => Err(error(&exec.spans[offset], "没有待绑定之误")),
+                },
                 ExecOp::Throw => match self.stack.pop() {
                     Some(value) => Err(thrown(value, &exec.spans[offset])),
                     None => Err(error(&exec.spans[offset], "值栈为空")),
@@ -2246,12 +2510,13 @@ impl Vm {
         directory: &mut Rc<PathBuf>,
     ) -> Result<Option<VmValue>, VmError> {
         let popped = self.frames.pop().expect("active frame");
-        if self.debug_hook.is_some() {
+        if self.has_debug_hook() {
             let popped_depth = self.frames.len() + 1;
             self.debug_defined_locals
                 .retain(|&(depth, _)| depth < popped_depth);
         }
         self.stack.truncate(popped.stack_base);
+        self.invalidate_utf8_slots_from(popped.local_base);
         self.locals.truncate(popped.local_base);
         self.handlers.truncate(popped.handler_base);
         if popped.charged_call_depth {
@@ -2319,7 +2584,7 @@ impl Vm {
                 return Ok(());
             }
             let popped = self.frames.pop().expect("active frame");
-            if self.debug_hook.is_some() {
+            if self.has_debug_hook() {
                 let popped_depth = self.frames.len() + 1;
                 self.debug_defined_locals
                     .retain(|&(depth, _)| depth < popped_depth);
@@ -2328,6 +2593,7 @@ impl Vm {
                 .frames
                 .push(format!("{}（{}）", popped.name, popped.span));
             self.stack.truncate(popped.stack_base);
+            self.invalidate_utf8_slots_from(popped.local_base);
             self.locals.truncate(popped.local_base);
             self.handlers.truncate(popped.handler_base);
             if popped.charged_call_depth {
@@ -2370,11 +2636,108 @@ impl Vm {
         if let Some(frame) = self.frames.last_mut() {
             frame.debug_last_step = Some((span.line, offset));
         }
-        let snapshot = self.vm_debug_snapshot(span, active_env);
-        let mut hook = self.debug_hook.take().expect("debug hook checked");
-        let result = hook.before_statement(&snapshot);
-        self.debug_hook = Some(hook);
-        result
+        if self.vm_debug_hook.is_some() {
+            let rich = self.vm_rich_debug_snapshot(span, active_env);
+            let mut hook = self.vm_debug_hook.take().expect("vm debug hook checked");
+            let result = hook.before_statement(&rich);
+            self.vm_debug_hook = Some(hook);
+            result?;
+        }
+        if self.debug_hook.is_some() {
+            let snapshot = self.vm_debug_snapshot(span, active_env);
+            let mut hook = self.debug_hook.take().expect("debug hook checked");
+            let result = hook.before_statement(&snapshot);
+            self.debug_hook = Some(hook);
+            return result;
+        }
+        Ok(())
+    }
+
+    #[cold]
+    fn vm_rich_debug_snapshot(&self, current_span: &Span, active_env: &EnvRef) -> VmDebugSnapshot {
+        let total = self.frames.len();
+        let frames = self
+            .frames
+            .iter()
+            .enumerate()
+            .rev()
+            .enumerate()
+            .map(|(display_idx, (frame_idx, frame))| {
+                let is_active = frame_idx + 1 == total;
+                let frame_span = if is_active {
+                    current_span.clone()
+                } else {
+                    frame
+                        .exec_chunk
+                        .spans
+                        .get(frame.ip.saturating_sub(1))
+                        .filter(|span| span.line > 0 && span.source.name != "<合成>")
+                        .cloned()
+                        .unwrap_or_else(|| frame.span.clone())
+                };
+                let env = if is_active {
+                    active_env
+                } else {
+                    &frame.current_env
+                };
+                VmDebugFrame {
+                    id: display_idx + 1,
+                    name: frame.name.to_string(),
+                    span: frame_span,
+                    variables: self.vm_rich_debug_variables(frame, frame_idx + 1, env),
+                }
+            })
+            .collect();
+        VmDebugSnapshot {
+            span: current_span.clone(),
+            frames,
+        }
+    }
+
+    #[cold]
+    fn vm_rich_debug_variables(
+        &self,
+        frame: &CallFrame,
+        depth: usize,
+        environment: &EnvRef,
+    ) -> Vec<VmDebugVariable> {
+        let mut variables = HashMap::<String, VmDebugVariable>::new();
+        if frame.exec_chunk.uses_fast_slots {
+            for (slot, meta) in frame.exec_chunk.local_meta.iter().enumerate() {
+                let slot_u16 = slot as u16;
+                let is_defined = slot < usize::from(frame.debug_param_slots)
+                    || self.debug_defined_locals.contains(&(depth, slot_u16));
+                if !is_defined {
+                    continue;
+                }
+                if let Some(value) = self.locals.get(frame.local_base + slot) {
+                    variables
+                        .entry(meta.name.to_string())
+                        .or_insert_with(|| VmDebugVariable {
+                            name: meta.name.to_string(),
+                            value: value.clone(),
+                        });
+                }
+            }
+        }
+        let mut current = Some(environment.clone());
+        while let Some(scope) = current {
+            let borrowed = scope.borrow();
+            for (name, &slot_idx) in &borrowed.values {
+                if let Some(binding) = borrowed.slots.get(slot_idx) {
+                    variables
+                        .entry(name.clone())
+                        .or_insert_with(|| VmDebugVariable {
+                            name: name.clone(),
+                            value: binding.value.clone(),
+                        });
+                }
+            }
+            current = borrowed.parent.clone();
+        }
+        let mut list = variables.into_values().collect::<Vec<_>>();
+        list.sort_by(|left, right| left.name.cmp(&right.name));
+        list
     }
 
     #[cold]
@@ -2429,45 +2792,102 @@ impl Vm {
         depth: usize,
         environment: &EnvRef,
     ) -> Vec<crate::interpreter::DebugVariable> {
-        let mut variables = HashMap::<String, crate::interpreter::DebugVariable>::new();
-        if frame.exec_chunk.uses_fast_slots {
-            for (slot, meta) in frame.exec_chunk.local_meta.iter().enumerate() {
-                let slot_u16 = slot as u16;
-                let is_defined = slot < usize::from(frame.debug_param_slots)
-                    || self.debug_defined_locals.contains(&(depth, slot_u16));
-                if !is_defined {
-                    continue;
-                }
-                if let Some(value) = self.locals.get(frame.local_base + slot) {
-                    variables.entry(meta.name.to_string()).or_insert_with(|| {
-                        crate::interpreter::DebugVariable {
-                            name: meta.name.to_string(),
-                            value: vm_debug_value(value),
-                            type_name: value.type_name(),
-                        }
-                    });
-                }
+        self.vm_rich_debug_variables(frame, depth, environment)
+            .into_iter()
+            .map(|variable| crate::interpreter::DebugVariable {
+                name: variable.name,
+                value: vm_debug_value(&variable.value),
+                type_name: variable.value.type_name(),
+            })
+            .collect()
+    }
+
+    pub(crate) fn evaluate_debug_expression(
+        variables: &[VmDebugVariable],
+        expression: &str,
+    ) -> Result<VmValue, String> {
+        let trimmed = expression.trim().trim_end_matches(['；', ';']).trim();
+        if trimmed.is_empty() {
+            return Err("求值表达式不能为空".into());
+        }
+        let source = format!("{trimmed}；");
+        let statements =
+            crate::parse_named(&source, "<调试求值>").map_err(|error| error.to_string())?;
+        let chunk = crate::bytecode::compile(&statements).map_err(|error| error.to_string())?;
+        let mut eval_vm = Vm::silent();
+        eval_vm.set_budget(crate::budget::ExecutionBudget::new(50_000, 64, 10_000));
+        {
+            let mut globals = eval_vm.globals.borrow_mut();
+            for variable in variables {
+                globals.insert(
+                    variable.name.clone(),
+                    Binding {
+                        value: variable.value.clone(),
+                        mutable: false,
+                        fast_type: None,
+                        type_environment: None,
+                    },
+                );
             }
         }
-        let mut current = Some(environment.clone());
-        while let Some(scope) = current {
-            let borrowed = scope.borrow();
-            for (name, &slot_idx) in &borrowed.values {
-                if let Some(binding) = borrowed.slots.get(slot_idx) {
-                    variables.entry(name.clone()).or_insert_with(|| {
-                        crate::interpreter::DebugVariable {
-                            name: name.clone(),
-                            value: vm_debug_value(&binding.value),
-                            type_name: binding.value.type_name(),
-                        }
-                    });
+        eval_vm.execute(&chunk).map_err(|error| error.message)
+    }
+
+    pub(crate) fn format_debug_value(value: &VmValue) -> String {
+        vm_debug_value(value)
+    }
+
+    pub(crate) fn debug_is_expandable(value: &VmValue) -> bool {
+        match value {
+            VmValue::List(items) => !items.borrow().is_empty(),
+            VmValue::Tuple(items) => !items.is_empty(),
+            VmValue::Map(map) => !map.borrow().entries.is_empty(),
+            VmValue::Instance(_) => true,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn debug_children(value: &VmValue, max_items: usize) -> Vec<(String, VmValue)> {
+        let mut children = Vec::new();
+        match value {
+            VmValue::List(items) => {
+                for (index, item) in items.borrow().iter().take(max_items).enumerate() {
+                    children.push((format!("[{index}]"), item.clone()));
                 }
             }
-            current = borrowed.parent.clone();
+            VmValue::Tuple(items) => {
+                for (index, item) in items.iter().take(max_items).enumerate() {
+                    children.push((format!("[{index}]"), item.clone()));
+                }
+            }
+            VmValue::Map(map) => {
+                for (key, item) in map.borrow().entries.iter().take(max_items) {
+                    children.push((vm_debug_value(key), item.clone()));
+                }
+            }
+            VmValue::Instance(instance) => {
+                let borrowed = instance.borrow();
+                children.push((
+                    "<类>".into(),
+                    VmValue::String(borrowed.class.type_id.name.clone()),
+                ));
+                let mut pairs = Vec::new();
+                for (name, &slot) in &borrowed.class.instance_field_slots {
+                    if let Some(Some(field_val)) = borrowed.field_slots.get(slot) {
+                        pairs.push((name.clone(), field_val.clone()));
+                    }
+                }
+                for (name, field_val) in &borrowed.extra_fields {
+                    pairs.push((name.clone(), field_val.clone()));
+                }
+                pairs.sort_by(|left, right| left.0.cmp(&right.0));
+                for (name, field_val) in pairs.into_iter().take(max_items) {
+                    children.push((name, field_val));
+                }
+            }
+            _ => {}
         }
-        let mut list = variables.into_values().collect::<Vec<_>>();
-        list.sort_by(|left, right| left.name.cmp(&right.name));
-        list
+        children
     }
 
     fn push_closure_frame_from_stack(
@@ -3286,7 +3706,7 @@ impl Vm {
         }
 
         let has_instance_fields_cached = !instance_field_metas.is_empty();
-        let class = Rc::new(VmClass {
+        let class = self.alloc_class(VmClass {
             id: NEXT_CLASS_ID.fetch_add(1, AtomicOrdering::Relaxed),
             type_id: prototype.type_id.clone(),
             superclass,
@@ -3357,11 +3777,15 @@ impl Vm {
                 self.call_native(native.kind, &arguments, span, directory)
             }
             VmValue::Class(class) => {
-                let instance = Rc::new(RefCell::new(VmInstance {
-                    field_slots: class.initial_field_slots(),
+                let field_slots = class.initial_field_slots();
+                for value in field_slots.iter().flatten() {
+                    self.track_value_tree(value);
+                }
+                let instance = self.alloc_instance(VmInstance {
+                    field_slots,
                     extra_fields: FastMap::default(),
                     class: class.clone(),
-                }));
+                });
                 if let Some(initializer) = class.method("初始化") {
                     if initializer.closure.function.is_static {
                         return Err(error(span, "初始化不可为静法"));
@@ -3389,7 +3813,7 @@ impl Vm {
     }
 
     fn make_task(
-        &self,
+        &mut self,
         closure: Rc<VmClosure>,
         instance: Option<Rc<RefCell<VmInstance>>>,
         arguments: Vec<VmValue>,
@@ -3408,14 +3832,14 @@ impl Vm {
             ));
         }
         let directory = closure.directory.clone();
-        Ok(VmValue::Task(Rc::new(RefCell::new(VmTask {
+        Ok(self.alloc_task(VmTask {
             state: VmTaskState::Pending {
                 closure,
                 instance,
                 arguments,
                 directory,
             },
-        }))))
+        }))
     }
 
     fn call_closure(
@@ -3718,15 +4142,21 @@ impl Vm {
         }
     }
 
-    fn get_super(&self, environment: &EnvRef, name: &str, span: &Span) -> Result<VmValue, VmError> {
+    fn get_super(
+        &self,
+        environment: &EnvRef,
+        this_slot: Option<&VmValue>,
+        name: &str,
+        span: &Span,
+    ) -> Result<VmValue, VmError> {
         let owner = self
             .frames
             .last()
             .and_then(|frame| frame.owner_class.as_ref())
             .ok_or_else(|| error(span, "“父”只可用于类之法内"))?;
-        let instance = environment
-            .borrow()
-            .get("此")
+        let instance = this_slot
+            .cloned()
+            .or_else(|| environment.borrow().get("此"))
             .ok_or_else(|| error(span, "“父”只可用于实例法"))?;
         let VmValue::Instance(instance) = instance else {
             return Err(error(span, "“父”只可用于实例法"));
@@ -4117,7 +4547,7 @@ impl Vm {
             }
             value => return Err(error(span, format!("{}不可遍历", value.type_name()))),
         };
-        Ok(Rc::new(RefCell::new(iterator)))
+        Ok(self.alloc_iterator(iterator))
     }
 
     fn next_iterator(
@@ -4189,7 +4619,7 @@ impl Vm {
                     .as_secs_f64(),
             )),
             NativeKind::Length => match &arguments[0] {
-                VmValue::String(value) => Ok(VmValue::Number(value.chars().count() as f64)),
+                VmValue::String(value) => Ok(VmValue::Number(string_char_len(value) as f64)),
                 VmValue::Bytes(value) => Ok(VmValue::Number(value.len() as f64)),
                 VmValue::List(value) => Ok(VmValue::Number(value.borrow().len() as f64)),
                 VmValue::Tuple(value) => Ok(VmValue::Number(value.len() as f64)),
@@ -4259,7 +4689,7 @@ impl Vm {
                             }
                         })
                         .collect();
-                    Ok(VmValue::List(Rc::new(RefCell::new(items))))
+                    Ok(self.alloc_list(items))
                 }
                 value => Err(error(span, format!("典原语不适用于{}", value.type_name()))),
             },
@@ -4272,9 +4702,9 @@ impl Vm {
                 let VmValue::Iterator(iterator) = &arguments[0] else {
                     return Err(error(span, "“续”须收遍器"));
                 };
-                Ok(iterator_result(
-                    self.next_iterator(iterator, span, directory)?,
-                ))
+                let result = iterator_result(self.next_iterator(iterator, span, directory)?);
+                self.track_value_tree(&result);
+                Ok(result)
             }
             NativeKind::Range | NativeKind::SteppedRange => {
                 let start = number(&arguments[0], span)?;
@@ -4287,13 +4717,11 @@ impl Vm {
                 if step == 0.0 {
                     return Err(error(span, "范围步长不可为零"));
                 }
-                Ok(VmValue::Iterator(Rc::new(RefCell::new(
-                    VmIterator::Range {
-                        current: start,
-                        end,
-                        step,
-                    },
-                ))))
+                Ok(VmValue::Iterator(self.alloc_iterator(VmIterator::Range {
+                    current: start,
+                    end,
+                    step,
+                })))
             }
             NativeKind::Map | NativeKind::Filter => {
                 ensure_callable(&arguments[1], span)?;
@@ -4309,7 +4737,7 @@ impl Vm {
                         predicate: arguments[1].clone(),
                     }
                 };
-                Ok(VmValue::Iterator(Rc::new(RefCell::new(iterator))))
+                Ok(VmValue::Iterator(self.alloc_iterator(iterator)))
             }
             NativeKind::Fold => {
                 ensure_callable(&arguments[2], span)?;
@@ -4332,7 +4760,7 @@ impl Vm {
                 } else {
                     values.reverse();
                 }
-                Ok(VmValue::List(Rc::new(RefCell::new(values))))
+                Ok(self.alloc_list(values))
             }
             NativeKind::SortBy => {
                 ensure_callable(&arguments[1], span)?;
@@ -4349,7 +4777,7 @@ impl Vm {
                 }
                 keyed.sort_by(|(left, _), (right, _)| compare_values_for_sort(left, right));
                 let sorted = keyed.into_iter().map(|(_, value)| value).collect();
-                Ok(VmValue::List(Rc::new(RefCell::new(sorted))))
+                Ok(self.alloc_list(sorted))
             }
             NativeKind::Contains => {
                 let iterator = self.make_iterator(arguments[0].clone(), span, directory)?;
@@ -4493,10 +4921,22 @@ impl Vm {
                 }
             }
         }
-        Ok(VmValue::List(Rc::new(RefCell::new(results))))
+        Ok(self.alloc_list(results))
     }
 
     fn call_standard_native(
+        &mut self,
+        function: StandardNative,
+        arguments: &[VmValue],
+        span: &Span,
+        directory: &Path,
+    ) -> Result<VmValue, VmError> {
+        let value = self.call_standard_native_inner(function, arguments, span, directory)?;
+        self.track_value_tree(&value);
+        Ok(value)
+    }
+
+    fn call_standard_native_inner(
         &mut self,
         function: StandardNative,
         arguments: &[VmValue],
@@ -5356,6 +5796,24 @@ impl Vm {
                     Ok(VmValue::Nil)
                 }
             }
+            Std::AssertThrows => {
+                ensure_callable(&arguments[0], span)?;
+                let expected = vm_string(&arguments[1], "断言抛错", span)?.to_owned();
+                match self.call_value(arguments[0].clone(), Vec::new(), span, directory) {
+                    Ok(_) => Err(error(span, "断言抛错失败：调用未抛出错误")),
+                    Err(err) => {
+                        let actual = err.message;
+                        if expected.is_empty() || actual.contains(&expected) {
+                            Ok(VmValue::String(actual))
+                        } else {
+                            Err(error(
+                                span,
+                                format!("断言抛错失败：期望错误包含“{expected}”，实得：{actual}"),
+                            ))
+                        }
+                    }
+                }
+            }
             Std::PathJoin => Ok(VmValue::String(crate::stdlib::path_join(
                 vm_string(&arguments[0], "合并", span)?,
                 vm_string(&arguments[1], "合并", span)?,
@@ -6143,7 +6601,11 @@ impl Vm {
             return Err(host_event_error(span, runtime_error));
         }
         match native_result.map_err(|runtime_error| native_v2_error(span, runtime_error))? {
-            native_abi_v2::NativeV2CallResult::Value(value) => Self::host_to_vm_value(value, span),
+            native_abi_v2::NativeV2CallResult::Value(value) => {
+                let value = Self::host_to_vm_value(value, span)?;
+                self.track_value_tree(&value);
+                Ok(value)
+            }
             native_abi_v2::NativeV2CallResult::Resource(resource) => {
                 let type_name = resource.type_name().to_owned();
                 let parent = resource.parent();
@@ -6349,6 +6811,18 @@ impl Vm {
         if let Some(id) = requested.strip_prefix("归档:") {
             return self.load_application_module(id, directory, span);
         }
+        let Some(loader) = self.source_module_loader else {
+            return Err(error(span, "当前运行时仅支持导入归档模块或标准库"));
+        };
+        loader(self, requested, directory, span)
+    }
+
+    fn load_source_module(
+        &mut self,
+        requested: &str,
+        directory: &Path,
+        span: &Span,
+    ) -> Result<Rc<VmModule>, VmError> {
         let (joined, package_import) = if let Some(name) = requested.strip_prefix("包:") {
             let (dependency, capabilities) = if self.opened_module_roots_only {
                 crate::package::resolve_dependency_scoped_with_opened_capabilities(
@@ -6804,6 +7278,11 @@ impl Vm {
                     2,
                     NativeKind::Standard(StandardNative::AssertNotNil),
                 ),
+                (
+                    "断言抛错",
+                    2,
+                    NativeKind::Standard(StandardNative::AssertThrows),
+                ),
             ],
             "路径" => &[
                 ("合并", 2, NativeKind::Standard(StandardNative::PathJoin)),
@@ -7215,9 +7694,93 @@ impl Vm {
     fn child_env(&mut self, parent: EnvRef) -> EnvRef {
         let environment = Rc::new(RefCell::new(Environment::new(Some(parent))));
         self.heap_environments.push(Rc::downgrade(&environment));
+        self.gc_allocations_since_sweep += 1;
         self.gc_stats.allocated_environments += 1;
         self.gc_stats.live_environments += 1;
         environment
+    }
+
+    fn alloc_list(&mut self, values: Vec<VmValue>) -> VmValue {
+        let list = Rc::new(RefCell::new(values));
+        self.heap_lists.push(Rc::downgrade(&list));
+        self.gc_allocations_since_sweep += 1;
+        VmValue::List(list)
+    }
+
+    fn alloc_map(&mut self, map: VmMap) -> VmValue {
+        let map = Rc::new(RefCell::new(map));
+        self.heap_maps.push(Rc::downgrade(&map));
+        self.gc_allocations_since_sweep += 1;
+        VmValue::Map(map)
+    }
+
+    fn alloc_instance(&mut self, instance: VmInstance) -> Rc<RefCell<VmInstance>> {
+        let instance = Rc::new(RefCell::new(instance));
+        self.heap_instances.push(Rc::downgrade(&instance));
+        self.gc_allocations_since_sweep += 1;
+        instance
+    }
+
+    fn alloc_class(&mut self, class: VmClass) -> Rc<VmClass> {
+        let class = Rc::new(class);
+        self.heap_classes.push(Rc::downgrade(&class));
+        self.gc_allocations_since_sweep += 1;
+        class
+    }
+
+    fn alloc_task(&mut self, task: VmTask) -> VmValue {
+        let task = Rc::new(RefCell::new(task));
+        self.heap_tasks.push(Rc::downgrade(&task));
+        self.gc_allocations_since_sweep += 1;
+        VmValue::Task(task)
+    }
+
+    fn alloc_iterator(&mut self, iterator: VmIterator) -> Rc<RefCell<VmIterator>> {
+        let iterator = Rc::new(RefCell::new(iterator));
+        self.heap_iterators.push(Rc::downgrade(&iterator));
+        self.gc_allocations_since_sweep += 1;
+        iterator
+    }
+
+    fn track_value_tree(&mut self, value: &VmValue) {
+        let mut visited = HashSet::new();
+        self.track_value_tree_inner(value, &mut visited);
+    }
+
+    fn track_value_tree_inner(&mut self, value: &VmValue, visited: &mut HashSet<usize>) {
+        match value {
+            VmValue::List(items) => {
+                let id = Rc::as_ptr(items) as usize;
+                if !visited.insert(id) {
+                    return;
+                }
+                self.heap_lists.push(Rc::downgrade(items));
+                self.gc_allocations_since_sweep += 1;
+                let children = items.borrow().clone();
+                for child in &children {
+                    self.track_value_tree_inner(child, visited);
+                }
+            }
+            VmValue::Map(map) => {
+                let id = Rc::as_ptr(map) as usize;
+                if !visited.insert(id) {
+                    return;
+                }
+                self.heap_maps.push(Rc::downgrade(map));
+                self.gc_allocations_since_sweep += 1;
+                let entries = map.borrow().entries.clone();
+                for (key, val) in &entries {
+                    self.track_value_tree_inner(key, visited);
+                    self.track_value_tree_inner(val, visited);
+                }
+            }
+            VmValue::Tuple(items) => {
+                for item in items.iter() {
+                    self.track_value_tree_inner(item, visited);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn take(&mut self, count: usize, span: &Span) -> Result<Vec<VmValue>, VmError> {
@@ -7228,8 +7791,22 @@ impl Vm {
     }
 
     pub fn collect_garbage(&mut self) -> GcStats {
+        self.collect_garbage_with_active(None)
+    }
+
+    fn collect_garbage_with_active(
+        &mut self,
+        active_frame: Option<(&EnvRef, &VmValue, Option<&VmValue>)>,
+    ) -> GcStats {
         let mut marked = HashSet::new();
         mark_environment(&self.globals, &mut marked);
+        if let Some((active_env, active_last, active_pending)) = active_frame {
+            mark_environment(active_env, &mut marked);
+            mark_value(active_last, &mut marked);
+            if let Some(pending) = active_pending {
+                mark_value(pending, &mut marked);
+            }
+        }
         for frame in &self.frames {
             mark_environment(&frame.current_env, &mut marked);
             if let Some(env) = &frame.return_env {
@@ -7238,6 +7815,9 @@ impl Vm {
             mark_value(&frame.last, &mut marked);
             if let Some(pending) = &frame.pending_error {
                 mark_value(pending, &mut marked);
+            }
+            if let Some(instance) = &frame.initializer_instance {
+                mark_instance(instance, &mut marked);
             }
         }
         for value in &self.stack {
@@ -7252,26 +7832,183 @@ impl Vm {
         for module in self.module_cache.values() {
             mark_environment(&module.environment, &mut marked);
         }
+        for module in self.application_module_cache.values() {
+            mark_environment(&module.environment, &mut marked);
+        }
+        self.host_state
+            .callbacks
+            .borrow()
+            .for_each_live(|callback| mark_value(callback, &mut marked));
+
         let mut collected = 0;
-        self.heap_environments.retain(|weak| {
-            if let Some(environment) = weak.upgrade() {
-                let id = Rc::as_ptr(&environment) as usize;
-                if !marked.contains(&id) {
-                    environment.borrow_mut().clear();
-                    collected += 1;
-                }
-                true
-            } else {
-                false
-            }
-        });
-        self.gc_stats.collected_environments += collected;
-        self.gc_stats.live_environments = self
+        let dead_envs = self
             .heap_environments
             .iter()
-            .filter(|weak| weak.strong_count() > 0)
-            .count();
+            .filter_map(Weak::upgrade)
+            .filter(|environment| !marked.contains(&(Rc::as_ptr(environment) as usize)))
+            .collect::<Vec<_>>();
+        for environment in dead_envs {
+            if let Ok(mut guard) = environment.try_borrow_mut() {
+                guard.clear();
+                collected += 1;
+            }
+        }
+
+        let dead_lists = self
+            .heap_lists
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|list| !marked.contains(&(Rc::as_ptr(list) as usize)))
+            .collect::<Vec<_>>();
+        for list in dead_lists {
+            if let Ok(mut guard) = list.try_borrow_mut() {
+                guard.clear();
+            }
+        }
+
+        let dead_maps = self
+            .heap_maps
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|map| !marked.contains(&(Rc::as_ptr(map) as usize)))
+            .collect::<Vec<_>>();
+        for map in dead_maps {
+            if let Ok(mut guard) = map.try_borrow_mut() {
+                guard.clear();
+            }
+        }
+
+        let dead_instances = self
+            .heap_instances
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|instance| !marked.contains(&(Rc::as_ptr(instance) as usize)))
+            .collect::<Vec<_>>();
+        for instance in dead_instances {
+            if let Ok(mut guard) = instance.try_borrow_mut() {
+                guard.field_slots.clear();
+                guard.extra_fields.clear();
+            }
+        }
+
+        let dead_classes = self
+            .heap_classes
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|class| !marked.contains(&(Rc::as_ptr(class) as usize)))
+            .collect::<Vec<_>>();
+        for class in dead_classes {
+            if let Ok(mut guard) = class.static_values.try_borrow_mut() {
+                guard.clear();
+            }
+        }
+
+        let dead_tasks = self
+            .heap_tasks
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|task| !marked.contains(&(Rc::as_ptr(task) as usize)))
+            .collect::<Vec<_>>();
+        for task in dead_tasks {
+            if let Ok(mut guard) = task.try_borrow_mut() {
+                guard.state = VmTaskState::Cancelled;
+            }
+        }
+
+        let dead_iterators = self
+            .heap_iterators
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|iterator| !marked.contains(&(Rc::as_ptr(iterator) as usize)))
+            .collect::<Vec<_>>();
+        for iterator in dead_iterators {
+            if let Ok(mut guard) = iterator.try_borrow_mut() {
+                *guard = VmIterator::Values {
+                    values: Vec::new(),
+                    index: 0,
+                };
+            }
+        }
+
+        self.heap_environments
+            .retain(|weak| weak.strong_count() > 0);
+        self.heap_lists.retain(|weak| weak.strong_count() > 0);
+        self.heap_maps.retain(|weak| weak.strong_count() > 0);
+        self.heap_instances.retain(|weak| weak.strong_count() > 0);
+        self.heap_classes.retain(|weak| weak.strong_count() > 0);
+        self.heap_tasks.retain(|weak| weak.strong_count() > 0);
+        self.heap_iterators.retain(|weak| weak.strong_count() > 0);
+
+        self.gc_allocations_since_sweep = 0;
+        let live_total = self.heap_environments.len()
+            + self.heap_lists.len()
+            + self.heap_maps.len()
+            + self.heap_instances.len()
+            + self.heap_classes.len()
+            + self.heap_tasks.len()
+            + self.heap_iterators.len();
+        self.gc_threshold = live_total.saturating_mul(2).max(DEFAULT_GC_THRESHOLD);
+
+        self.gc_stats.collected_environments += collected;
+        self.gc_stats.live_environments = self.heap_environments.len();
         self.gc_stats
+    }
+
+    #[inline]
+    fn invalidate_utf8_slot(&mut self, abs_slot: usize) {
+        if !self.utf8_slot_cache.is_empty() {
+            self.utf8_slot_cache
+                .retain(|entry| entry.abs_slot != abs_slot);
+        }
+    }
+
+    #[inline]
+    fn invalidate_utf8_slots_from(&mut self, local_base: usize) {
+        if !self.utf8_slot_cache.is_empty() {
+            self.utf8_slot_cache
+                .retain(|entry| entry.abs_slot < local_base);
+        }
+    }
+
+    fn index_local_with_slot(
+        &mut self,
+        obj_slot: usize,
+        idx_slot: usize,
+        span: &Span,
+    ) -> Result<VmValue, VmError> {
+        let object = &self.locals[obj_slot];
+        let index = &self.locals[idx_slot];
+        index_slot_ref(obj_slot, object, index, &mut self.utf8_slot_cache, span)
+    }
+
+    fn index_local_with_value(
+        &mut self,
+        obj_slot: usize,
+        index: &VmValue,
+        span: &Span,
+    ) -> Result<VmValue, VmError> {
+        let object = &self.locals[obj_slot];
+        index_slot_ref(obj_slot, object, index, &mut self.utf8_slot_cache, span)
+    }
+
+    fn slice_local_slots(
+        &mut self,
+        obj_slot: usize,
+        start_slot: usize,
+        end_slot: usize,
+        span: &Span,
+    ) -> Result<VmValue, VmError> {
+        let object = &self.locals[obj_slot];
+        let start = &self.locals[start_slot];
+        let end = &self.locals[end_slot];
+        slice_slot_ref(
+            obj_slot,
+            object,
+            start,
+            end,
+            &mut self.utf8_slot_cache,
+            span,
+        )
     }
 }
 
@@ -7283,13 +8020,80 @@ impl Drop for Vm {
         self.frames.clear();
         self.module_cache.clear();
         self.application_module_cache.clear();
-        let environments = self
+        let _ = self.host_state.callbacks.borrow_mut().close();
+        for environment in self
             .heap_environments
             .iter()
             .filter_map(Weak::upgrade)
-            .collect::<Vec<_>>();
-        for environment in environments {
-            environment.borrow_mut().clear();
+            .collect::<Vec<_>>()
+        {
+            if let Ok(mut guard) = environment.try_borrow_mut() {
+                guard.clear();
+            }
+        }
+        for list in self
+            .heap_lists
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect::<Vec<_>>()
+        {
+            if let Ok(mut guard) = list.try_borrow_mut() {
+                guard.clear();
+            }
+        }
+        for map in self
+            .heap_maps
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect::<Vec<_>>()
+        {
+            if let Ok(mut guard) = map.try_borrow_mut() {
+                guard.clear();
+            }
+        }
+        for instance in self
+            .heap_instances
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect::<Vec<_>>()
+        {
+            if let Ok(mut guard) = instance.try_borrow_mut() {
+                guard.field_slots.clear();
+                guard.extra_fields.clear();
+            }
+        }
+        for class in self
+            .heap_classes
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect::<Vec<_>>()
+        {
+            if let Ok(mut guard) = class.static_values.try_borrow_mut() {
+                guard.clear();
+            }
+        }
+        for task in self
+            .heap_tasks
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect::<Vec<_>>()
+        {
+            if let Ok(mut guard) = task.try_borrow_mut() {
+                guard.state = VmTaskState::Cancelled;
+            }
+        }
+        for iterator in self
+            .heap_iterators
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect::<Vec<_>>()
+        {
+            if let Ok(mut guard) = iterator.try_borrow_mut() {
+                *guard = VmIterator::Values {
+                    values: Vec::new(),
+                    index: 0,
+                };
+            }
         }
     }
 }
@@ -7317,10 +8121,16 @@ fn values_equal(left: &VmValue, right: &VmValue) -> bool {
         (VmValue::List(left), VmValue::List(right)) => Rc::ptr_eq(left, right),
         (VmValue::Map(left), VmValue::Map(right)) => Rc::ptr_eq(left, right),
         (VmValue::Closure(left), VmValue::Closure(right)) => Rc::ptr_eq(left, right),
+        (VmValue::BoundMethod(lf, li), VmValue::BoundMethod(rf, ri)) => {
+            Rc::ptr_eq(lf, rf) && Rc::ptr_eq(li, ri)
+        }
+        (VmValue::Native(left), VmValue::Native(right)) => Rc::ptr_eq(left, right),
         (VmValue::Class(left), VmValue::Class(right)) => Rc::ptr_eq(left, right),
+        (VmValue::Protocol(left), VmValue::Protocol(right)) => Rc::ptr_eq(left, right),
         (VmValue::Instance(left), VmValue::Instance(right)) => Rc::ptr_eq(left, right),
         (VmValue::Module(left), VmValue::Module(right)) => Rc::ptr_eq(left, right),
         (VmValue::Iterator(left), VmValue::Iterator(right)) => Rc::ptr_eq(left, right),
+        (VmValue::Error(left), VmValue::Error(right)) => Rc::ptr_eq(left, right),
         (VmValue::Task(left), VmValue::Task(right)) => Rc::ptr_eq(left, right),
         (VmValue::Socket(left), VmValue::Socket(right)) => Rc::ptr_eq(left, right),
         (VmValue::NativeModuleV2(left), VmValue::NativeModuleV2(right)) => Rc::ptr_eq(left, right),
@@ -7361,10 +8171,166 @@ fn list_index(value: &VmValue, span: &Span) -> Result<usize, VmError> {
     }
 }
 
-fn index_value(object: VmValue, index: VmValue, span: &Span) -> Result<VmValue, VmError> {
+#[inline]
+fn string_char_len(text: &str) -> usize {
+    if text.is_ascii() {
+        text.len()
+    } else {
+        text.chars().count()
+    }
+}
+
+fn get_or_build_utf8_slot<'a>(
+    cache: &'a mut Vec<Utf8SlotEntry>,
+    abs_slot: usize,
+    text: &str,
+) -> &'a Utf8SlotEntry {
+    let ptr = text.as_ptr() as usize;
+    let byte_len = text.len();
+    if let Some(pos) = cache
+        .iter()
+        .position(|e| e.abs_slot == abs_slot && e.ptr == ptr && e.byte_len == byte_len)
+    {
+        return &cache[pos];
+    }
+    if cache.len() >= UTF8_SLOT_CACHE_CAPACITY {
+        cache.remove(0);
+    }
+    cache.push(Utf8SlotEntry::build(abs_slot, text));
+    cache.last().expect("pushed utf8 slot entry")
+}
+
+fn index_slot_ref(
+    obj_slot: usize,
+    object: &VmValue,
+    index: &VmValue,
+    cache: &mut Vec<Utf8SlotEntry>,
+    span: &Span,
+) -> Result<VmValue, VmError> {
+    if let VmValue::String(text) = object {
+        let index = list_index(index, span)?;
+        if text.is_ascii() {
+            return text
+                .as_bytes()
+                .get(index)
+                .map(|&byte| VmValue::String(String::from(byte as char)))
+                .ok_or_else(|| error(span, format!("文字下标 {index} 超出范围")));
+        }
+        if text.len() >= 128 {
+            let entry = get_or_build_utf8_slot(cache, obj_slot, text);
+            if index >= entry.char_len {
+                return Err(error(span, format!("文字下标 {index} 超出范围")));
+            }
+            let byte_offset = entry
+                .byte_offset_for_char(text, index)
+                .ok_or_else(|| error(span, format!("文字下标 {index} 超出范围")))?;
+            let character = text[byte_offset..]
+                .chars()
+                .next()
+                .ok_or_else(|| error(span, format!("文字下标 {index} 超出范围")))?;
+            return Ok(VmValue::String(character.to_string()));
+        }
+        return text
+            .chars()
+            .nth(index)
+            .map(|character| VmValue::String(character.to_string()))
+            .ok_or_else(|| error(span, format!("文字下标 {index} 超出范围")));
+    }
+    index_value(object, index, span)
+}
+
+fn slice_slot_ref(
+    obj_slot: usize,
+    object: &VmValue,
+    start: &VmValue,
+    end: &VmValue,
+    cache: &mut Vec<Utf8SlotEntry>,
+    span: &Span,
+) -> Result<VmValue, VmError> {
+    if let VmValue::String(text) = object {
+        if text.is_ascii() {
+            let (start, end) = bounds(start, end, text.len(), span)?;
+            return Ok(VmValue::String(text[start..end].to_owned()));
+        }
+        if text.len() >= 128 {
+            let entry = get_or_build_utf8_slot(cache, obj_slot, text);
+            let (start_idx, end_idx) = bounds(start, end, entry.char_len, span)?;
+            let start_byte = entry
+                .byte_offset_for_char(text, start_idx)
+                .ok_or_else(|| error(span, "切片范围无效"))?;
+            let end_byte = entry
+                .byte_offset_for_char(text, end_idx)
+                .ok_or_else(|| error(span, "切片范围无效"))?;
+            return Ok(VmValue::String(text[start_byte..end_byte].to_owned()));
+        }
+        return slice_utf8_no_alloc(text, start, end, span).map(VmValue::String);
+    }
+    slice_value(object, start, end, span)
+}
+
+fn slice_utf8_no_alloc(
+    text: &str,
+    start: &VmValue,
+    end: &VmValue,
+    span: &Span,
+) -> Result<String, VmError> {
+    if text.is_ascii() {
+        let (start, end) = bounds(start, end, text.len(), span)?;
+        return Ok(text[start..end].to_owned());
+    }
+    let start_idx = if matches!(start, VmValue::Nil) {
+        0
+    } else {
+        list_index(start, span)?
+    };
+    let end_opt = if matches!(end, VmValue::Nil) {
+        None
+    } else {
+        Some(list_index(end, span)?)
+    };
+    if let Some(end_idx) = end_opt
+        && start_idx > end_idx
+    {
+        return Err(error(span, "切片范围无效"));
+    }
+    let mut start_byte = (start_idx == 0).then_some(0_usize);
+    let mut end_byte = (end_opt == Some(0)).then_some(0_usize);
+    let mut char_pos = 0_usize;
+    if end_byte.is_none() {
+        for (byte_idx, _) in text.char_indices() {
+            if char_pos == start_idx {
+                start_byte = Some(byte_idx);
+            }
+            if end_opt == Some(char_pos) {
+                end_byte = Some(byte_idx);
+                break;
+            }
+            char_pos += 1;
+        }
+    }
+    if start_byte.is_none() && start_idx == char_pos {
+        start_byte = Some(text.len());
+    }
+    if end_byte.is_none() {
+        match end_opt {
+            None => end_byte = Some(text.len()),
+            Some(end_idx) if end_idx == char_pos => end_byte = Some(text.len()),
+            Some(_) => return Err(error(span, "切片范围无效")),
+        }
+    }
+    let (Some(start_byte), Some(end_byte)) = (start_byte, end_byte) else {
+        return Err(error(span, "切片范围无效"));
+    };
+    if start_byte > end_byte {
+        return Err(error(span, "切片范围无效"));
+    }
+    Ok(text[start_byte..end_byte].to_owned())
+}
+
+fn index_value(object: &VmValue, index: &VmValue, span: &Span) -> Result<VmValue, VmError> {
     match object {
         VmValue::List(items) => {
-            let index = list_index(&index, span)?;
+            let index = list_index(index, span)?;
             items
                 .borrow()
                 .get(index)
@@ -7372,22 +8338,29 @@ fn index_value(object: VmValue, index: VmValue, span: &Span) -> Result<VmValue, 
                 .ok_or_else(|| error(span, format!("列下标 {index} 超出范围")))
         }
         VmValue::Tuple(items) => {
-            let index = list_index(&index, span)?;
+            let index = list_index(index, span)?;
             items
                 .get(index)
                 .cloned()
                 .ok_or_else(|| error(span, format!("元组下标 {index} 超出范围")))
         }
         VmValue::String(text) => {
-            let index = list_index(&index, span)?;
-            text.chars()
-                .nth(index)
-                .map(|character| VmValue::String(character.to_string()))
-                .ok_or_else(|| error(span, format!("文字下标 {index} 超出范围")))
+            let index = list_index(index, span)?;
+            if text.is_ascii() {
+                text.as_bytes()
+                    .get(index)
+                    .map(|&byte| VmValue::String(String::from(byte as char)))
+                    .ok_or_else(|| error(span, format!("文字下标 {index} 超出范围")))
+            } else {
+                text.chars()
+                    .nth(index)
+                    .map(|character| VmValue::String(character.to_string()))
+                    .ok_or_else(|| error(span, format!("文字下标 {index} 超出范围")))
+            }
         }
         VmValue::Map(map) => map
             .borrow()
-            .get(&index)
+            .get(index)
             .cloned()
             .ok_or_else(|| error(span, format!("典中未有键“{index}”"))),
         value => Err(error(span, format!("{}不可用下标读取", value.type_name()))),
@@ -7395,28 +8368,24 @@ fn index_value(object: VmValue, index: VmValue, span: &Span) -> Result<VmValue, 
 }
 
 fn slice_value(
-    object: VmValue,
-    start: VmValue,
-    end: VmValue,
+    object: &VmValue,
+    start: &VmValue,
+    end: &VmValue,
     span: &Span,
 ) -> Result<VmValue, VmError> {
     match object {
         VmValue::List(items) => {
             let items = items.borrow();
-            let (start, end) = bounds(&start, &end, items.len(), span)?;
+            let (start, end) = bounds(start, end, items.len(), span)?;
             Ok(VmValue::List(Rc::new(RefCell::new(
                 items[start..end].to_vec(),
             ))))
         }
         VmValue::Tuple(items) => {
-            let (start, end) = bounds(&start, &end, items.len(), span)?;
+            let (start, end) = bounds(start, end, items.len(), span)?;
             Ok(VmValue::Tuple(Rc::new(items[start..end].to_vec())))
         }
-        VmValue::String(text) => {
-            let characters = text.chars().collect::<Vec<_>>();
-            let (start, end) = bounds(&start, &end, characters.len(), span)?;
-            Ok(VmValue::String(characters[start..end].iter().collect()))
-        }
+        VmValue::String(text) => slice_utf8_no_alloc(text, start, end, span).map(VmValue::String),
         value => Err(error(span, format!("{}不可切片", value.type_name()))),
     }
 }
@@ -7961,16 +8930,16 @@ fn render_items(
     items: &[VmValue],
     open: char,
     close: char,
+    active: &mut Vec<usize>,
 ) -> fmt::Result {
-    write!(
-        formatter,
-        "{open}{}{close}",
-        items
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join("，")
-    )
+    write!(formatter, "{open}")?;
+    for (index, item) in items.iter().enumerate() {
+        if index > 0 {
+            formatter.write_str("，")?;
+        }
+        item.fmt_with_visited(formatter, active)?;
+    }
+    write!(formatter, "{close}")
 }
 
 fn mark_environment(environment: &EnvRef, marked: &mut HashSet<usize>) {
@@ -7978,7 +8947,9 @@ fn mark_environment(environment: &EnvRef, marked: &mut HashSet<usize>) {
     if !marked.insert(id) {
         return;
     }
-    let environment = environment.borrow();
+    let Ok(environment) = environment.try_borrow() else {
+        return;
+    };
     if let Some(parent) = &environment.parent {
         mark_environment(parent, marked);
     }
@@ -7987,14 +8958,64 @@ fn mark_environment(environment: &EnvRef, marked: &mut HashSet<usize>) {
     }
 }
 
+fn mark_class(class: &Rc<VmClass>, marked: &mut HashSet<usize>) {
+    let id = Rc::as_ptr(class) as usize;
+    if !marked.insert(id) {
+        return;
+    }
+    if let Some(superclass) = &class.superclass {
+        mark_class(superclass, marked);
+    }
+    for method in class.methods.values() {
+        mark_environment(&method.closure.closure, marked);
+    }
+    for meta in &class.instance_field_metas {
+        if let Some(initial) = &meta.initial {
+            mark_value(initial, marked);
+        }
+    }
+    if let Ok(statics) = class.static_values.try_borrow() {
+        for value in statics.values() {
+            mark_value(value, marked);
+        }
+    }
+}
+
+fn mark_instance(instance: &Rc<RefCell<VmInstance>>, marked: &mut HashSet<usize>) {
+    let id = Rc::as_ptr(instance) as usize;
+    if !marked.insert(id) {
+        return;
+    }
+    let Ok(instance) = instance.try_borrow() else {
+        return;
+    };
+    mark_class(&instance.class, marked);
+    for value in instance.field_slots.iter().flatten() {
+        mark_value(value, marked);
+    }
+    for value in instance.extra_fields.values() {
+        mark_value(value, marked);
+    }
+}
+
 fn mark_value(value: &VmValue, marked: &mut HashSet<usize>) {
     match value {
-        VmValue::Closure(closure) | VmValue::BoundMethod(closure, _) => {
+        VmValue::Closure(closure) => {
             mark_environment(&closure.closure, marked);
         }
+        VmValue::BoundMethod(closure, instance) => {
+            mark_environment(&closure.closure, marked);
+            mark_instance(instance, marked);
+        }
         VmValue::List(items) => {
-            for value in items.borrow().iter() {
-                mark_value(value, marked);
+            let id = Rc::as_ptr(items) as usize;
+            if !marked.insert(id) {
+                return;
+            }
+            if let Ok(items) = items.try_borrow() {
+                for value in items.iter() {
+                    mark_value(value, marked);
+                }
             }
         }
         VmValue::Tuple(items) => {
@@ -8003,60 +9024,71 @@ fn mark_value(value: &VmValue, marked: &mut HashSet<usize>) {
             }
         }
         VmValue::Map(map) => {
-            for (key, value) in &map.borrow().entries {
-                mark_value(key, marked);
-                mark_value(value, marked);
+            let id = Rc::as_ptr(map) as usize;
+            if !marked.insert(id) {
+                return;
+            }
+            if let Ok(map) = map.try_borrow() {
+                for (key, value) in &map.entries {
+                    mark_value(key, marked);
+                    mark_value(value, marked);
+                }
             }
         }
-        VmValue::Class(class) => {
-            for method in class.methods.values() {
-                mark_environment(&method.closure.closure, marked);
-            }
-        }
-        VmValue::Instance(instance) => {
-            let instance = instance.borrow();
-            for value in instance.field_slots.iter().flatten() {
-                mark_value(value, marked);
-            }
-            for value in instance.extra_fields.values() {
-                mark_value(value, marked);
-            }
-        }
+        VmValue::Class(class) => mark_class(class, marked),
+        VmValue::Instance(instance) => mark_instance(instance, marked),
         VmValue::Module(module) => mark_environment(&module.environment, marked),
-        VmValue::Iterator(iterator) => match &*iterator.borrow() {
-            VmIterator::Values { values, .. } => {
-                for value in values {
-                    mark_value(value, marked);
+        VmValue::Iterator(iterator) => {
+            let id = Rc::as_ptr(iterator) as usize;
+            if !marked.insert(id) {
+                return;
+            }
+            if let Ok(guard) = iterator.try_borrow() {
+                match &*guard {
+                    VmIterator::Values { values, .. } => {
+                        for value in values {
+                            mark_value(value, marked);
+                        }
+                    }
+                    VmIterator::Mapped { source, mapper } => {
+                        mark_value(&VmValue::Iterator(source.clone()), marked);
+                        mark_value(mapper, marked);
+                    }
+                    VmIterator::Filtered { source, predicate } => {
+                        mark_value(&VmValue::Iterator(source.clone()), marked);
+                        mark_value(predicate, marked);
+                    }
+                    VmIterator::Object(instance) => mark_instance(instance, marked),
+                    VmIterator::Range { .. } => {}
                 }
             }
-            VmIterator::Mapped { source, mapper } => {
-                mark_value(&VmValue::Iterator(source.clone()), marked);
-                mark_value(mapper, marked);
+        }
+        VmValue::Task(task) => {
+            let id = Rc::as_ptr(task) as usize;
+            if !marked.insert(id) {
+                return;
             }
-            VmIterator::Filtered { source, predicate } => {
-                mark_value(&VmValue::Iterator(source.clone()), marked);
-                mark_value(predicate, marked);
-            }
-            VmIterator::Range { .. } | VmIterator::Object(_) => {}
-        },
-        VmValue::Task(task) => match &task.borrow().state {
-            VmTaskState::Pending {
-                closure,
-                instance,
-                arguments,
-                ..
-            } => {
-                mark_environment(&closure.closure, marked);
-                if let Some(instance) = instance {
-                    mark_value(&VmValue::Instance(instance.clone()), marked);
+            if let Ok(guard) = task.try_borrow() {
+                match &guard.state {
+                    VmTaskState::Pending {
+                        closure,
+                        instance,
+                        arguments,
+                        ..
+                    } => {
+                        mark_environment(&closure.closure, marked);
+                        if let Some(instance) = instance {
+                            mark_instance(instance, marked);
+                        }
+                        for value in arguments {
+                            mark_value(value, marked);
+                        }
+                    }
+                    VmTaskState::Completed(value) => mark_value(value, marked),
+                    VmTaskState::Running | VmTaskState::Failed(_) | VmTaskState::Cancelled => {}
                 }
-                for value in arguments {
-                    mark_value(value, marked);
-                }
             }
-            VmTaskState::Completed(value) => mark_value(value, marked),
-            VmTaskState::Running | VmTaskState::Failed(_) | VmTaskState::Cancelled => {}
-        },
+        }
         _ => {}
     }
 }
@@ -8374,6 +9406,145 @@ mod tests {
                 "法“错归”之归值注为数，不可纳入文",
                 "法“坏折”之归值注为数，不可纳入文",
             ]
+        );
+    }
+
+    #[test]
+    fn gc_breaks_container_cycles_and_drop_leaks_nothing() {
+        let (list_weak, map_weak, inst_weak) = {
+            let mut vm = run(r#"
+                类 节点 则
+                    公 域 邻：任意 为 空；
+                终
+                法 造环（）：空 则
+                    令 表：列 为 【】；
+                    追加（表，表）；
+                    令 典值：典 为 {}；
+                    置 典值【「自」】 为 典值；
+                    令 甲：节点 为 节点（）；
+                    置 甲.邻 为 甲；
+                终
+                造环（）；
+            "#);
+            assert!(!vm.heap_lists.is_empty());
+            assert!(!vm.heap_maps.is_empty());
+            assert!(!vm.heap_instances.is_empty());
+            let list_w = vm.heap_lists.last().unwrap().clone();
+            let map_w = vm.heap_maps.last().unwrap().clone();
+            let inst_w = vm.heap_instances.last().unwrap().clone();
+            // All three are still alive due to self-cycles before GC
+            assert!(list_w.upgrade().is_some());
+            assert!(map_w.upgrade().is_some());
+            assert!(inst_w.upgrade().is_some());
+
+            vm.collect_garbage();
+            assert!(list_w.upgrade().is_none(), "cyclic list must be collected");
+            assert!(map_w.upgrade().is_none(), "cyclic map must be collected");
+            assert!(
+                inst_w.upgrade().is_none(),
+                "cyclic instance must be collected"
+            );
+
+            // Also verify rooted cycles are freed when Vm is dropped
+            let statements = crate::parse(
+                r#"
+                令 根表：列 为 【】；
+                追加（根表，根表）；
+                令 根典：典 为 {}；
+                置 根典【「自」】 为 根典；
+                令 根节：节点 为 节点（）；
+                置 根节.邻 为 根节；
+                "#,
+            )
+            .unwrap();
+            let chunk = crate::bytecode::compile(&statements).unwrap();
+            vm.execute(&chunk).unwrap();
+            (
+                vm.heap_lists.last().unwrap().clone(),
+                vm.heap_maps.last().unwrap().clone(),
+                vm.heap_instances.last().unwrap().clone(),
+            )
+        };
+        assert!(
+            list_weak.upgrade().is_none(),
+            "rooted cyclic list must not leak on Vm::drop"
+        );
+        assert!(
+            map_weak.upgrade().is_none(),
+            "rooted cyclic map must not leak on Vm::drop"
+        );
+        assert!(
+            inst_weak.upgrade().is_none(),
+            "rooted cyclic instance must not leak on Vm::drop"
+        );
+    }
+
+    #[test]
+    fn gc_preserves_host_callbacks_and_application_module_cache() {
+        let mut vm = run(r#"
+            法 造回调（）：法（）：数 则
+                定 秘值：数 为 42；
+                法 读（）：数 则
+                    归 秘值；
+                终
+                归 读；
+            终
+            令 暂存：任意 为 造回调（）；
+        "#);
+        let callback = vm.globals.borrow().get("暂存").expect("callback binding");
+        let handle = vm
+            .host_state
+            .callbacks
+            .borrow_mut()
+            .create(callback.clone())
+            .expect("register callback");
+
+        // Also place a module with a captured environment into application_module_cache
+        let mod_env = vm.child_env(vm.globals.clone());
+        mod_env.borrow_mut().insert(
+            "模块秘值".into(),
+            Binding {
+                value: VmValue::Number(99.0),
+                mutable: false,
+                fast_type: Some(FastType::Number),
+                type_environment: None,
+            },
+        );
+        vm.application_module_cache.insert(
+            "app/mod.yx".into(),
+            Rc::new(VmModule {
+                name: "app/mod.yx".into(),
+                module_id: ModuleId::archive("app/mod.yx"),
+                environment: mod_env.clone(),
+                exports: HashSet::from(["模块秘值".into()]),
+            }),
+        );
+
+        // Remove the global reference so only host_state.callbacks keeps the closure alive
+        let drop_global = crate::parse("置 暂存 为 空；").unwrap();
+        let drop_chunk = crate::bytecode::compile(&drop_global).unwrap();
+        vm.execute(&drop_chunk).unwrap();
+
+        // Trigger GC — neither the host callback's closure env nor app module env may be cleared
+        vm.collect_garbage();
+
+        let preserved = vm
+            .host_state
+            .callbacks
+            .borrow()
+            .get(handle)
+            .expect("live host callback");
+        let result = vm
+            .call_value(preserved, Vec::new(), &Span::synthetic(), Path::new("."))
+            .expect("host callback must still read captured 秘值");
+        assert_eq!(result.to_string(), "42");
+        assert_eq!(
+            mod_env
+                .borrow()
+                .get("模块秘值")
+                .map(|value| value.to_string())
+                .as_deref(),
+            Some("99")
         );
     }
 }

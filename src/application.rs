@@ -18,11 +18,14 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 
+mod binary;
+
 pub const YXB_FORMAT_VERSION: u32 = 1;
 const YXB_FORMAT_UNSUPPORTED_CODE: &str = "YXB_FORMAT_UNSUPPORTED";
 const YXB_BYTECODE_UNSUPPORTED_CODE: &str = "YXB_BYTECODE_UNSUPPORTED";
 const YXB_MAGIC: &[u8] = b"YANXU-YXB-1\n";
 const YXB_COMPRESSED_MAGIC: &[u8] = b"YANXU-YXB-1Z\n";
+const YXB_BINARY_MAGIC: &[u8] = b"YANXU-YXB-1B\n";
 const STANDALONE_MAGIC: &[u8; 16] = b"YANXU-APP-v1\0\0\0\0";
 pub const YXB_MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 pub const YXB_MAX_DECODED_BYTES: u64 = 256 * 1024 * 1024;
@@ -316,9 +319,25 @@ pub fn compile_application(
     input: impl AsRef<Path>,
     profile: &str,
 ) -> Result<ApplicationArchive, ApplicationError> {
+    compile_application_for_target(input, profile, None)
+}
+
+pub fn compile_application_for_target(
+    input: impl AsRef<Path>,
+    profile: &str,
+    target: Option<&str>,
+) -> Result<ApplicationArchive, ApplicationError> {
     if !matches!(profile, "debug" | "release") {
         return Err(application_error("构建配置只可为 debug 或 release"));
     }
+    let resolved_target = match target {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            validate_target_triple(trimmed)?;
+            trimmed.to_owned()
+        }
+        None => package::current_target(),
+    };
     let input = input.as_ref();
     let manifest = package::discover(input).map_err(package_error)?;
     if let Some(manifest) = manifest {
@@ -364,7 +383,8 @@ pub fn compile_application(
                 let lock_checksum = checksum_file(&manifest.root.join(package::LOCK_NAME)).ok();
                 let summary =
                     PermissionSummary::from_permissions(&manifest.permissions, &manifest.root);
-                let native_modules = collect_native_modules(&graph, &capabilities)?;
+                let native_modules =
+                    collect_native_modules(&graph, &capabilities, &resolved_target)?;
                 let application = manifest
                     .application
                     .as_ref()
@@ -389,6 +409,7 @@ pub fn compile_application(
                     licenses,
                     lock_checksum,
                     profile,
+                    resolved_target.clone(),
                 )
             },
         );
@@ -422,7 +443,28 @@ pub fn compile_application(
         BTreeMap::new(),
         None,
         profile,
+        resolved_target,
     )
+}
+
+fn validate_target_triple(target: &str) -> Result<(), ApplicationError> {
+    if target.is_empty() || target.len() > 128 {
+        return Err(application_error("目标三元组长度无效"));
+    }
+    let parts: Vec<&str> = target.split('-').collect();
+    if parts.len() < 3
+        || parts.iter().any(|part| {
+            part.is_empty()
+                || !part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+        })
+    {
+        return Err(application_error(format!(
+            "无效的目标三元组“{target}”；示例：x86_64-unknown-linux-gnu、aarch64-apple-darwin、x86_64-pc-windows-msvc"
+        )));
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -441,6 +483,7 @@ fn compile_resolved_application(
     licenses: BTreeMap<String, String>,
     lock_checksum: Option<String>,
     profile: &str,
+    target: String,
 ) -> Result<ApplicationArchive, ApplicationError> {
     let mut trusted_package_roots = package::TrustedPackageRoots::default();
     if let Some(capabilities) = &resolution_capabilities {
@@ -480,7 +523,7 @@ fn compile_resolved_application(
         format_version: YXB_FORMAT_VERSION,
         bytecode_format: bytecode::BYTECODE_FORMAT_VERSION,
         package: package_info,
-        target: package::current_target(),
+        target,
         profile: profile.into(),
         runtime_version: env!("CARGO_PKG_VERSION").into(),
         build_commit: crate::build_info::COMMIT_SHA.into(),
@@ -690,45 +733,75 @@ impl ApplicationCompiler {
 }
 
 fn compact_debug_sources(chunk: &mut Chunk) {
-    let mut sources = BTreeMap::new();
-    compact_chunk_debug_sources(chunk, &mut sources);
+    let mut referenced: BTreeMap<String, BTreeMap<usize, String>> = BTreeMap::new();
+    collect_referenced_lines(chunk, &mut referenced);
+    let mut compacted: BTreeMap<String, Rc<SourceFile>> = BTreeMap::new();
+    for (name, lines) in referenced {
+        let max_line = lines.keys().next_back().copied().unwrap_or(0);
+        let mut text = String::new();
+        for line_no in 1..=max_line {
+            if line_no > 1 {
+                text.push('\n');
+            }
+            if let Some(content) = lines.get(&line_no) {
+                text.push_str(content);
+            }
+        }
+        compacted.insert(name.clone(), SourceFile::new(name, text));
+    }
+    rewrite_chunk_debug_sources(chunk, &compacted);
 }
 
-fn compact_chunk_debug_sources(
-    chunk: &mut Chunk,
-    sources: &mut BTreeMap<(String, usize, String), Rc<SourceFile>>,
+fn collect_referenced_lines(
+    chunk: &Chunk,
+    referenced: &mut BTreeMap<String, BTreeMap<usize, String>>,
 ) {
-    for span in &mut chunk.spans {
-        compact_span_source(span, sources);
+    for span in &chunk.spans {
+        record_span_line(span, referenced);
     }
-    for function in &mut chunk.functions {
-        compact_span_source(&mut function.span, sources);
-        compact_chunk_debug_sources(&mut function.chunk, sources);
+    for function in &chunk.functions {
+        record_span_line(&function.span, referenced);
+        collect_referenced_lines(&function.chunk, referenced);
     }
-    for class in &mut chunk.classes {
-        for method in &mut class.methods {
-            compact_span_source(&mut method.span, sources);
-            compact_chunk_debug_sources(&mut method.chunk, sources);
+    for class in &chunk.classes {
+        for method in &class.methods {
+            record_span_line(&method.span, referenced);
+            collect_referenced_lines(&method.chunk, referenced);
         }
     }
 }
 
-fn compact_span_source(
-    span: &mut Span,
-    sources: &mut BTreeMap<(String, usize, String), Rc<SourceFile>>,
-) {
-    let name = span.source.name.clone();
+fn record_span_line(span: &Span, referenced: &mut BTreeMap<String, BTreeMap<usize, String>>) {
     let line = span.line;
-    let source_line = span.source.line(line).unwrap_or("").to_owned();
-    let key = (name.clone(), line, source_line.clone());
-    span.source = sources
-        .entry(key)
-        .or_insert_with(|| {
-            let mut text = "\n".repeat(line.saturating_sub(1));
-            text.push_str(&source_line);
-            SourceFile::new(name, text)
-        })
-        .clone();
+    if line == 0 {
+        return;
+    }
+    let entry = referenced.entry(span.source.name.clone()).or_default();
+    entry
+        .entry(line)
+        .or_insert_with(|| span.source.line(line).unwrap_or("").to_owned());
+}
+
+fn rewrite_chunk_debug_sources(chunk: &mut Chunk, compacted: &BTreeMap<String, Rc<SourceFile>>) {
+    for span in &mut chunk.spans {
+        if let Some(source) = compacted.get(&span.source.name) {
+            span.source = source.clone();
+        }
+    }
+    for function in &mut chunk.functions {
+        if let Some(source) = compacted.get(&function.span.source.name) {
+            function.span.source = source.clone();
+        }
+        rewrite_chunk_debug_sources(&mut function.chunk, compacted);
+    }
+    for class in &mut chunk.classes {
+        for method in &mut class.methods {
+            if let Some(source) = compacted.get(&method.span.source.name) {
+                method.span.source = source.clone();
+            }
+            rewrite_chunk_debug_sources(&mut method.chunk, compacted);
+        }
+    }
 }
 
 fn collect_resources(
@@ -918,12 +991,19 @@ fn insert_resource_file(
 fn collect_native_modules(
     graph: &ResolutionGraph,
     capabilities: &package::ResolutionCapabilities,
+    target: &str,
 ) -> Result<BTreeMap<String, ApplicationNativeModule>, ApplicationError> {
-    if graph.target != package::current_target() {
+    let has_native = graph
+        .packages
+        .values()
+        .any(|dependency| dependency.locked.native.is_some());
+    if !has_native {
+        return Ok(BTreeMap::new());
+    }
+    if graph.target != target {
         return Err(application_error(format!(
-            "锁定依赖目标 {} 与当前目标 {} 不符",
-            graph.target,
-            package::current_target()
+            "锁定依赖目标 {} 与构建目标 {} 不符；含原生扩展的应用须在对应目标平台锁定依赖",
+            graph.target, target
         )));
     }
     let mut roots = package::TrustedPackageRoots::new();
@@ -942,7 +1022,7 @@ fn collect_native_modules(
                 package::NATIVE_ARTIFACT_MAX_COUNT
             )));
         }
-        if artifact.target != graph.target || !matches!(artifact.abi, 1 | 2) {
+        if artifact.target != target || !matches!(artifact.abi, 1 | 2) {
             return Err(application_error(format!(
                 "锁定原生制品 {} 的目标或 ABI 无效",
                 dependency.locked.name
@@ -1079,10 +1159,9 @@ fn application_metadata(
 
 pub fn serialize(archive: &ApplicationArchive) -> Result<Vec<u8>, ApplicationError> {
     validate_archive(archive)?;
-    let mut bytes = YXB_COMPRESSED_MAGIC.to_vec();
+    let mut bytes = YXB_BINARY_MAGIC.to_vec();
     let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
-    serde_json::to_writer(&mut encoder, archive)
-        .map_err(|error| application_error(format!("不能序列化：{error}")))?;
+    binary::encode_frame(archive, &mut encoder)?;
     bytes.extend(
         encoder
             .finish()
@@ -1101,6 +1180,43 @@ pub fn deserialize(bytes: &[u8]) -> Result<ApplicationArchive, ApplicationError>
     deserialize_with_limits(bytes, YXB_MAX_FILE_BYTES, YXB_MAX_DECODED_BYTES)
 }
 
+fn adler32(data: &[u8]) -> u32 {
+    const MOD_ADLER: u32 = 65521;
+    let mut a = 1_u32;
+    let mut b = 0_u32;
+    for &byte in data {
+        a = (a + u32::from(byte)) % MOD_ADLER;
+        b = (b + a) % MOD_ADLER;
+    }
+    (b << 16) | a
+}
+
+fn decompress_limited(compressed: &[u8], decoded_limit: u64) -> Result<Vec<u8>, ApplicationError> {
+    if compressed.len() < 6 {
+        return Err(application_error("归档压缩载荷不完整"));
+    }
+    let mut decoder = ZlibDecoder::new(compressed);
+    let mut payload = Vec::new();
+    decoder
+        .by_ref()
+        .take(decoded_limit + 1)
+        .read_to_end(&mut payload)
+        .map_err(|error| application_error(format!("归档压缩载荷无效：{error}")))?;
+    if payload.len() as u64 > decoded_limit {
+        return Err(application_error("YXB 解压后超过大小限制"));
+    }
+    let expected_adler = u32::from_be_bytes([
+        compressed[compressed.len() - 4],
+        compressed[compressed.len() - 3],
+        compressed[compressed.len() - 2],
+        compressed[compressed.len() - 1],
+    ]);
+    if decoder.total_in() as usize != compressed.len() || adler32(&payload) != expected_adler {
+        return Err(application_error("归档压缩载荷被截断或校验不符"));
+    }
+    Ok(payload)
+}
+
 fn deserialize_with_limits(
     bytes: &[u8],
     file_limit: u64,
@@ -1112,18 +1228,14 @@ fn deserialize_with_limits(
             file_limit / 1024 / 1024
         )));
     }
+    if let Some(compressed) = bytes.strip_prefix(YXB_BINARY_MAGIC) {
+        let payload = decompress_limited(compressed, decoded_limit)?;
+        let archive = binary::decode_frame(&payload)?;
+        validate_archive_with_checksum(&archive, ChecksumMode::AlreadyVerified)?;
+        return Ok(archive);
+    }
     let payload = if let Some(compressed) = bytes.strip_prefix(YXB_COMPRESSED_MAGIC) {
-        let mut decoder = ZlibDecoder::new(compressed);
-        let mut payload = Vec::new();
-        decoder
-            .by_ref()
-            .take(decoded_limit + 1)
-            .read_to_end(&mut payload)
-            .map_err(|error| application_error(format!("归档压缩载荷无效：{error}")))?;
-        if payload.len() as u64 > decoded_limit {
-            return Err(application_error("YXB 解压后超过大小限制"));
-        }
-        payload
+        decompress_limited(compressed, decoded_limit)?
     } else if let Some(payload) = bytes.strip_prefix(YXB_MAGIC) {
         if payload.len() as u64 > decoded_limit {
             return Err(application_error("YXB JSON 超过大小限制"));
@@ -1146,7 +1258,7 @@ fn deserialize_with_limits(
     }
     let archive: ApplicationArchive = serde_json::from_slice(&payload)
         .map_err(|error| application_error(format!("归档 JSON 无效：{error}")))?;
-    validate_archive(&archive)?;
+    validate_archive_with_checksum(&archive, ChecksumMode::BinaryOrLegacyJson)?;
     Ok(archive)
 }
 
@@ -1233,7 +1345,21 @@ fn reject_duplicate_json_keys(payload: &[u8]) -> Result<(), ApplicationError> {
         .map_err(|error| application_error(format!("归档 JSON 无效：{error}")))
 }
 
+#[derive(Clone, Copy)]
+enum ChecksumMode {
+    BinaryOnly,
+    BinaryOrLegacyJson,
+    AlreadyVerified,
+}
+
 pub fn validate_archive(archive: &ApplicationArchive) -> Result<(), ApplicationError> {
+    validate_archive_with_checksum(archive, ChecksumMode::BinaryOnly)
+}
+
+fn validate_archive_with_checksum(
+    archive: &ApplicationArchive,
+    checksum_mode: ChecksumMode,
+) -> Result<(), ApplicationError> {
     if archive.format_version != YXB_FORMAT_VERSION {
         return Err(unsupported_yxb_format(u64::from(archive.format_version)));
     }
@@ -1283,10 +1409,8 @@ pub fn validate_archive(archive: &ApplicationArchive) -> Result<(), ApplicationE
                 "YXB 模块 ID 非法、重复或与索引不一致：{id}"
             )));
         }
-        let mut counter = CountingWriter::default();
-        serde_json::to_writer(&mut counter, module)
-            .map_err(|error| application_error(format!("不能检查模块大小：{error}")))?;
-        if counter.bytes > YXB_MAX_MODULE_BYTES {
+        let module_bytes = binary::module_encoded_size(module)?;
+        if module_bytes > YXB_MAX_MODULE_BYTES {
             return Err(application_error(format!(
                 "YXB 模块 {id} 超过 {} MiB",
                 YXB_MAX_MODULE_BYTES / 1024 / 1024
@@ -1324,12 +1448,28 @@ pub fn validate_archive(archive: &ApplicationArchive) -> Result<(), ApplicationE
     validate_resources(archive)?;
     validate_native_modules(archive)?;
     validate_application_metadata(archive)?;
-    let actual = archive_checksum(archive)?;
-    if archive.content_checksum != actual {
-        return Err(application_error(format!(
-            "YXB 内容校验不符：记录 {}，实际 {actual}",
-            archive.content_checksum
-        )));
+    match checksum_mode {
+        ChecksumMode::AlreadyVerified => {}
+        ChecksumMode::BinaryOnly => {
+            let actual = archive_checksum(archive)?;
+            if archive.content_checksum != actual {
+                return Err(application_error(format!(
+                    "YXB 内容校验不符：记录 {}，实际 {actual}",
+                    archive.content_checksum
+                )));
+            }
+        }
+        ChecksumMode::BinaryOrLegacyJson => {
+            let actual = archive_checksum(archive)?;
+            if archive.content_checksum != actual
+                && archive.content_checksum != legacy_json_checksum(archive)?
+            {
+                return Err(application_error(format!(
+                    "YXB 内容校验不符：记录 {}，实际 {actual}",
+                    archive.content_checksum
+                )));
+            }
+        }
     }
     Ok(())
 }
@@ -1592,6 +1732,10 @@ fn valid_module_id(id: &str) -> bool {
 }
 
 fn archive_checksum(archive: &ApplicationArchive) -> Result<String, ApplicationError> {
+    binary::body_checksum(archive)
+}
+
+fn legacy_json_checksum(archive: &ApplicationArchive) -> Result<String, ApplicationError> {
     let mut unsigned = archive.clone();
     unsigned.content_checksum.clear();
     let mut writer = DigestWriter(Sha256::new());
@@ -1605,25 +1749,6 @@ struct DigestWriter(Sha256);
 impl Write for DigestWriter {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         self.0.update(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-#[derive(Default)]
-struct CountingWriter {
-    bytes: u64,
-}
-
-impl Write for CountingWriter {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.bytes = self
-            .bytes
-            .checked_add(bytes.len() as u64)
-            .ok_or_else(|| std::io::Error::other("serialized size overflow"))?;
         Ok(bytes.len())
     }
 
@@ -1649,6 +1774,153 @@ pub fn read_archive(path: impl AsRef<Path>) -> Result<ApplicationArchive, Applic
     deserialize(&bytes)
 }
 
+pub fn validate_runtime_binary(
+    runtime: impl AsRef<Path>,
+    target: &str,
+) -> Result<(), ApplicationError> {
+    let runtime = runtime.as_ref();
+    let metadata = fs::metadata(runtime).map_err(|error| {
+        application_error(format!("不能检查运行时 {}：{error}", runtime.display()))
+    })?;
+    if !metadata.is_file() || metadata.len() == 0 {
+        return Err(application_error(format!(
+            "运行时 {} 必须是非空普通文件",
+            runtime.display()
+        )));
+    }
+    let bytes = fs::read(runtime).map_err(io_error)?;
+    if bytes.ends_with(STANDALONE_MAGIC) {
+        return Err(application_error(
+            "运行时已包含嵌入的 YXB 载荷，不能再次作为基础运行时打包",
+        ));
+    }
+    let Some(architecture) = target.split('-').next() else {
+        return Err(application_error("目标三元组缺少架构"));
+    };
+    let valid = if target.contains("windows") {
+        pe_machine(&bytes).is_some_and(|machine| {
+            matches!(
+                (architecture, machine),
+                ("x86_64", 0x8664) | ("aarch64", 0xaa64)
+            )
+        })
+    } else if target.contains("linux") {
+        bytes.starts_with(b"\x7fELF")
+            && bytes.get(4) == Some(&2)
+            && bytes.get(5) == Some(&1)
+            && bytes.get(18..20).is_some_and(|machine| {
+                let machine = u16::from_le_bytes([machine[0], machine[1]]);
+                matches!((architecture, machine), ("x86_64", 62) | ("aarch64", 183))
+            })
+    } else if target.contains("apple-darwin") {
+        macho_has_architecture(&bytes, architecture)
+    } else {
+        true
+    };
+    if !valid {
+        return Err(application_error(format!(
+            "运行时 {} 的二进制格式或架构与目标 {target} 不符",
+            runtime.display()
+        )));
+    }
+    Ok(())
+}
+
+fn pe_machine(bytes: &[u8]) -> Option<u16> {
+    if !bytes.starts_with(b"MZ") || bytes.len() < 0x40 {
+        return None;
+    }
+    let offset = u32::from_le_bytes(bytes.get(0x3c..0x40)?.try_into().ok()?) as usize;
+    if bytes.get(offset..offset + 4)? != b"PE\0\0" {
+        return None;
+    }
+    let machine = bytes.get(offset + 4..offset + 6)?;
+    Some(u16::from_le_bytes([machine[0], machine[1]]))
+}
+
+fn macho_has_architecture(bytes: &[u8], architecture: &str) -> bool {
+    let expected = match architecture {
+        "x86_64" => 0x0100_0007_u32,
+        "aarch64" => 0x0100_000c_u32,
+        _ => return false,
+    };
+    if bytes.starts_with(&[0xcf, 0xfa, 0xed, 0xfe]) {
+        return bytes
+            .get(4..8)
+            .is_some_and(|value| u32::from_le_bytes(value.try_into().unwrap()) == expected);
+    }
+    if bytes.starts_with(&[0xca, 0xfe, 0xba, 0xbe]) || bytes.starts_with(&[0xca, 0xfe, 0xba, 0xbf])
+    {
+        let is_64 = bytes.starts_with(&[0xca, 0xfe, 0xba, 0xbf]);
+        let count = bytes
+            .get(4..8)
+            .map(|value| u32::from_be_bytes(value.try_into().unwrap()) as usize)
+            .unwrap_or(0);
+        if count > 64 {
+            return false;
+        }
+        let entry_size = if is_64 { 32 } else { 20 };
+        return (0..count).any(|index| {
+            let offset = 8 + index * entry_size;
+            bytes
+                .get(offset..offset + 4)
+                .is_some_and(|value| u32::from_be_bytes(value.try_into().unwrap()) == expected)
+        });
+    }
+    false
+}
+
+#[cfg(target_os = "macos")]
+fn macho64_has_code_signature(bytes: &[u8]) -> bool {
+    if !bytes.starts_with(&[0xcf, 0xfa, 0xed, 0xfe]) || bytes.len() < 32 {
+        return false;
+    }
+    let ncmds = u32::from_le_bytes(bytes[16..20].try_into().unwrap()) as usize;
+    let mut offset = 32usize;
+    for _ in 0..ncmds {
+        if offset + 8 > bytes.len() {
+            break;
+        }
+        let cmd = u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+        let cmdsize =
+            u32::from_le_bytes(bytes[offset + 4..offset + 8].try_into().unwrap()) as usize;
+        if cmd == 0x1d {
+            return true;
+        }
+        if cmdsize < 8 || offset + cmdsize > bytes.len() {
+            break;
+        }
+        offset += cmdsize;
+    }
+    false
+}
+
+#[cfg(target_os = "macos")]
+fn ensure_macos_base_runtime_signed(
+    bytes: Vec<u8>,
+    temp_dir: &Path,
+) -> Result<Vec<u8>, ApplicationError> {
+    if !bytes.starts_with(&[0xcf, 0xfa, 0xed, 0xfe]) || macho64_has_code_signature(&bytes) {
+        return Ok(bytes);
+    }
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let sign_path = temp_dir.join(format!(".yanxu-sign-{}-{nonce}", std::process::id()));
+    fs::write(&sign_path, &bytes).map_err(io_error)?;
+    let status = std::process::Command::new("codesign")
+        .args(["-s", "-", "--force"])
+        .arg(&sign_path)
+        .status();
+    let result = match status {
+        Ok(status) if status.success() => fs::read(&sign_path).map_err(io_error),
+        _ => Ok(bytes),
+    };
+    let _ = fs::remove_file(&sign_path);
+    result
+}
+
 pub fn write_standalone(
     runtime: impl AsRef<Path>,
     archive: &ApplicationArchive,
@@ -1656,23 +1928,62 @@ pub fn write_standalone(
 ) -> Result<(), ApplicationError> {
     let runtime = runtime.as_ref();
     let mut bytes = fs::read(runtime).map_err(io_error)?;
+    if bytes.ends_with(STANDALONE_MAGIC) {
+        return Err(application_error(
+            "运行时已包含嵌入的 YXB 载荷，不能再次作为基础运行时打包",
+        ));
+    }
+    let output = output.as_ref();
+    let parent = output
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(io_error)?;
+    #[cfg(target_os = "macos")]
+    {
+        bytes = ensure_macos_base_runtime_signed(bytes, parent)?;
+    }
     let application = serialize(archive)?;
     bytes.extend_from_slice(&application);
     bytes.extend_from_slice(&(application.len() as u64).to_le_bytes());
     bytes.extend_from_slice(STANDALONE_MAGIC);
-    let output = output.as_ref();
-    if let Some(parent) = output.parent() {
-        fs::create_dir_all(parent).map_err(io_error)?;
-    }
-    fs::write(output, bytes).map_err(io_error)?;
+
+    // 写入同目录临时文件后原子重命名，确保 macOS Apple Silicon 每次重建都获得新 inode，
+    // 避免覆盖旧文件触发 amfid vnode 签名缓存失效（SIGKILL）。
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let file_name = output
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("yanxu-standalone");
+    let temp_output = parent.join(format!(".{file_name}.tmp-{}-{nonce}", std::process::id()));
+    fs::write(&temp_output, bytes).map_err(io_error)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        let mode = fs::metadata(runtime)
+        let mut mode = fs::metadata(runtime)
             .map_err(io_error)?
             .permissions()
             .mode();
-        fs::set_permissions(output, fs::Permissions::from_mode(mode)).map_err(io_error)?;
+        if !archive.target.contains("windows") {
+            mode |= 0o755;
+        }
+        if let Err(error) = fs::set_permissions(&temp_output, fs::Permissions::from_mode(mode)) {
+            let _ = fs::remove_file(&temp_output);
+            return Err(io_error(error));
+        }
+    }
+    #[cfg(windows)]
+    {
+        if output.exists() {
+            let _ = fs::remove_file(output);
+        }
+    }
+    if let Err(error) = fs::rename(&temp_output, output) {
+        let _ = fs::remove_file(&temp_output);
+        return Err(io_error(error));
     }
     Ok(())
 }
@@ -2106,7 +2417,7 @@ mod tests {
         let second = compile_application(&root, "release").unwrap();
         let bytes = serialize(&first).unwrap();
         assert_eq!(bytes, serialize(&second).unwrap());
-        assert!(bytes.starts_with(YXB_COMPRESSED_MAGIC));
+        assert!(bytes.starts_with(YXB_BINARY_MAGIC));
         assert!(bytes.len() < serde_json::to_vec(&first).unwrap().len());
         assert_eq!(first.modules.len(), 2);
         assert_eq!(first.resources.len(), 1);
@@ -2131,6 +2442,17 @@ mod tests {
             deserialize(&legacy).unwrap().content_checksum,
             first.content_checksum
         );
+        // Verify legacy v1.2/v1.3 JSON-checksummed YXB-1Z archives remain readable
+        let mut legacy_json_archive = first.clone();
+        legacy_json_archive.content_checksum = legacy_json_checksum(&legacy_json_archive).unwrap();
+        let mut legacy_z = YXB_COMPRESSED_MAGIC.to_vec();
+        let mut zenc = ZlibEncoder::new(Vec::new(), Compression::fast());
+        serde_json::to_writer(&mut zenc, &legacy_json_archive).unwrap();
+        legacy_z.extend(zenc.finish().unwrap());
+        assert_eq!(
+            deserialize(&legacy_z).unwrap().content_checksum,
+            legacy_json_archive.content_checksum
+        );
         fs::remove_dir_all(&root).unwrap();
         let mut vm = crate::vm::Vm::silent();
         vm.execute_application(&decoded).unwrap();
@@ -2141,6 +2463,64 @@ mod tests {
         let mut tampered = decoded;
         tampered.package.name = "篡改".into();
         assert!(serialize(&tampered).is_err());
+    }
+
+    #[test]
+    fn compact_binary_yxb_eliminates_quadratic_spans_and_rejects_corrupt_frames() {
+        let mut source = String::new();
+        for i in 0..400 {
+            source.push_str(&format!("// 注释行 {i}\n"));
+            source.push_str(&format!("定 甲{i}：数 为 {i}；\n"));
+        }
+        source.push_str("言 甲399；\n");
+        let (root, archive) = compile_test_application(&source, "");
+        fs::remove_dir_all(&root).unwrap();
+
+        let module = &archive.modules[&archive.entry_module];
+        // All spans in the module must share ONE compacted SourceFile (O(L) total bytes, not O(L^2))
+        let first_src = &module.chunk.spans[0].source;
+        assert!(
+            module
+                .chunk
+                .spans
+                .iter()
+                .all(|span| Rc::ptr_eq(&span.source, first_src)),
+            "all spans in a module should share one compacted SourceFile"
+        );
+        // Comments must be stripped while line numbers remain exact
+        assert!(!first_src.text.contains("注释行"));
+        assert_eq!(first_src.line(801), Some("言 甲399；"));
+
+        let binary_bytes = serialize(&archive).unwrap();
+        let mut json_z = YXB_COMPRESSED_MAGIC.to_vec();
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+        serde_json::to_writer(&mut enc, &archive).unwrap();
+        json_z.extend(enc.finish().unwrap());
+        assert!(
+            binary_bytes.len() < json_z.len(),
+            "compact binary YXB ({}) should be smaller than zlib JSON ({})",
+            binary_bytes.len(),
+            json_z.len()
+        );
+
+        let decoded = deserialize(&binary_bytes).unwrap();
+        assert_eq!(decoded.content_checksum, archive.content_checksum);
+        let decoded_mod = &decoded.modules[&decoded.entry_module];
+        assert_eq!(
+            decoded_mod.chunk.spans[0].source.line(801),
+            Some("言 甲399；")
+        );
+        let mut vm = crate::vm::Vm::silent();
+        vm.execute_application(&decoded).unwrap();
+        assert_eq!(vm.take_output(), vec!["399"]);
+
+        // Truncated binary frame must fail closed
+        assert!(deserialize(&binary_bytes[..binary_bytes.len() - 4]).is_err());
+        // Single flipped byte in compressed binary payload must fail closed
+        let mut flipped = binary_bytes.clone();
+        let mid = flipped.len() / 2;
+        flipped[mid] ^= 0xff;
+        assert!(deserialize(&flipped).is_err());
     }
 
     #[test]
@@ -2407,7 +2787,8 @@ mod tests {
         let (graph, capabilities) =
             package::resolve_graph_with_capabilities(&manifest, false).unwrap();
 
-        let modules = collect_native_modules(&graph, &capabilities).unwrap();
+        let modules =
+            collect_native_modules(&graph, &capabilities, &package::current_target()).unwrap();
         let module = modules.get("原生包").unwrap();
         assert_eq!(module.file, format!("native/{checksum}/é.bin"));
         assert_eq!(normalize_resource_key(&module.file).unwrap(), module.file);

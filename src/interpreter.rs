@@ -38,6 +38,7 @@ enum NativeKind {
     CancelTask,
     TaskStatus,
     JoinTasks,
+    AssertThrows,
 }
 
 #[derive(Clone, Copy)]
@@ -122,6 +123,13 @@ impl fmt::Debug for Value {
 
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut active = Vec::new();
+        self.fmt_with_visited(f, &mut active)
+    }
+}
+
+impl Value {
+    fn fmt_with_visited(&self, f: &mut fmt::Formatter<'_>, active: &mut Vec<usize>) -> fmt::Result {
         match self {
             Self::Number(number) if number.fract() == 0.0 => write!(f, "{number:.0}"),
             Self::Number(number) => write!(f, "{number}"),
@@ -137,31 +145,52 @@ impl fmt::Display for Value {
             Self::Instance(instance) => write!(f, "<{}之实例>", instance.borrow().class.name),
             Self::Module(module) => write!(f, "<模块 {}>", module.module_id),
             Self::List(items) => {
-                let rendered = items
-                    .borrow()
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join("，");
-                write!(f, "【{rendered}】")
+                let ptr = Rc::as_ptr(items) as usize;
+                if active.contains(&ptr) {
+                    return f.write_str("【<循环引用>】");
+                }
+                active.push(ptr);
+                f.write_str("【")?;
+                let borrow = items.borrow();
+                for (index, item) in borrow.iter().enumerate() {
+                    if index > 0 {
+                        f.write_str("，")?;
+                    }
+                    item.fmt_with_visited(f, active)?;
+                }
+                drop(borrow);
+                active.pop();
+                f.write_str("】")
             }
             Self::Tuple(items) => {
-                let rendered = items
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join("，");
-                write!(f, "（{rendered}）")
+                f.write_str("（")?;
+                for (index, item) in items.iter().enumerate() {
+                    if index > 0 {
+                        f.write_str("，")?;
+                    }
+                    item.fmt_with_visited(f, active)?;
+                }
+                f.write_str("）")
             }
             Self::Map(map) => {
-                let rendered = map
-                    .borrow()
-                    .entries
-                    .iter()
-                    .map(|(key, value)| format!("{key}：{value}"))
-                    .collect::<Vec<_>>()
-                    .join("，");
-                write!(f, "{{{rendered}}}")
+                let ptr = Rc::as_ptr(map) as usize;
+                if active.contains(&ptr) {
+                    return f.write_str("{<循环引用>}");
+                }
+                active.push(ptr);
+                f.write_str("{")?;
+                let borrow = map.borrow();
+                for (index, (key, value)) in borrow.entries.iter().enumerate() {
+                    if index > 0 {
+                        f.write_str("，")?;
+                    }
+                    key.fmt_with_visited(f, active)?;
+                    f.write_str("：")?;
+                    value.fmt_with_visited(f, active)?;
+                }
+                drop(borrow);
+                active.pop();
+                f.write_str("}")
             }
             Self::Iterator(_) => write!(f, "<遍器>"),
             Self::Error(error) => write!(f, "<误 {}>", error.message),
@@ -1006,10 +1035,6 @@ impl Interpreter {
 
     pub fn set_budget(&mut self, budget: crate::budget::ExecutionBudget) {
         self.resources.set_budget(budget);
-    }
-
-    pub(crate) fn set_time_limit(&mut self, limit: Duration) {
-        self.resources.set_time_limit(Some(limit));
     }
 
     pub(crate) fn set_host_resource_limits(&mut self, limits: crate::budget::HostResourceLimits) {
@@ -2028,6 +2053,31 @@ impl Interpreter {
                 Ok(Value::String(task.borrow().status().into()))
             }
             NativeKind::JoinTasks => self.join_tasks(&arguments[0]),
+            NativeKind::AssertThrows => {
+                ensure_callable(&arguments[0], "断言抛错之法")?;
+                let expected = match &arguments[1] {
+                    Value::String(text) => text.clone(),
+                    value => {
+                        return Err(RuntimeError::new(format!(
+                            "“断言抛错”第二个参数须为文，不可收{}",
+                            value.type_name()
+                        )));
+                    }
+                };
+                match self.call(arguments[0].clone(), Vec::new()) {
+                    Ok(_) => Err(RuntimeError::new("断言抛错失败：调用未抛出错误")),
+                    Err(error) => {
+                        let actual = error.message;
+                        if expected.is_empty() || actual.contains(&expected) {
+                            Ok(Value::String(actual))
+                        } else {
+                            Err(RuntimeError::new(format!(
+                                "断言抛错失败：期望错误包含“{expected}”，实得：{actual}"
+                            )))
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -3569,6 +3619,13 @@ fn standard_module(name: &str) -> Result<Rc<YanxuModule>, RuntimeError> {
             define_export_native(&environment, &mut exports, "断言", 2, native_assert);
             define_export_native(&environment, &mut exports, "相等", 2, native_assert_equal);
             define_export_native(&environment, &mut exports, "非空", 2, native_assert_not_nil);
+            define_export_intrinsic(
+                &environment,
+                &mut exports,
+                "断言抛错",
+                2,
+                NativeKind::AssertThrows,
+            );
         }
         "路径" => {
             define_export_native(&environment, &mut exports, "合并", 2, native_path_join);

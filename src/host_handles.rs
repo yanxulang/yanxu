@@ -184,6 +184,14 @@ impl<T: Clone> CallbackRegistry<T> {
         self.live.lock().expect("callback validity poisoned").len()
     }
 
+    pub(crate) fn for_each_live(&self, mut visitor: impl FnMut(&T)) {
+        for slot in &self.slots {
+            if let Some(entry) = &slot.entry {
+                visitor(&entry.callback);
+            }
+        }
+    }
+
     pub fn close(&mut self) -> Result<(), HostEventError> {
         self.assert_owner_thread()?;
         self.closed = true;

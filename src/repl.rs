@@ -20,6 +20,7 @@ pub fn needs_more_input(source: &str) -> bool {
     };
 
     let mut blocks = 0_i32;
+    let mut protocol_depth = 0_i32;
     let mut delimiters = 0_i32;
     let mut previous_was_colon = false;
     let mut last = None;
@@ -30,8 +31,22 @@ pub fn needs_more_input(source: &str) -> bool {
                 delimiters -= 1;
             }
             TokenKind::If | TokenKind::While | TokenKind::For | TokenKind::Try => blocks += 1,
-            TokenKind::Function | TokenKind::Class if !previous_was_colon => blocks += 1,
-            TokenKind::End => blocks -= 1,
+            TokenKind::Protocol if !previous_was_colon => {
+                blocks += 1;
+                protocol_depth += 1;
+            }
+            TokenKind::Function if !previous_was_colon && protocol_depth == 0 => {
+                blocks += 1;
+            }
+            TokenKind::Class if !previous_was_colon => {
+                blocks += 1;
+            }
+            TokenKind::End => {
+                blocks -= 1;
+                if protocol_depth > 0 {
+                    protocol_depth -= 1;
+                }
+            }
             TokenKind::Eof => break,
             _ => {}
         }
@@ -47,8 +62,14 @@ pub fn needs_more_input(source: &str) -> bool {
 
 pub fn history_path() -> PathBuf {
     std::env::var_os("YANXU_HISTORY")
+        .filter(|value| !value.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".yanxu_history")))
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .filter(|value| !value.is_empty())
+                .map(|home| PathBuf::from(home).join(".yanxu_history"))
+        })
         .unwrap_or_else(|| PathBuf::from(".yanxu_history"))
 }
 
@@ -94,6 +115,7 @@ pub fn completions(prefix: &str, history: &[String]) -> Vec<String> {
         "类",
         "承",
         "父",
+        "此",
         "协",
         "纳",
         "域",
@@ -102,6 +124,7 @@ pub fn completions(prefix: &str, history: &[String]) -> Vec<String> {
         "只",
         "静",
         "引",
+        "取",
         "为",
         "归",
         "试",
@@ -111,13 +134,28 @@ pub fn completions(prefix: &str, history: &[String]) -> Vec<String> {
         "假",
         "空",
         "是",
+        "且",
+        "或",
+        "非",
+        "时刻",
         "长度",
         "类型",
+        "追加",
+        "弹出",
+        "有键",
+        "插入",
+        "删除",
+        "键列",
+        "值列",
+        "遍",
+        "续",
         "范围",
+        "步进范围",
         "映射",
         "筛选",
         "折叠",
         "排序",
+        "按排序",
         "反转",
         "包含",
         "寻找",

@@ -54,16 +54,49 @@ fn serve_io<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> io::Result<()
             }
             "textDocument/didChange" => {
                 let uri = document_uri(&message);
-                if let Some(text) = message
-                    .pointer("/params/contentChanges/0/text")
-                    .and_then(Value::as_str)
+                if let Some(changes) = message
+                    .pointer("/params/contentChanges")
+                    .and_then(Value::as_array)
+                    && !changes.is_empty()
                 {
-                    if validate_lsp_source_size(uri, text).is_ok() {
-                        session.set_document(uri, text);
+                    let current = session.document_source(uri).unwrap_or("");
+                    let updated = apply_content_changes(current, changes);
+                    if validate_lsp_source_size(uri, &updated).is_ok() {
+                        session.set_document(uri, &updated);
                     } else {
                         session.close_document(uri);
                     }
-                    publish(&mut writer, uri, text)?;
+                    publish(&mut writer, uri, &updated)?;
+                }
+            }
+            "workspace/didChangeWatchedFiles" => {
+                let mut invalidate_all = false;
+                let mut touched_uris = Vec::new();
+                if let Some(changes) = message.pointer("/params/changes").and_then(Value::as_array)
+                {
+                    for change in changes {
+                        if let Some(uri) = change.get("uri").and_then(Value::as_str) {
+                            if uri.ends_with("言序.toml") || uri.ends_with("言序.lock") {
+                                invalidate_all = true;
+                            } else {
+                                session.invalidate_uri(uri);
+                                touched_uris.push(uri.to_owned());
+                            }
+                        }
+                    }
+                }
+                if invalidate_all {
+                    session.invalidate_all_modules();
+                }
+                if invalidate_all || !touched_uris.is_empty() {
+                    let open_docs: Vec<(String, String)> = session
+                        .documents
+                        .iter()
+                        .map(|(uri, doc)| (uri.clone(), doc.source.clone()))
+                        .collect();
+                    for (uri, source) in open_docs {
+                        publish(&mut writer, &uri, &source)?;
+                    }
                 }
             }
             "textDocument/didClose" => {
@@ -88,6 +121,26 @@ fn serve_io<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> io::Result<()
                             })
                     });
                 respond(&mut writer, id, edits.unwrap_or_else(|| json!([])))?;
+            }
+            "textDocument/codeAction" => {
+                let uri = document_uri(&message);
+                let source = session.document_source(uri).map(str::to_owned);
+                let actions = validate_lsp_document_path(uri)
+                    .ok()
+                    .and(source)
+                    .map(|source| code_actions(uri, &source, &message))
+                    .unwrap_or_else(|| json!([]));
+                respond(&mut writer, id, actions)?;
+            }
+            "textDocument/semanticTokens/full" => {
+                let uri = document_uri(&message);
+                let source = session.document_source(uri).map(str::to_owned);
+                let result = validate_lsp_document_path(uri)
+                    .ok()
+                    .and(source)
+                    .map(|source| session.semantic_tokens_full(uri, &source))
+                    .unwrap_or_else(|| json!({"data": []}));
+                respond(&mut writer, id, result)?;
             }
             "textDocument/completion"
             | "textDocument/definition"
@@ -118,12 +171,38 @@ fn serve_io<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> io::Result<()
     Ok(())
 }
 
+const SEMANTIC_TOKEN_TYPES: &[&str] = &[
+    "keyword",
+    "type",
+    "class",
+    "interface",
+    "function",
+    "method",
+    "property",
+    "variable",
+    "parameter",
+    "string",
+    "number",
+    "operator",
+    "namespace",
+];
+
+const SEMANTIC_TOKEN_MODIFIERS: &[&str] = &["declaration", "readonly"];
+
 fn initialize_result() -> Value {
     json!({
         "capabilities": {
             "positionEncoding": "utf-16",
-            "textDocumentSync": {"openClose": true, "change": 1},
+            "textDocumentSync": {"openClose": true, "change": 2},
             "documentFormattingProvider": true,
+            "codeActionProvider": true,
+            "semanticTokensProvider": {
+                "legend": {
+                    "tokenTypes": SEMANTIC_TOKEN_TYPES,
+                    "tokenModifiers": SEMANTIC_TOKEN_MODIFIERS
+                },
+                "full": true
+            },
             "completionProvider": {"triggerCharacters": [".", "：", "，", ","]},
             "definitionProvider": true,
             "referencesProvider": true,
@@ -743,7 +822,13 @@ impl LspSession {
         {
             return Ok(());
         }
-        let index = SemanticIndex::build(source, uri)?;
+        let index = match SemanticIndex::build(source, uri) {
+            Ok(index) => index,
+            Err(error) => match SemanticIndex::build_recovering(source, uri) {
+                Some(recovered) => recovered,
+                None => return Err(error),
+            },
+        };
         if let Some(document) = self.documents.get_mut(uri) {
             document.index = Some(index);
         }
@@ -1616,6 +1701,31 @@ impl LspSession {
         for id in ids {
             self.invalidate_module_tree(&id);
         }
+    }
+
+    fn invalidate_all_modules(&mut self) {
+        self.modules.clear();
+        self.complete_modules.clear();
+        self.dependencies.clear();
+        self.reverse_dependencies.clear();
+        self.loading.clear();
+        self.fresh_roots.clear();
+        self.external_indexes.clear();
+        for document in self.documents.values_mut() {
+            document.index = None;
+        }
+    }
+
+    fn semantic_tokens_full(&mut self, uri: &str, source: &str) -> Value {
+        if validate_lsp_source_size(uri, source).is_err() {
+            return json!({"data": []});
+        }
+        let _ = self.ensure_index(uri, source);
+        let index = self
+            .documents
+            .get(uri)
+            .and_then(|document| document.index.as_ref());
+        json!({"data": encode_semantic_tokens(source, uri, index)})
     }
 
     fn invalidate_module_tree(&mut self, origin: &ModuleId) {
@@ -2861,20 +2971,23 @@ pub fn diagnostics(source: &str, name: &str) -> Vec<Value> {
             ));
             return diagnostics;
         }
-        Ok(tokens) => match crate::parser::parse(tokens) {
-            Err(error) => {
-                let (code, _) = crate::diagnostic::classify_parse_error(&error);
-                diagnostics.push(diagnostic_with_code(
-                    &error.span,
-                    source,
-                    code,
-                    &error.message,
-                    1,
-                ));
+        Ok(tokens) => {
+            let (statements, parse_errors) = crate::parser::parse_recovering(tokens);
+            if !parse_errors.is_empty() {
+                for error in &parse_errors {
+                    let (code, _) = crate::diagnostic::classify_parse_error(error);
+                    diagnostics.push(diagnostic_with_code(
+                        &error.span,
+                        source,
+                        code,
+                        &error.message,
+                        1,
+                    ));
+                }
                 return diagnostics;
             }
-            Ok(statements) => statements,
-        },
+            statements
+        }
     };
     if let Err(error) = crate::resolver::resolve(&statements) {
         let (code, _) = crate::diagnostic::classify_semantic_error(&error);
@@ -3059,6 +3172,294 @@ fn document_uri(message: &Value) -> &str {
         .pointer("/params/textDocument/uri")
         .and_then(Value::as_str)
         .unwrap_or("")
+}
+
+fn apply_content_changes(initial: &str, changes: &[Value]) -> String {
+    let mut text = initial.to_owned();
+    for change in changes {
+        let Some(new_text) = change.get("text").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(range) = change.get("range") else {
+            text = new_text.to_owned();
+            continue;
+        };
+        let start_line = range
+            .pointer("/start/line")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize;
+        let start_col = range
+            .pointer("/start/character")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize;
+        let end_line = range
+            .pointer("/end/line")
+            .and_then(Value::as_u64)
+            .unwrap_or(start_line as u64) as usize;
+        let end_col = range
+            .pointer("/end/character")
+            .and_then(Value::as_u64)
+            .unwrap_or(start_col as u64) as usize;
+        let start_offset = utf16_position_to_byte_offset(&text, start_line, start_col);
+        let end_offset = utf16_position_to_byte_offset(&text, end_line, end_col).max(start_offset);
+        text.replace_range(start_offset..end_offset, new_text);
+    }
+    text
+}
+
+fn utf16_position_to_byte_offset(
+    source: &str,
+    target_line: usize,
+    target_utf16_col: usize,
+) -> usize {
+    let mut offset = 0usize;
+    for (line, segment) in source.split_inclusive('\n').enumerate() {
+        if line == target_line {
+            let content = segment
+                .strip_suffix('\n')
+                .unwrap_or(segment)
+                .strip_suffix('\r')
+                .unwrap_or_else(|| segment.strip_suffix('\n').unwrap_or(segment));
+            let mut units = 0usize;
+            for (rel_byte, ch) in content.char_indices() {
+                if units >= target_utf16_col {
+                    return offset + rel_byte;
+                }
+                units += ch.len_utf16();
+            }
+            return offset + content.len();
+        }
+        offset += segment.len();
+    }
+    source.len()
+}
+
+fn ranges_overlap(a_start: usize, a_end: usize, b_start: usize, b_end: usize) -> bool {
+    a_start <= b_end && b_start <= a_end
+}
+
+fn code_actions(uri: &str, source: &str, request: &Value) -> Value {
+    let req_start_line = request
+        .pointer("/params/range/start/line")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let req_end_line = request
+        .pointer("/params/range/end/line")
+        .and_then(Value::as_u64)
+        .unwrap_or(usize::MAX as u64) as usize;
+
+    let mut actions = Vec::new();
+    for finding in crate::migration::analyze(source) {
+        let line0 = finding.line.saturating_sub(1);
+        if !ranges_overlap(line0, line0, req_start_line, req_end_line) {
+            continue;
+        }
+        let span = Span::new(
+            SourceFile::new(uri, source),
+            finding.line,
+            finding.column,
+            finding.line,
+            finding.column + finding.deprecation.old.chars().count(),
+        );
+        actions.push(json!({
+            "title": format!("替换为「{}」（{}）", finding.deprecation.replacement, finding.deprecation.id),
+            "kind": "quickfix",
+            "isPreferred": true,
+            "edit": {
+                "changes": {
+                    uri: [{
+                        "range": range(&span, source),
+                        "newText": finding.deprecation.replacement
+                    }]
+                }
+            }
+        }));
+    }
+
+    if let Ok(tokens) = crate::lexer::scan_named(source, uri) {
+        let (_, parse_errors) = crate::parser::parse_recovering(tokens);
+        for error in parse_errors {
+            if error.message.contains("语句末尾须有") {
+                let err_line0 = error.span.line.saturating_sub(1);
+                let target_line0 = if error.span.column <= 1 && err_line0 > 0 {
+                    err_line0 - 1
+                } else {
+                    err_line0
+                };
+                if !ranges_overlap(target_line0, err_line0, req_start_line, req_end_line) {
+                    continue;
+                }
+                let line_text = source.lines().nth(target_line0).unwrap_or("");
+                let end_utf16 = line_text.encode_utf16().count();
+                actions.push(json!({
+                    "title": "在语句末尾补全分号“；”",
+                    "kind": "quickfix",
+                    "isPreferred": true,
+                    "edit": {
+                        "changes": {
+                            uri: [{
+                                "range": {
+                                    "start": {"line": target_line0, "character": end_utf16},
+                                    "end": {"line": target_line0, "character": end_utf16}
+                                },
+                                "newText": "；"
+                            }]
+                        }
+                    }
+                }));
+            }
+        }
+    }
+
+    Value::Array(actions)
+}
+
+fn encode_semantic_tokens(source: &str, uri: &str, index: Option<&SemanticIndex>) -> Vec<u32> {
+    let Ok(tokens) = crate::lexer::scan_named(source, uri) else {
+        return Vec::new();
+    };
+    let mut symbol_at: HashMap<(usize, usize), (u32, u32)> = HashMap::new();
+    if let Some(index) = index {
+        for occurrence in index.occurrences() {
+            if let Some(symbol) = index.symbols().get(occurrence.symbol_id) {
+                let token_type = match symbol.kind {
+                    SymbolKind::Module => 12,
+                    SymbolKind::Class => 2,
+                    SymbolKind::Protocol => 3,
+                    SymbolKind::Function => 4,
+                    SymbolKind::Method => 5,
+                    SymbolKind::Field => 6,
+                    SymbolKind::Parameter => 8,
+                    SymbolKind::Variable | SymbolKind::Constant => 7,
+                };
+                let mut modifiers = 0u32;
+                if occurrence.declaration {
+                    modifiers |= 1; // declaration
+                }
+                if symbol.kind == SymbolKind::Constant {
+                    modifiers |= 2; // readonly
+                }
+                symbol_at.insert(
+                    (occurrence.span.line, occurrence.span.column),
+                    (token_type, modifiers),
+                );
+            }
+        }
+    }
+
+    let mut data = Vec::new();
+    let mut prev_line = 0u32;
+    let mut prev_start = 0u32;
+
+    for token in &tokens {
+        if matches!(token.kind, TokenKind::Eof) || token.span.line == 0 {
+            continue;
+        }
+        // 仅对单行 token 编码（LSP 语义令牌不允许跨行）
+        if token.span.end_line != token.span.line {
+            continue;
+        }
+        let Some((token_type, modifiers)) =
+            classify_semantic_token(&token.kind, &token.span, &symbol_at)
+        else {
+            continue;
+        };
+        let line0 = token.span.line.saturating_sub(1) as u32;
+        let start_utf16 = utf16_column(source, token.span.line, token.span.column) as u32;
+        let end_utf16 = utf16_column(source, token.span.line, token.span.end_column) as u32;
+        let length_utf16 = end_utf16.saturating_sub(start_utf16);
+        if length_utf16 == 0 {
+            continue;
+        }
+        let delta_line = line0.saturating_sub(prev_line);
+        let delta_start = if delta_line == 0 {
+            start_utf16.saturating_sub(prev_start)
+        } else {
+            start_utf16
+        };
+        data.push(delta_line);
+        data.push(delta_start);
+        data.push(length_utf16);
+        data.push(token_type);
+        data.push(modifiers);
+        prev_line = line0;
+        prev_start = start_utf16;
+    }
+    data
+}
+
+fn classify_semantic_token(
+    kind: &TokenKind,
+    span: &Span,
+    symbol_at: &HashMap<(usize, usize), (u32, u32)>,
+) -> Option<(u32, u32)> {
+    match kind {
+        TokenKind::Identifier(name) => {
+            if let Some(&classified) = symbol_at.get(&(span.line, span.column)) {
+                return Some(classified);
+            }
+            if matches!(
+                name.as_str(),
+                "数" | "文" | "理" | "空" | "列" | "典" | "元" | "字节串" | "任务" | "任意"
+            ) {
+                return Some((1, 0)); // type
+            }
+            Some((7, 0)) // variable
+        }
+        TokenKind::String(_) => Some((9, 0)),
+        TokenKind::Number(_) => Some((10, 0)),
+        TokenKind::Plus
+        | TokenKind::Minus
+        | TokenKind::Star
+        | TokenKind::Slash
+        | TokenKind::Bang
+        | TokenKind::EqualEqual
+        | TokenKind::BangEqual
+        | TokenKind::Less
+        | TokenKind::LessEqual
+        | TokenKind::Greater
+        | TokenKind::GreaterEqual
+        | TokenKind::And
+        | TokenKind::Or
+        | TokenKind::Not => Some((11, 0)),
+        TokenKind::Let
+        | TokenKind::Const
+        | TokenKind::Set
+        | TokenKind::Be
+        | TokenKind::Print
+        | TokenKind::If
+        | TokenKind::Then
+        | TokenKind::Else
+        | TokenKind::End
+        | TokenKind::While
+        | TokenKind::For
+        | TokenKind::In
+        | TokenKind::Async
+        | TokenKind::Await
+        | TokenKind::Function
+        | TokenKind::Return
+        | TokenKind::Class
+        | TokenKind::Inherit
+        | TokenKind::Super
+        | TokenKind::Protocol
+        | TokenKind::Implements
+        | TokenKind::Field
+        | TokenKind::Public
+        | TokenKind::Private
+        | TokenKind::Readonly
+        | TokenKind::Static
+        | TokenKind::This
+        | TokenKind::Import
+        | TokenKind::As
+        | TokenKind::Try
+        | TokenKind::Catch
+        | TokenKind::Throw
+        | TokenKind::True
+        | TokenKind::False
+        | TokenKind::Nil
+        | TokenKind::Is => Some((0, 0)),
+        _ => None,
+    }
 }
 
 fn publish(writer: &mut impl Write, uri: &str, source: &str) -> io::Result<()> {
