@@ -427,10 +427,10 @@ fn modulo_bitwise_shifts_precedence_and_nested_generics() {
             "8",
             "14",
             "6",
-            "4294967295",
+            "-1",
             "16",
             "-4",
-            "2147483647",
+            "9223372036854775807",
             "2",
             "1",
             "20",
@@ -438,7 +438,7 @@ fn modulo_bitwise_shifts_precedence_and_nested_generics() {
         ]
     );
 
-    // Modulo by zero and invalid bit shift errors
+    // Modulo by zero and invalid bit shift errors (64-bit shift accepts 0..=63, rejects 64)
     assert!(
         run_capture("言 10 % 0；")
             .unwrap_err()
@@ -446,7 +446,7 @@ fn modulo_bitwise_shifts_precedence_and_nested_generics() {
             .contains("不可对零取模")
     );
     assert!(
-        run_capture("言 1 << 32；")
+        run_capture("言 1 << 64；")
             .unwrap_err()
             .to_string()
             .contains("BIT_SHIFT")
@@ -484,11 +484,11 @@ fn modulo_bitwise_shifts_precedence_and_nested_generics() {
 #[test]
 fn compound_assignment_evaluates_target_once_and_enforces_types() {
     let source = r#"
-令 计：数 为 10；
+令 计：整 为 10；
 计 += 5；
 计 -= 3；
 计 *= 2；
-计 /= 4；
+置 计 为 计 整除 4；
 计 %= 4；
 计 |= 0b1010；
 计 &= 0b1110；
@@ -497,6 +497,10 @@ fn compound_assignment_evaluates_target_once_and_enforces_types() {
 计 >>= 1；
 计 >>>= 1；
 言 计；
+
+令 浮计：数 为 24；
+浮计 /= 4；
+言 浮计；
 
 令 串：文 为 「言」；
 串 += 「序」；
@@ -529,7 +533,7 @@ fn compound_assignment_evaluates_target_once_and_enforces_types() {
     check_source(source).expect("compound assignment should check");
     let out = run_capture(source).expect("compound assignment should run");
     // 10 -> 15 -> 12 -> 24 -> 6 -> 2 -> 2|10=10 -> 10&14=10 -> 10^4=14 -> 56 -> 28 -> 14
-    assert_eq!(out, vec!["14", "言序", "15", "1", "600", "1"]);
+    assert_eq!(out, vec!["14", "6", "言序", "15", "1", "600", "1"]);
 
     // Immutable constant and type mismatches rejected statically
     assert!(check_source("定 常：数 为 1；常 += 2；").is_err());

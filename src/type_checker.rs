@@ -91,6 +91,9 @@ impl TypeSet {
         if name == "任意" {
             return Self::any();
         }
+        if name == "数" {
+            return Self::union(vec![Self::named("整"), Self::named("浮")]);
+        }
         Self {
             variants: vec![StaticType::Named(NamedType::Builtin(name))],
         }
@@ -140,7 +143,9 @@ impl TypeSet {
     fn contains(&self, name: &str) -> bool {
         self.variants.iter().any(|ty| match ty {
             StaticType::Any | StaticType::TypeVar(_) => true,
-            StaticType::Named(NamedType::Builtin(actual)) => actual == name,
+            StaticType::Named(NamedType::Builtin(actual)) => {
+                actual == name || (name == "数" && matches!(actual.as_str(), "整" | "浮"))
+            }
             StaticType::Named(NamedType::Declared(_)) => false,
             StaticType::List(_) => name == "列",
             StaticType::Tuple(_) => name == "元",
@@ -187,6 +192,21 @@ impl TypeSet {
     }
 }
 
+fn numeric_result_type(left: &TypeSet, right: &TypeSet) -> TypeSet {
+    if left.is_any() || right.is_any() {
+        return TypeSet::named("数");
+    }
+    let left_int = left.contains("整");
+    let left_float = left.contains("浮");
+    let right_int = right.contains("整");
+    let right_float = right.contains("浮");
+    match (left_int, left_float, right_int, right_float) {
+        (true, false, true, false) => TypeSet::named("整"),
+        (false, true, _, _) | (_, _, false, true) => TypeSet::named("浮"),
+        _ => TypeSet::named("数"),
+    }
+}
+
 fn iterable_element_one(ty: &StaticType) -> Option<TypeSet> {
     match ty {
         StaticType::Any | StaticType::TypeVar(_) => Some(TypeSet::any()),
@@ -204,7 +224,7 @@ fn iterable_element_one(ty: &StaticType) -> Option<TypeSet> {
         StaticType::Named(NamedType::Builtin(name))
             if !matches!(
                 name.as_str(),
-                "数" | "理" | "空" | "法" | "类" | "模块" | "误" | "任务"
+                "整" | "浮" | "数" | "理" | "空" | "法" | "类" | "模块" | "误" | "任务"
             ) =>
         {
             Some(TypeSet::any())
@@ -216,15 +236,33 @@ fn iterable_element_one(ty: &StaticType) -> Option<TypeSet> {
 
 impl fmt::Display for TypeSet {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{}",
-            self.variants
-                .iter()
-                .map(static_type_name)
-                .collect::<Vec<_>>()
-                .join("|")
-        )
+        let has_int = self
+            .variants
+            .iter()
+            .any(|ty| matches!(ty, StaticType::Named(NamedType::Builtin(name)) if name == "整"));
+        let has_float = self
+            .variants
+            .iter()
+            .any(|ty| matches!(ty, StaticType::Named(NamedType::Builtin(name)) if name == "浮"));
+        let collapse_number = has_int && has_float;
+        let mut emitted_number = false;
+        let mut names = Vec::with_capacity(self.variants.len());
+        for ty in &self.variants {
+            if collapse_number
+                && matches!(
+                    ty,
+                    StaticType::Named(NamedType::Builtin(name)) if name == "整" || name == "浮"
+                )
+            {
+                if !emitted_number {
+                    names.push("数".to_string());
+                    emitted_number = true;
+                }
+                continue;
+            }
+            names.push(static_type_name(ty));
+        }
+        write!(f, "{}", names.join("|"))
     }
 }
 
@@ -1371,23 +1409,36 @@ impl Checker {
                 };
                 let result_type = match operator {
                     TokenKind::Plus => {
-                        let valid = (left_type.contains("数") && right_type.contains("数"))
-                            || (left_type.contains("文") && right_type.contains("文"));
-                        if !valid {
+                        let both_num = left_type.contains("数") && right_type.contains("数");
+                        let both_str = left_type.contains("文") && right_type.contains("文");
+                        if !both_num && !both_str {
                             self.error(
                                 format!("不可以{} 与 {} 相加", left_type, right_type),
                                 statement.span.clone(),
                             );
                             TypeSet::any()
+                        } else if both_num && !both_str {
+                            numeric_result_type(&left_type, &right_type)
+                        } else if both_str && !both_num {
+                            TypeSet::named("文")
                         } else {
-                            left_type.clone()
+                            TypeSet::union(vec![
+                                numeric_result_type(&left_type, &right_type),
+                                TypeSet::named("文"),
+                            ])
                         }
                     }
-                    TokenKind::Minus | TokenKind::Star | TokenKind::Slash | TokenKind::Percent => {
+                    TokenKind::Minus | TokenKind::Star | TokenKind::Percent => {
                         let number = TypeSet::named("数");
                         self.require(&number, &left_type, &target.span, "算术左值".into());
                         self.require(&number, &right_type, &value.span, "算术右值".into());
-                        number
+                        numeric_result_type(&left_type, &right_type)
+                    }
+                    TokenKind::Slash => {
+                        let number = TypeSet::named("数");
+                        self.require(&number, &left_type, &target.span, "算术左值".into());
+                        self.require(&number, &right_type, &value.span, "算术右值".into());
+                        TypeSet::named("浮")
                     }
                     TokenKind::Ampersand
                     | TokenKind::Pipe
@@ -1395,10 +1446,9 @@ impl Checker {
                     | TokenKind::LessLess
                     | TokenKind::GreaterGreater
                     | TokenKind::GreaterGreaterGreater => {
-                        let number = TypeSet::named("数");
-                        self.require(&number, &left_type, &target.span, "位运算左值".into());
-                        self.require(&number, &right_type, &value.span, "位运算右值".into());
-                        number
+                        self.require_int_compatible(&left_type, &target.span, "位运算左值");
+                        self.require_int_compatible(&right_type, &value.span, "位运算右值");
+                        TypeSet::named("整")
                     }
                     _ => TypeSet::any(),
                 };
@@ -1588,7 +1638,8 @@ impl Checker {
     fn expression(&mut self, expression: &Expr, scope: &Scope) -> TypeSet {
         match &expression.kind {
             ExprKind::Literal(literal) => TypeSet::named(match literal {
-                Literal::Number(_) => "数",
+                Literal::Int(_) => "整",
+                Literal::Number(_) => "浮",
                 Literal::String(_) => "文",
                 Literal::Bool(_) => "理",
                 Literal::Nil => "空",
@@ -1674,15 +1725,18 @@ impl Checker {
                         &right.span,
                         "求负".into(),
                     );
-                    TypeSet::named("数")
+                    if right_type.is_any() {
+                        TypeSet::named("数")
+                    } else if right_type.contains("整") && !right_type.contains("浮") {
+                        TypeSet::named("整")
+                    } else if right_type.contains("浮") && !right_type.contains("整") {
+                        TypeSet::named("浮")
+                    } else {
+                        TypeSet::named("数")
+                    }
                 } else if matches!(operator, TokenKind::Tilde) {
-                    self.require(
-                        &TypeSet::named("数"),
-                        &right_type,
-                        &right.span,
-                        "按位取反".into(),
-                    );
-                    TypeSet::named("数")
+                    self.require_int_compatible(&right_type, &right.span, "按位取反");
+                    TypeSet::named("整")
                 } else {
                     TypeSet::named("理")
                 }
@@ -1706,23 +1760,41 @@ impl Checker {
                 let right_type = self.expression(right, scope);
                 match operator {
                     TokenKind::Plus => {
-                        let valid = (left_type.contains("数") && right_type.contains("数"))
-                            || (left_type.contains("文") && right_type.contains("文"));
-                        if !valid {
+                        let both_num = left_type.contains("数") && right_type.contains("数");
+                        let both_str = left_type.contains("文") && right_type.contains("文");
+                        if !both_num && !both_str {
                             self.error(
                                 format!("不可以{} 与 {} 相加", left_type, right_type),
                                 expression.span.clone(),
                             );
                             TypeSet::any()
+                        } else if both_num && !both_str {
+                            numeric_result_type(&left_type, &right_type)
+                        } else if both_str && !both_num {
+                            TypeSet::named("文")
                         } else {
-                            left_type
+                            TypeSet::union(vec![
+                                numeric_result_type(&left_type, &right_type),
+                                TypeSet::named("文"),
+                            ])
                         }
                     }
-                    TokenKind::Minus | TokenKind::Star | TokenKind::Slash | TokenKind::Percent => {
+                    TokenKind::Minus | TokenKind::Star | TokenKind::Percent => {
                         let number = TypeSet::named("数");
                         self.require(&number, &left_type, &left.span, "算术左值".into());
                         self.require(&number, &right_type, &right.span, "算术右值".into());
-                        number
+                        numeric_result_type(&left_type, &right_type)
+                    }
+                    TokenKind::Slash => {
+                        let number = TypeSet::named("数");
+                        self.require(&number, &left_type, &left.span, "算术左值".into());
+                        self.require(&number, &right_type, &right.span, "算术右值".into());
+                        TypeSet::named("浮")
+                    }
+                    TokenKind::FloorDiv => {
+                        self.require_int_compatible(&left_type, &left.span, "整除左值");
+                        self.require_int_compatible(&right_type, &right.span, "整除右值");
+                        TypeSet::named("整")
                     }
                     TokenKind::Ampersand
                     | TokenKind::Pipe
@@ -1730,10 +1802,9 @@ impl Checker {
                     | TokenKind::LessLess
                     | TokenKind::GreaterGreater
                     | TokenKind::GreaterGreaterGreater => {
-                        let number = TypeSet::named("数");
-                        self.require(&number, &left_type, &left.span, "位运算左值".into());
-                        self.require(&number, &right_type, &right.span, "位运算右值".into());
-                        number
+                        self.require_int_compatible(&left_type, &left.span, "位运算左值");
+                        self.require_int_compatible(&right_type, &right.span, "位运算右值");
+                        TypeSet::named("整")
                     }
                     TokenKind::Greater
                     | TokenKind::GreaterEqual
@@ -1926,7 +1997,13 @@ impl Checker {
                         }
                         StaticType::Tuple(items) => {
                             expected_indices.push(TypeSet::named("数"));
-                            if let ExprKind::Literal(Literal::Number(number)) = &index.kind
+                            if let ExprKind::Literal(Literal::Int(number)) = &index.kind
+                                && *number >= 0
+                            {
+                                if let Some(item) = items.get(*number as usize) {
+                                    results.push(item.clone());
+                                }
+                            } else if let ExprKind::Literal(Literal::Number(number)) = &index.kind
                                 && *number >= 0.0
                                 && number.fract() == 0.0
                             {
@@ -2494,6 +2571,16 @@ impl Checker {
         }
     }
 
+    fn require_int_compatible(&mut self, actual: &TypeSet, span: &Span, subject: &str) {
+        if actual.is_any() {
+            return;
+        }
+        let number = TypeSet::named("数");
+        if !self.type_set_accepts(&number, actual) || !actual.contains("整") {
+            self.error(format!("{subject}应为 整，实为 {actual}"), span.clone());
+        }
+    }
+
     fn type_set_accepts(&self, expected: &TypeSet, actual: &TypeSet) -> bool {
         expected
             .variants
@@ -2516,6 +2603,10 @@ impl Checker {
                 StaticType::Named(NamedType::Declared(expected_id)),
                 StaticType::Named(NamedType::Declared(actual_id)),
             ) => self.class_is_a(actual_id, expected_id),
+            (
+                StaticType::Named(NamedType::Builtin(expected)),
+                StaticType::Named(NamedType::Builtin(actual)),
+            ) if expected == "数" && matches!(actual.as_str(), "整" | "浮") => true,
             (StaticType::Named(expected), StaticType::Named(actual)) => expected == actual,
             (StaticType::Named(NamedType::Builtin(name)), StaticType::List(_))
             | (StaticType::List(_), StaticType::Named(NamedType::Builtin(name))) => name == "列",
@@ -2862,6 +2953,8 @@ fn is_builtin_type(name: &str) -> bool {
     matches!(
         name,
         "任意"
+            | "整"
+            | "浮"
             | "数"
             | "文"
             | "字节串"
@@ -4234,6 +4327,8 @@ const BUILTIN_NAMES: &[&str] = &[
     "时刻",
     "长度",
     "类型",
+    "转整",
+    "转浮",
     "追加",
     "弹出",
     "有键",
@@ -4297,9 +4392,26 @@ fn builtin_scheme(name: &str) -> Option<BuiltinScheme> {
     let v = || TypeSet::type_var("值");
     let (type_params, params, result): (&'static [&'static str], Vec<TypeSet>, TypeSet) = match name
     {
-        "时刻" => (&[], vec![], TypeSet::named("数")),
-        "长度" => (&[], vec![TypeSet::any()], TypeSet::named("数")),
+        "时刻" => (&[], vec![], TypeSet::named("浮")),
+        "长度" => (&[], vec![TypeSet::any()], TypeSet::named("整")),
         "类型" => (&[], vec![TypeSet::any()], TypeSet::named("文")),
+        "转整" => (
+            &[],
+            vec![TypeSet::union(vec![
+                TypeSet::named("数"),
+                TypeSet::named("文"),
+                TypeSet::named("理"),
+            ])],
+            TypeSet::named("整"),
+        ),
+        "转浮" => (
+            &[],
+            vec![TypeSet::union(vec![
+                TypeSet::named("数"),
+                TypeSet::named("文"),
+            ])],
+            TypeSet::named("浮"),
+        ),
         "追加" => (&["甲"], vec![list_of(a()), a()], list_of(a())),
         "弹出" => (&["甲"], vec![list_of(a())], a()),
         "有键" => (
@@ -5048,7 +5160,7 @@ mod tests {
         let cases = [
             (
                 "法 需文（值：文）：数 则 归 1；终\n定 错：遍器<数> 为 映射（【1，2】，需文）；",
-                "参数应为 法（数）：数，实为 法（文）：数",
+                "参数应为 法（整）：数，实为 法（文）：数",
             ),
             (
                 "法 转文（值：数）：文 则 归「甲」；终\n定 错：遍器<数> 为 映射（【1，2】，转文）；",
@@ -5060,11 +5172,11 @@ mod tests {
             ),
             (
                 "法 非理（值：数）：文 则 归「假」；终\n定 错 为 筛选（【1，2】，非理）；",
-                "参数应为 法（数）：理，实为 法（数）：文",
+                "参数应为 法（整）：理，实为 法（数）：文",
             ),
             (
                 "法 恒真（值：数）：理 则 归 真；终\n定 错 为 筛选（123，恒真）；",
-                "参数应为 可遍<数>，实为 数",
+                "参数应为 可遍<数>，实为 整",
             ),
             (
                 "法 原样（值：数）：数 则 归 值；终\n定 可空列：列<数>? 为 空；\n定 错 为 映射（可空列，原样）；",
@@ -5072,11 +5184,11 @@ mod tests {
             ),
             (
                 "法 错累（累计：文，项：数）：文 则 归 累计；终\n定 错 为 折叠（【1，2】，0，错累）；",
-                "参数应为 法（数|文，数）：数|文，实为 法（文，数）：文",
+                "参数应为 法（整|文，整）：整|文，实为 法（文，数）：文",
             ),
             (
                 "法 扩返（累计：数，项：数）：数|文 则 归「坏」；终\n定 错 为 折叠（【1，2】，0，扩返）；",
-                "参数应为 法（数|文，数）：数|文，实为 法（数，数）：数|文",
+                "参数应为 法（数|文，整）：数|文，实为 法（数，数）：数|文",
             ),
             (
                 "令 列表：列<数> 为【1，2】；\n定 混：数|文 为 1；\n追加（列表，混）；",
@@ -5096,7 +5208,7 @@ mod tests {
             ),
             (
                 "定 字典：典<文，数> 为 {「甲」：1}；\n定 错：理 为 有键（字典，1）；",
-                "参数应为 文，实为 数",
+                "参数应为 文，实为 整",
             ),
             (
                 "定 字典：典<文，数> 为 {「甲」：1}；\n定 错：列<数> 为 键列（字典）；",
@@ -5108,13 +5220,13 @@ mod tests {
             ),
             (
                 "定 错 为 并候（【1，2】）；",
-                "参数应为 列<任务<任意>>，实为 列<数>",
+                "参数应为 列<任务<任意>>，实为 列<整>",
             ),
             (
                 "异 法 产数（）：数 则 归 1；终\n定 坏列：列<任务<数>|数> 为【产数（），1】；\n定 错 为 并候（坏列）；",
                 "参数应为 列<任务<数>>，实为 列<数|任务<数>>",
             ),
-            ("定 错 为 包含（123，1）；", "参数应为 可遍<任意>，实为 数"),
+            ("定 错 为 包含（123，1）；", "参数应为 可遍<任意>，实为 整"),
         ];
         for (source, expected_snippet) in cases {
             let statements = crate::parse(source).unwrap();

@@ -649,7 +649,7 @@ fn baseline_standard_modules_are_fully_available_in_vm() {
             "悠悠子衿",
             "3",
             "言序",
-            "[true,null,3.0]",
+            "[true,null,3]",
             "天地玄黄",
             "真"
         ]

@@ -239,12 +239,23 @@ impl Scanner {
             }
             let value = u64::from_str_radix(&digits, radix)
                 .map_err(|_| self.error(line, column, format!("{label}数值“{raw}”超出范围")))?;
-            return Ok(TokenKind::Number(value as f64));
+            if value <= i64::MAX as u64 {
+                return Ok(TokenKind::Int(value as i64));
+            }
+            if value == i64::MIN.unsigned_abs() {
+                return Ok(TokenKind::Number(value as f64));
+            }
+            return Err(self.error(
+                line,
+                column,
+                format!("{label}数值“{raw}”超出 64 位有符号整数范围"),
+            ));
         }
 
         let mut raw = first.to_string();
         let mut clean = first.to_string();
         let mut prev_underscore = false;
+        let mut is_float = false;
         while let Some(c) = self.peek() {
             if c == '_' {
                 if prev_underscore {
@@ -266,6 +277,7 @@ impl Scanner {
         }
 
         if self.peek() == Some('.') && self.peek_next().is_some_and(|c| c.is_ascii_digit()) {
+            is_float = true;
             let dot = self.advance();
             raw.push(dot);
             clean.push(dot);
@@ -292,6 +304,7 @@ impl Scanner {
         }
 
         if matches!(self.peek(), Some('e' | 'E')) {
+            is_float = true;
             let exp_char = self.advance();
             raw.push(exp_char);
             clean.push(exp_char);
@@ -322,6 +335,10 @@ impl Scanner {
             if exp_digits == 0 || exp_underscore {
                 return Err(self.error(line, column, format!("数值“{raw}”指数部分无效")));
             }
+        }
+
+        if !is_float && let Ok(value) = clean.parse::<i64>() {
+            return Ok(TokenKind::Int(value));
         }
 
         let value = clean
@@ -479,6 +496,7 @@ fn keyword(text: &str) -> Option<TokenKind> {
         "减" => TokenKind::Minus,
         "乘" => TokenKind::Star,
         "除" => TokenKind::Slash,
+        "整除" => TokenKind::FloorDiv,
         "等于" => TokenKind::EqualEqual,
         "不等于" => TokenKind::BangEqual,
         "大于" => TokenKind::Greater,

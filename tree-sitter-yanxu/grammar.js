@@ -112,7 +112,7 @@ module.exports = grammar({
         ['|', 6], ['^', 7], ['&', 8],
         ['<<', 9], ['>>', 9], ['>>>', 9],
         ['加', 10], ['+', 10], ['减', 10], ['-', 10],
-        ['乘', 11], ['*', 11], ['×', 11], ['除', 11], ['/', 11], ['÷', 11], ['%', 11]
+        ['乘', 11], ['*', 11], ['×', 11], ['除', 11], ['/', 11], ['÷', 11], ['整除', 11], ['%', 11]
       ].map(([op, level]) => prec.left(level, seq($.expression, op, $.expression)))
     ),
     call_expression: $ => prec(13, seq($.expression, choice('（', '('), optional(commaSep($.expression)), choice('）', ')'))),

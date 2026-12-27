@@ -101,8 +101,8 @@ fn utf8_and_ascii_local_indexing_slicing_and_cache_invalidation_match_interprete
 言 扫描检验（「abcdefgh12345678」，20）；
 "#;
     let out = run_both(source);
-    assert_eq!(out[0], "言|试言序编程|甲乙丙丁|甲|20.0");
-    assert_eq!(out[1], "a|8abcd|甲乙丙丁|甲|0.0");
+    assert_eq!(out[0], "言|试言序编程|甲乙丙丁|甲|20");
+    assert_eq!(out[1], "a|8abcd|甲乙丙丁|甲|0");
 }
 
 #[test]

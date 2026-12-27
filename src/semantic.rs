@@ -645,7 +645,8 @@ fn type_name(type_ref: Option<&TypeRef>) -> String {
 
 fn infer_expr(expression: &Expr) -> String {
     match &expression.kind {
-        ExprKind::Literal(Literal::Number(_)) => "数".into(),
+        ExprKind::Literal(Literal::Int(_)) => "整".into(),
+        ExprKind::Literal(Literal::Number(_)) => "浮".into(),
         ExprKind::Literal(Literal::String(_)) => "文".into(),
         ExprKind::Literal(Literal::Bool(_)) => "理".into(),
         ExprKind::Literal(Literal::Nil) => "空".into(),

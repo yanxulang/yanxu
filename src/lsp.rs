@@ -59,6 +59,7 @@ const KEYWORDS: &[&str] = &[
     "且",
     "或",
     "非",
+    "整除",
 ];
 
 pub fn serve() -> io::Result<()> {
@@ -3440,18 +3441,29 @@ fn classify_semantic_token(
             }
             if matches!(
                 name.as_str(),
-                "数" | "文" | "理" | "空" | "列" | "典" | "元" | "字节串" | "任务" | "任意"
+                "整" | "浮"
+                    | "数"
+                    | "文"
+                    | "理"
+                    | "空"
+                    | "列"
+                    | "典"
+                    | "元"
+                    | "字节串"
+                    | "任务"
+                    | "任意"
             ) {
                 return Some((1, 0)); // type
             }
             Some((7, 0)) // variable
         }
         TokenKind::String(_) => Some((9, 0)),
-        TokenKind::Number(_) => Some((10, 0)),
+        TokenKind::Int(_) | TokenKind::Number(_) => Some((10, 0)),
         TokenKind::Plus
         | TokenKind::Minus
         | TokenKind::Star
         | TokenKind::Slash
+        | TokenKind::FloorDiv
         | TokenKind::Percent
         | TokenKind::Ampersand
         | TokenKind::Pipe

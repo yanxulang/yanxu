@@ -35,6 +35,7 @@ type EnvRef = Rc<RefCell<Environment>>;
 #[derive(Clone)]
 #[non_exhaustive]
 pub enum VmValue {
+    Int(i64),
     Number(f64),
     String(String),
     Bytes(Rc<Vec<u8>>),
@@ -77,7 +78,8 @@ impl VmValue {
 
     pub fn type_name(&self) -> String {
         match self {
-            Self::Number(_) => "数".into(),
+            Self::Int(_) => "整".into(),
+            Self::Number(_) => "浮".into(),
             Self::String(_) => "文".into(),
             Self::Bytes(_) => "字节串".into(),
             Self::Bool(_) => "理".into(),
@@ -121,6 +123,7 @@ impl VmValue {
         active: &mut Vec<usize>,
     ) -> fmt::Result {
         match self {
+            Self::Int(number) => write!(formatter, "{number}"),
             Self::Number(number) if number.fract() == 0.0 => write!(formatter, "{number:.0}"),
             Self::Number(number) => write!(formatter, "{number}"),
             Self::String(text) => write!(formatter, "{text}"),
@@ -322,6 +325,7 @@ pub struct VmClosure {
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum MapKey {
+    Int(i64),
     Number(u64),
     String(String),
     Bool(bool),
@@ -332,9 +336,16 @@ impl MapKey {
     #[inline]
     fn from_value(value: &VmValue) -> Option<Self> {
         match value {
+            VmValue::Int(number) => Some(Self::Int(*number)),
             VmValue::Number(number) => {
                 if number.is_nan() {
                     None
+                } else if number.is_finite()
+                    && number.fract() == 0.0
+                    && *number >= i64::MIN as f64
+                    && *number < 9_223_372_036_854_775_808.0
+                {
+                    Some(Self::Int(*number as i64))
                 } else {
                     let canonical = if *number == 0.0 { 0.0_f64 } else { *number };
                     Some(Self::Number(canonical.to_bits()))
@@ -571,6 +582,12 @@ pub enum VmIterator {
         current: f64,
         end: f64,
         step: f64,
+    },
+    IntRange {
+        current: i64,
+        end: i64,
+        step: i64,
+        exhausted: bool,
     },
     Object(Rc<RefCell<VmInstance>>),
     Mapped {
@@ -1211,6 +1228,8 @@ impl Vm {
             ("时刻", 0, NativeKind::Clock),
             ("长度", 1, NativeKind::Length),
             ("类型", 1, NativeKind::Type),
+            ("转整", 1, NativeKind::ToInt),
+            ("转浮", 1, NativeKind::ToFloat),
             ("追加", 2, NativeKind::Append),
             ("弹出", 1, NativeKind::Pop),
             ("有键", 2, NativeKind::HasKey),
@@ -1865,6 +1884,17 @@ impl Vm {
                     None => Err(error(&exec.spans[offset], "值栈为空")),
                 },
                 ExecOp::Negate => match self.stack.pop() {
+                    Some(VmValue::Int(number)) => match number.checked_neg() {
+                        Some(negated) => {
+                            self.stack.push(VmValue::Int(negated));
+                            Ok(())
+                        }
+                        None => Err(coded_error(
+                            &exec.spans[offset],
+                            "INT_OVERFLOW",
+                            "64 位整数求负溢出",
+                        )),
+                    },
                     Some(VmValue::Number(number)) => {
                         self.stack.push(VmValue::Number(-number));
                         Ok(())
@@ -1883,9 +1913,15 @@ impl Vm {
                     None => Err(error(&exec.spans[offset], "值栈为空")),
                 },
                 ExecOp::BitNot => match self.stack.pop() {
-                    Some(VmValue::Number(value)) => crate::stdlib_v15::bit_not(value)
-                        .map(|result| self.stack.push(VmValue::Number(result)))
-                        .map_err(|message| error(&exec.spans[offset], message)),
+                    Some(VmValue::Int(value)) => {
+                        self.stack.push(VmValue::Int(!value));
+                        Ok(())
+                    }
+                    Some(VmValue::Number(_)) => Err(coded_error(
+                        &exec.spans[offset],
+                        "BIT_ARGUMENT",
+                        "按位取反须作用于整（64 位整数）",
+                    )),
                     Some(value) => Err(error(
                         &exec.spans[offset],
                         format!("不可按位取反于{}", value.type_name()),
@@ -1893,6 +1929,27 @@ impl Vm {
                     None => Err(error(&exec.spans[offset], "值栈为空")),
                 },
                 ExecOp::Add => match (self.stack.pop(), self.stack.pop()) {
+                    (Some(VmValue::Int(right)), Some(VmValue::Int(left))) => {
+                        match left.checked_add(right) {
+                            Some(sum) => {
+                                self.stack.push(VmValue::Int(sum));
+                                Ok(())
+                            }
+                            None => Err(coded_error(
+                                &exec.spans[offset],
+                                "INT_OVERFLOW",
+                                "64 位整数加法溢出",
+                            )),
+                        }
+                    }
+                    (Some(VmValue::Int(right)), Some(VmValue::Number(left))) => {
+                        self.stack.push(VmValue::Number(left + right as f64));
+                        Ok(())
+                    }
+                    (Some(VmValue::Number(right)), Some(VmValue::Int(left))) => {
+                        self.stack.push(VmValue::Number(left as f64 + right));
+                        Ok(())
+                    }
                     (Some(VmValue::Number(right)), Some(VmValue::Number(left))) => {
                         self.stack.push(VmValue::Number(left + right));
                         Ok(())
@@ -1909,6 +1966,27 @@ impl Vm {
                     _ => Err(error(&exec.spans[offset], "值栈为空")),
                 },
                 ExecOp::Subtract => match (self.stack.pop(), self.stack.pop()) {
+                    (Some(VmValue::Int(right)), Some(VmValue::Int(left))) => {
+                        match left.checked_sub(right) {
+                            Some(diff) => {
+                                self.stack.push(VmValue::Int(diff));
+                                Ok(())
+                            }
+                            None => Err(coded_error(
+                                &exec.spans[offset],
+                                "INT_OVERFLOW",
+                                "64 位整数减法溢出",
+                            )),
+                        }
+                    }
+                    (Some(VmValue::Int(right)), Some(VmValue::Number(left))) => {
+                        self.stack.push(VmValue::Number(left - right as f64));
+                        Ok(())
+                    }
+                    (Some(VmValue::Number(right)), Some(VmValue::Int(left))) => {
+                        self.stack.push(VmValue::Number(left as f64 - right));
+                        Ok(())
+                    }
                     (Some(VmValue::Number(right)), Some(VmValue::Number(left))) => {
                         self.stack.push(VmValue::Number(left - right));
                         Ok(())
@@ -1920,6 +1998,27 @@ impl Vm {
                     _ => Err(error(&exec.spans[offset], "值栈为空")),
                 },
                 ExecOp::Multiply => match (self.stack.pop(), self.stack.pop()) {
+                    (Some(VmValue::Int(right)), Some(VmValue::Int(left))) => {
+                        match left.checked_mul(right) {
+                            Some(prod) => {
+                                self.stack.push(VmValue::Int(prod));
+                                Ok(())
+                            }
+                            None => Err(coded_error(
+                                &exec.spans[offset],
+                                "INT_OVERFLOW",
+                                "64 位整数乘法溢出",
+                            )),
+                        }
+                    }
+                    (Some(VmValue::Int(right)), Some(VmValue::Number(left))) => {
+                        self.stack.push(VmValue::Number(left * right as f64));
+                        Ok(())
+                    }
+                    (Some(VmValue::Number(right)), Some(VmValue::Int(left))) => {
+                        self.stack.push(VmValue::Number(left as f64 * right));
+                        Ok(())
+                    }
                     (Some(VmValue::Number(right)), Some(VmValue::Number(left))) => {
                         self.stack.push(VmValue::Number(left * right));
                         Ok(())
@@ -1931,40 +2030,94 @@ impl Vm {
                     _ => Err(error(&exec.spans[offset], "值栈为空")),
                 },
                 ExecOp::Divide => match (self.stack.pop(), self.stack.pop()) {
-                    (Some(VmValue::Number(0.0)), Some(VmValue::Number(_))) => {
+                    (Some(right), Some(left)) => {
+                        match (as_f64_numeric(&left), as_f64_numeric(&right)) {
+                            (Some(_), Some(0.0)) => Err(error(&exec.spans[offset], "不可除以零")),
+                            (Some(l), Some(r)) => {
+                                self.stack.push(VmValue::Number(l / r));
+                                Ok(())
+                            }
+                            _ => Err(error(
+                                &exec.spans[offset],
+                                format!("不可以{} 与 {} 相除", left.type_name(), right.type_name()),
+                            )),
+                        }
+                    }
+                    _ => Err(error(&exec.spans[offset], "值栈为空")),
+                },
+                ExecOp::FloorDiv => match (self.stack.pop(), self.stack.pop()) {
+                    (Some(VmValue::Int(0)), Some(VmValue::Int(_))) => {
                         Err(error(&exec.spans[offset], "不可除以零"))
                     }
-                    (Some(VmValue::Number(right)), Some(VmValue::Number(left))) => {
-                        self.stack.push(VmValue::Number(left / right));
-                        Ok(())
+                    (Some(VmValue::Int(right)), Some(VmValue::Int(left))) => {
+                        match left.checked_div(right) {
+                            Some(quot) => {
+                                self.stack.push(VmValue::Int(quot));
+                                Ok(())
+                            }
+                            None => Err(coded_error(
+                                &exec.spans[offset],
+                                "INT_OVERFLOW",
+                                "64 位整数除法溢出",
+                            )),
+                        }
                     }
                     (Some(right), Some(left)) => Err(error(
                         &exec.spans[offset],
-                        format!("不可以{} 与 {} 相除", left.type_name(), right.type_name()),
+                        format!("不可以{} 与 {} 整除", left.type_name(), right.type_name()),
                     )),
                     _ => Err(error(&exec.spans[offset], "值栈为空")),
                 },
                 ExecOp::Modulo => match (self.stack.pop(), self.stack.pop()) {
-                    (Some(VmValue::Number(0.0)), Some(VmValue::Number(_))) => {
+                    (Some(VmValue::Int(0)), Some(VmValue::Int(_))) => {
                         Err(error(&exec.spans[offset], "不可对零取模"))
                     }
-                    (Some(VmValue::Number(right)), Some(VmValue::Number(left))) => {
-                        let rem = left % right;
-                        self.stack
-                            .push(VmValue::Number(if rem == 0.0 { 0.0 } else { rem }));
-                        Ok(())
+                    (Some(VmValue::Int(right)), Some(VmValue::Int(left))) => {
+                        match left.checked_rem(right) {
+                            Some(rem) => {
+                                self.stack.push(VmValue::Int(rem));
+                                Ok(())
+                            }
+                            None => Err(coded_error(
+                                &exec.spans[offset],
+                                "INT_OVERFLOW",
+                                "64 位整数取模溢出",
+                            )),
+                        }
                     }
-                    (Some(right), Some(left)) => Err(error(
-                        &exec.spans[offset],
-                        format!("不可以{} 与 {} 取模", left.type_name(), right.type_name()),
-                    )),
+                    (Some(right), Some(left)) => {
+                        match (as_f64_numeric(&left), as_f64_numeric(&right)) {
+                            (Some(_), Some(0.0)) => Err(error(&exec.spans[offset], "不可对零取模")),
+                            (Some(l), Some(r)) => {
+                                let rem = l % r;
+                                self.stack.push(VmValue::Number(if rem == 0.0 {
+                                    0.0
+                                } else {
+                                    rem
+                                }));
+                                Ok(())
+                            }
+                            _ => Err(error(
+                                &exec.spans[offset],
+                                format!("不可以{} 与 {} 取模", left.type_name(), right.type_name()),
+                            )),
+                        }
+                    }
                     _ => Err(error(&exec.spans[offset], "值栈为空")),
                 },
                 ExecOp::BitAnd => match (self.stack.pop(), self.stack.pop()) {
-                    (Some(VmValue::Number(right)), Some(VmValue::Number(left))) => {
-                        crate::stdlib_v15::bit_and(left, right)
-                            .map(|result| self.stack.push(VmValue::Number(result)))
-                            .map_err(|message| error(&exec.spans[offset], message))
+                    (Some(VmValue::Int(right)), Some(VmValue::Int(left))) => {
+                        self.stack.push(VmValue::Int(left & right));
+                        Ok(())
+                    }
+                    (Some(right), Some(left))
+                        if as_f64_numeric(&left).is_some() && as_f64_numeric(&right).is_some() =>
+                    {
+                        Err(coded_error(
+                            &exec.spans[offset],
+                            "BIT_ARGUMENT",
+                            "按位与须作用于整（64 位整数）",
+                        ))
                     }
                     (Some(right), Some(left)) => Err(error(
                         &exec.spans[offset],
@@ -1973,10 +2126,18 @@ impl Vm {
                     _ => Err(error(&exec.spans[offset], "值栈为空")),
                 },
                 ExecOp::BitOr => match (self.stack.pop(), self.stack.pop()) {
-                    (Some(VmValue::Number(right)), Some(VmValue::Number(left))) => {
-                        crate::stdlib_v15::bit_or(left, right)
-                            .map(|result| self.stack.push(VmValue::Number(result)))
-                            .map_err(|message| error(&exec.spans[offset], message))
+                    (Some(VmValue::Int(right)), Some(VmValue::Int(left))) => {
+                        self.stack.push(VmValue::Int(left | right));
+                        Ok(())
+                    }
+                    (Some(right), Some(left))
+                        if as_f64_numeric(&left).is_some() && as_f64_numeric(&right).is_some() =>
+                    {
+                        Err(coded_error(
+                            &exec.spans[offset],
+                            "BIT_ARGUMENT",
+                            "按位或须作用于整（64 位整数）",
+                        ))
                     }
                     (Some(right), Some(left)) => Err(error(
                         &exec.spans[offset],
@@ -1985,10 +2146,18 @@ impl Vm {
                     _ => Err(error(&exec.spans[offset], "值栈为空")),
                 },
                 ExecOp::BitXor => match (self.stack.pop(), self.stack.pop()) {
-                    (Some(VmValue::Number(right)), Some(VmValue::Number(left))) => {
-                        crate::stdlib_v15::bit_xor(left, right)
-                            .map(|result| self.stack.push(VmValue::Number(result)))
-                            .map_err(|message| error(&exec.spans[offset], message))
+                    (Some(VmValue::Int(right)), Some(VmValue::Int(left))) => {
+                        self.stack.push(VmValue::Int(left ^ right));
+                        Ok(())
+                    }
+                    (Some(right), Some(left))
+                        if as_f64_numeric(&left).is_some() && as_f64_numeric(&right).is_some() =>
+                    {
+                        Err(coded_error(
+                            &exec.spans[offset],
+                            "BIT_ARGUMENT",
+                            "按位异或须作用于整（64 位整数）",
+                        ))
                     }
                     (Some(right), Some(left)) => Err(error(
                         &exec.spans[offset],
@@ -2001,10 +2170,18 @@ impl Vm {
                     _ => Err(error(&exec.spans[offset], "值栈为空")),
                 },
                 ExecOp::ShiftLeft => match (self.stack.pop(), self.stack.pop()) {
-                    (Some(VmValue::Number(right)), Some(VmValue::Number(left))) => {
-                        crate::stdlib_v15::bit_shl(left, right)
-                            .map(|result| self.stack.push(VmValue::Number(result)))
-                            .map_err(|message| error(&exec.spans[offset], message))
+                    (Some(VmValue::Int(right)), Some(VmValue::Int(left))) => {
+                        i64_shift_amount(right, &exec.spans[offset])
+                            .map(|shift| self.stack.push(VmValue::Int(left.wrapping_shl(shift))))
+                    }
+                    (Some(right), Some(left))
+                        if as_f64_numeric(&left).is_some() && as_f64_numeric(&right).is_some() =>
+                    {
+                        Err(coded_error(
+                            &exec.spans[offset],
+                            "BIT_ARGUMENT",
+                            "左移须作用于整（64 位整数）",
+                        ))
                     }
                     (Some(right), Some(left)) => Err(error(
                         &exec.spans[offset],
@@ -2013,10 +2190,18 @@ impl Vm {
                     _ => Err(error(&exec.spans[offset], "值栈为空")),
                 },
                 ExecOp::ShiftRight => match (self.stack.pop(), self.stack.pop()) {
-                    (Some(VmValue::Number(right)), Some(VmValue::Number(left))) => {
-                        crate::stdlib_v15::bit_shr(left, right)
-                            .map(|result| self.stack.push(VmValue::Number(result)))
-                            .map_err(|message| error(&exec.spans[offset], message))
+                    (Some(VmValue::Int(right)), Some(VmValue::Int(left))) => {
+                        i64_shift_amount(right, &exec.spans[offset])
+                            .map(|shift| self.stack.push(VmValue::Int(left.wrapping_shr(shift))))
+                    }
+                    (Some(right), Some(left))
+                        if as_f64_numeric(&left).is_some() && as_f64_numeric(&right).is_some() =>
+                    {
+                        Err(coded_error(
+                            &exec.spans[offset],
+                            "BIT_ARGUMENT",
+                            "右移须作用于整（64 位整数）",
+                        ))
                     }
                     (Some(right), Some(left)) => Err(error(
                         &exec.spans[offset],
@@ -2025,10 +2210,20 @@ impl Vm {
                     _ => Err(error(&exec.spans[offset], "值栈为空")),
                 },
                 ExecOp::UnsignedShiftRight => match (self.stack.pop(), self.stack.pop()) {
-                    (Some(VmValue::Number(right)), Some(VmValue::Number(left))) => {
-                        crate::stdlib_v15::bit_ushr(left, right)
-                            .map(|result| self.stack.push(VmValue::Number(result)))
-                            .map_err(|message| error(&exec.spans[offset], message))
+                    (Some(VmValue::Int(right)), Some(VmValue::Int(left))) => {
+                        i64_shift_amount(right, &exec.spans[offset]).map(|shift| {
+                            self.stack
+                                .push(VmValue::Int((left as u64).wrapping_shr(shift) as i64))
+                        })
+                    }
+                    (Some(right), Some(left))
+                        if as_f64_numeric(&left).is_some() && as_f64_numeric(&right).is_some() =>
+                    {
+                        Err(coded_error(
+                            &exec.spans[offset],
+                            "BIT_ARGUMENT",
+                            "无符号右移须作用于整（64 位整数）",
+                        ))
                     }
                     (Some(right), Some(left)) => Err(error(
                         &exec.spans[offset],
@@ -2055,47 +2250,61 @@ impl Vm {
                     _ => Err(error(&exec.spans[offset], "值栈为空")),
                 },
                 ExecOp::Greater => match (self.stack.pop(), self.stack.pop()) {
-                    (Some(VmValue::Number(right)), Some(VmValue::Number(left))) => {
-                        self.stack.push(VmValue::Bool(left > right));
-                        Ok(())
-                    }
-                    (Some(right), Some(left)) => Err(error(
-                        &exec.spans[offset],
-                        format!("不可比较{} 与 {}", left.type_name(), right.type_name()),
-                    )),
+                    (Some(right), Some(left)) => match compare_numeric(&left, &right) {
+                        Some(ord) => {
+                            self.stack.push(VmValue::Bool(ord == Ordering::Greater));
+                            Ok(())
+                        }
+                        None => Err(error(
+                            &exec.spans[offset],
+                            format!("不可比较{} 与 {}", left.type_name(), right.type_name()),
+                        )),
+                    },
                     _ => Err(error(&exec.spans[offset], "值栈为空")),
                 },
                 ExecOp::GreaterEqual => match (self.stack.pop(), self.stack.pop()) {
-                    (Some(VmValue::Number(right)), Some(VmValue::Number(left))) => {
-                        self.stack.push(VmValue::Bool(left >= right));
-                        Ok(())
-                    }
-                    (Some(right), Some(left)) => Err(error(
-                        &exec.spans[offset],
-                        format!("不可比较{} 与 {}", left.type_name(), right.type_name()),
-                    )),
+                    (Some(right), Some(left)) => match compare_numeric(&left, &right) {
+                        Some(ord) => {
+                            self.stack.push(VmValue::Bool(matches!(
+                                ord,
+                                Ordering::Greater | Ordering::Equal
+                            )));
+                            Ok(())
+                        }
+                        None => Err(error(
+                            &exec.spans[offset],
+                            format!("不可比较{} 与 {}", left.type_name(), right.type_name()),
+                        )),
+                    },
                     _ => Err(error(&exec.spans[offset], "值栈为空")),
                 },
                 ExecOp::Less => match (self.stack.pop(), self.stack.pop()) {
-                    (Some(VmValue::Number(right)), Some(VmValue::Number(left))) => {
-                        self.stack.push(VmValue::Bool(left < right));
-                        Ok(())
-                    }
-                    (Some(right), Some(left)) => Err(error(
-                        &exec.spans[offset],
-                        format!("不可比较{} 与 {}", left.type_name(), right.type_name()),
-                    )),
+                    (Some(right), Some(left)) => match compare_numeric(&left, &right) {
+                        Some(ord) => {
+                            self.stack.push(VmValue::Bool(ord == Ordering::Less));
+                            Ok(())
+                        }
+                        None => Err(error(
+                            &exec.spans[offset],
+                            format!("不可比较{} 与 {}", left.type_name(), right.type_name()),
+                        )),
+                    },
                     _ => Err(error(&exec.spans[offset], "值栈为空")),
                 },
                 ExecOp::LessEqual => match (self.stack.pop(), self.stack.pop()) {
-                    (Some(VmValue::Number(right)), Some(VmValue::Number(left))) => {
-                        self.stack.push(VmValue::Bool(left <= right));
-                        Ok(())
-                    }
-                    (Some(right), Some(left)) => Err(error(
-                        &exec.spans[offset],
-                        format!("不可比较{} 与 {}", left.type_name(), right.type_name()),
-                    )),
+                    (Some(right), Some(left)) => match compare_numeric(&left, &right) {
+                        Some(ord) => {
+                            self.stack.push(VmValue::Bool(matches!(
+                                ord,
+                                Ordering::Less | Ordering::Equal
+                            )));
+                            Ok(())
+                        }
+                        None => Err(error(
+                            &exec.spans[offset],
+                            format!("不可比较{} 与 {}", left.type_name(), right.type_name()),
+                        )),
+                    },
                     _ => Err(error(&exec.spans[offset], "值栈为空")),
                 },
                 ExecOp::JumpIfFalse(target) => match self.stack.last() {
@@ -3947,7 +4156,9 @@ impl Vm {
                 {
                     let builtin = match expected {
                         "任意" => Some(true),
-                        "数" => Some(matches!(value, VmValue::Number(_))),
+                        "整" => Some(matches!(value, VmValue::Int(_))),
+                        "浮" => Some(matches!(value, VmValue::Number(_))),
+                        "数" => Some(matches!(value, VmValue::Int(_) | VmValue::Number(_))),
                         "文" => Some(matches!(value, VmValue::String(_))),
                         "字节串" => Some(matches!(value, VmValue::Bytes(_))),
                         "理" => Some(matches!(value, VmValue::Bool(_))),
@@ -5023,6 +5234,31 @@ impl Vm {
                 *current += *step;
                 Ok(Some(VmValue::Number(value)))
             }
+            VmIterator::IntRange {
+                current,
+                end,
+                step,
+                exhausted,
+            } => {
+                if *exhausted {
+                    return Ok(None);
+                }
+                let valid = if *step > 0 {
+                    *current < *end
+                } else {
+                    *current > *end
+                };
+                if !valid {
+                    *exhausted = true;
+                    return Ok(None);
+                }
+                let value = *current;
+                match current.checked_add(*step) {
+                    Some(next) => *current = next,
+                    None => *exhausted = true,
+                }
+                Ok(Some(VmValue::Int(value)))
+            }
             VmIterator::Object(instance) => {
                 let method = instance
                     .borrow()
@@ -5067,14 +5303,16 @@ impl Vm {
                     .as_secs_f64(),
             )),
             NativeKind::Length => match &arguments[0] {
-                VmValue::String(value) => Ok(VmValue::Number(string_char_len(value) as f64)),
-                VmValue::Bytes(value) => Ok(VmValue::Number(value.len() as f64)),
-                VmValue::List(value) => Ok(VmValue::Number(value.borrow().len() as f64)),
-                VmValue::Tuple(value) => Ok(VmValue::Number(value.len() as f64)),
-                VmValue::Map(value) => Ok(VmValue::Number(value.borrow().entries.len() as f64)),
+                VmValue::String(value) => Ok(VmValue::Int(string_char_len(value) as i64)),
+                VmValue::Bytes(value) => Ok(VmValue::Int(value.len() as i64)),
+                VmValue::List(value) => Ok(VmValue::Int(value.borrow().len() as i64)),
+                VmValue::Tuple(value) => Ok(VmValue::Int(value.len() as i64)),
+                VmValue::Map(value) => Ok(VmValue::Int(value.borrow().entries.len() as i64)),
                 value => Err(error(span, format!("“长度”不适用于{}", value.type_name()))),
             },
             NativeKind::Type => Ok(VmValue::String(arguments[0].type_name())),
+            NativeKind::ToInt => convert_to_int(&arguments[0], span).map(VmValue::Int),
+            NativeKind::ToFloat => convert_to_float(&arguments[0], span).map(VmValue::Number),
             NativeKind::Append => match &arguments[0] {
                 VmValue::List(value) => {
                     self.resources
@@ -5155,6 +5393,29 @@ impl Vm {
                 Ok(result)
             }
             NativeKind::Range | NativeKind::SteppedRange => {
+                if let (VmValue::Int(start), VmValue::Int(end)) = (&arguments[0], &arguments[1]) {
+                    let int_step = if matches!(kind, NativeKind::SteppedRange) {
+                        match &arguments[2] {
+                            VmValue::Int(step) => Some(*step),
+                            _ => None,
+                        }
+                    } else {
+                        Some(1)
+                    };
+                    if let Some(step) = int_step {
+                        if step == 0 {
+                            return Err(error(span, "范围步长不可为零"));
+                        }
+                        return Ok(VmValue::Iterator(self.alloc_iterator(
+                            VmIterator::IntRange {
+                                current: *start,
+                                end: *end,
+                                step,
+                                exhausted: false,
+                            },
+                        )));
+                    }
+                }
                 let start = number(&arguments[0], span)?;
                 let end = number(&arguments[1], span)?;
                 let step = if matches!(kind, NativeKind::SteppedRange) {
@@ -6080,14 +6341,26 @@ impl Vm {
                 Ok(VmValue::String(items.join(separator)))
             }
             Std::TextToNumber => {
-                crate::stdlib::text_to_number(vm_string(&arguments[0], "文字.转数", span)?)
-                    .map(VmValue::Number)
-                    .map_err(|message| error(span, message))
+                let text = vm_string(&arguments[0], "文字.转数", span)?;
+                let trimmed = text.trim();
+                if !trimmed.contains('.')
+                    && !trimmed.contains('e')
+                    && !trimmed.contains('E')
+                    && let Ok(int_value) = trimmed.parse::<i64>()
+                {
+                    Ok(VmValue::Int(int_value))
+                } else {
+                    crate::stdlib::text_to_number(text)
+                        .map(VmValue::Number)
+                        .map_err(|message| error(span, message))
+                }
             }
-            Std::TextFromNumber => Ok(VmValue::String(crate::stdlib::text_from_number(number(
-                &arguments[0],
-                span,
-            )?))),
+            Std::TextFromNumber => match &arguments[0] {
+                VmValue::Int(value) => Ok(VmValue::String(value.to_string())),
+                other => Ok(VmValue::String(crate::stdlib::text_from_number(number(
+                    other, span,
+                )?))),
+            },
             Std::BytesFromText => {
                 let text = vm_string(&arguments[0], "字节.从文字", span)?;
                 if text.len() > crate::stdlib::BYTES_MAX_VALUE_BYTES {
@@ -7776,11 +8049,12 @@ impl Vm {
                     .map(VmValue::String)
                     .map_err(|message| error(span, message))
             }
-            Std::Int64FromNumber => {
-                crate::stdlib_v15::int64_from_number(number(&arguments[0], span)?)
+            Std::Int64FromNumber => match &arguments[0] {
+                VmValue::Int(value) => Ok(VmValue::String(value.to_string())),
+                other => crate::stdlib_v15::int64_from_number(number(other, span)?)
                     .map(VmValue::String)
-                    .map_err(|message| error(span, message))
-            }
+                    .map_err(|message| error(span, message)),
+            },
             Std::Int64Add => crate::stdlib_v15::int64_add(
                 vm_string(&arguments[0], "整64.加", span)?,
                 vm_string(&arguments[1], "整64.加", span)?,
@@ -8120,13 +8394,9 @@ impl Vm {
         Ok(match value {
             VmValue::Nil => host_events::HostValue::Nil,
             VmValue::Bool(value) => host_events::HostValue::Bool(*value),
+            VmValue::Int(value) => host_events::HostValue::Integer(*value),
             VmValue::Number(value) if !value.is_finite() => {
                 return Err(error(span, "非有限数不可传给 ABI v2"));
-            }
-            VmValue::Number(value)
-                if value.fract() == 0.0 && value.abs() <= 9_007_199_254_740_991.0 =>
-            {
-                host_events::HostValue::Integer(*value as i64)
             }
             VmValue::Number(value) => host_events::HostValue::Number(*value),
             VmValue::String(value) => host_events::HostValue::String(value.clone()),
@@ -8177,7 +8447,7 @@ impl Vm {
         Ok(match value {
             host_events::HostValue::Nil => VmValue::Nil,
             host_events::HostValue::Bool(value) => VmValue::Bool(value),
-            host_events::HostValue::Integer(value) => VmValue::Number(value as f64),
+            host_events::HostValue::Integer(value) => VmValue::Int(value),
             host_events::HostValue::Number(value) => VmValue::Number(value),
             host_events::HostValue::String(value) => VmValue::String(value),
             host_events::HostValue::Bytes(value) => VmValue::Bytes(Rc::new(value)),
@@ -9698,10 +9968,165 @@ impl Default for Vm {
     }
 }
 
+#[inline]
+fn as_f64_numeric(value: &VmValue) -> Option<f64> {
+    match value {
+        VmValue::Int(number) => Some(*number as f64),
+        VmValue::Number(number) => Some(*number),
+        _ => None,
+    }
+}
+
+#[inline]
+fn i64_shift_amount(value: i64, span: &Span) -> Result<u32, VmError> {
+    if !(0..=63).contains(&value) {
+        return Err(coded_error(span, "BIT_SHIFT", "位移位数须为 0..=63 的整数"));
+    }
+    Ok(value as u32)
+}
+
+#[inline]
+fn cmp_int_float(i: i64, f: f64) -> Option<Ordering> {
+    if f.is_nan() {
+        return None;
+    }
+    if f < i64::MIN as f64 {
+        return Some(Ordering::Greater);
+    }
+    if f >= 9_223_372_036_854_775_808.0 {
+        return Some(Ordering::Less);
+    }
+    let trunc = f.trunc() as i64;
+    match i.cmp(&trunc) {
+        Ordering::Equal => {
+            let frac = f.fract();
+            if frac > 0.0 {
+                Some(Ordering::Less)
+            } else if frac < 0.0 {
+                Some(Ordering::Greater)
+            } else {
+                Some(Ordering::Equal)
+            }
+        }
+        other => Some(other),
+    }
+}
+
+#[inline]
+fn compare_numeric(left: &VmValue, right: &VmValue) -> Option<Ordering> {
+    match (left, right) {
+        (VmValue::Int(left), VmValue::Int(right)) => Some(left.cmp(right)),
+        (VmValue::Int(left), VmValue::Number(right)) => cmp_int_float(*left, *right),
+        (VmValue::Number(left), VmValue::Int(right)) => {
+            cmp_int_float(*right, *left).map(Ordering::reverse)
+        }
+        (VmValue::Number(left), VmValue::Number(right)) => left.partial_cmp(right),
+        _ => None,
+    }
+}
+
+fn convert_to_int(value: &VmValue, span: &Span) -> Result<i64, VmError> {
+    match value {
+        VmValue::Int(number) => Ok(*number),
+        VmValue::Number(number) => {
+            if !number.is_finite() {
+                return Err(coded_error(span, "INT_CONVERT", "非有限浮点数不可转为整"));
+            }
+            let trunc = number.trunc();
+            if trunc < i64::MIN as f64 || trunc >= 9_223_372_036_854_775_808.0 {
+                return Err(coded_error(
+                    span,
+                    "INT_OVERFLOW",
+                    "浮点数超出 64 位有符号整数范围",
+                ));
+            }
+            Ok(trunc as i64)
+        }
+        VmValue::Bool(flag) => Ok(i64::from(*flag)),
+        VmValue::String(text) => {
+            let trimmed = text.trim();
+            let (neg, body) = if let Some(rest) = trimmed.strip_prefix('-') {
+                (true, rest)
+            } else if let Some(rest) = trimmed.strip_prefix('+') {
+                (false, rest)
+            } else {
+                (false, trimmed)
+            };
+            let clean = body.replace('_', "");
+            let parsed = if let Some(hex) = clean
+                .strip_prefix("0x")
+                .or_else(|| clean.strip_prefix("0X"))
+            {
+                u64::from_str_radix(hex, 16).ok()
+            } else if let Some(bin) = clean
+                .strip_prefix("0b")
+                .or_else(|| clean.strip_prefix("0B"))
+            {
+                u64::from_str_radix(bin, 2).ok()
+            } else if let Some(oct) = clean
+                .strip_prefix("0o")
+                .or_else(|| clean.strip_prefix("0O"))
+            {
+                u64::from_str_radix(oct, 8).ok()
+            } else {
+                clean.parse::<u64>().ok()
+            };
+            let Some(magnitude) = parsed else {
+                return Err(coded_error(
+                    span,
+                    "INT_PARSE",
+                    format!("无法将“{text}”解析为 64 位整数"),
+                ));
+            };
+            if neg {
+                if magnitude == i64::MIN.unsigned_abs() {
+                    Ok(i64::MIN)
+                } else if magnitude <= i64::MAX as u64 {
+                    Ok(-(magnitude as i64))
+                } else {
+                    Err(coded_error(
+                        span,
+                        "INT_OVERFLOW",
+                        format!("“{text}”超出 64 位有符号整数范围"),
+                    ))
+                }
+            } else if magnitude <= i64::MAX as u64 {
+                Ok(magnitude as i64)
+            } else {
+                Err(coded_error(
+                    span,
+                    "INT_OVERFLOW",
+                    format!("“{text}”超出 64 位有符号整数范围"),
+                ))
+            }
+        }
+        other => Err(error(span, format!("{}不可转为整", other.type_name()))),
+    }
+}
+
+fn convert_to_float(value: &VmValue, span: &Span) -> Result<f64, VmError> {
+    match value {
+        VmValue::Int(number) => Ok(*number as f64),
+        VmValue::Number(number) if number.is_finite() => Ok(*number),
+        VmValue::Number(_) => Err(error(span, "非有限浮点数不可转为浮")),
+        VmValue::String(text) => {
+            crate::stdlib::text_to_number(text).map_err(|message| error(span, message))
+        }
+        other => Err(error(span, format!("{}不可转为浮", other.type_name()))),
+    }
+}
+
 fn values_equal(left: &VmValue, right: &VmValue) -> bool {
     match (left, right) {
         (VmValue::Nil, VmValue::Nil) => true,
         (VmValue::Bool(left), VmValue::Bool(right)) => left == right,
+        (VmValue::Int(left), VmValue::Int(right)) => left == right,
+        (VmValue::Int(left), VmValue::Number(right)) => {
+            cmp_int_float(*left, *right) == Some(Ordering::Equal)
+        }
+        (VmValue::Number(left), VmValue::Int(right)) => {
+            cmp_int_float(*right, *left) == Some(Ordering::Equal)
+        }
         (VmValue::Number(left), VmValue::Number(right)) => left == right,
         (VmValue::String(left), VmValue::String(right)) => left == right,
         (VmValue::Bytes(left), VmValue::Bytes(right)) => left == right,
@@ -9735,6 +10160,13 @@ fn values_equal(left: &VmValue, right: &VmValue) -> bool {
 
 fn compare_values_for_sort(left: &VmValue, right: &VmValue) -> Ordering {
     match (left, right) {
+        (VmValue::Int(left), VmValue::Int(right)) => left.cmp(right),
+        (VmValue::Int(left), VmValue::Number(right)) => {
+            cmp_int_float(*left, *right).unwrap_or(Ordering::Less)
+        }
+        (VmValue::Number(left), VmValue::Int(right)) => cmp_int_float(*right, *left)
+            .map(Ordering::reverse)
+            .unwrap_or(Ordering::Greater),
         (VmValue::Number(left), VmValue::Number(right)) => left.total_cmp(right),
         (VmValue::String(left), VmValue::String(right)) => left.cmp(right),
         (VmValue::Bool(left), VmValue::Bool(right)) => left.cmp(right),
@@ -9756,6 +10188,9 @@ fn compare_values_for_sort(left: &VmValue, right: &VmValue) -> Ordering {
 
 fn list_index(value: &VmValue, span: &Span) -> Result<usize, VmError> {
     match value {
+        VmValue::Int(number) if *number >= 0 => {
+            usize::try_from(*number).map_err(|_| error(span, "下标超出平台索引范围"))
+        }
         VmValue::Number(number)
             if number.is_finite() && *number >= 0.0 && number.fract() == 0.0 =>
         {
@@ -10009,7 +10444,7 @@ fn bounds(
 fn map_insert(map: &mut VmMap, key: VmValue, value: VmValue, span: &Span) -> Result<(), VmError> {
     if !matches!(
         key,
-        VmValue::Number(_) | VmValue::String(_) | VmValue::Bool(_) | VmValue::Nil
+        VmValue::Int(_) | VmValue::Number(_) | VmValue::String(_) | VmValue::Bool(_) | VmValue::Nil
     ) {
         return Err(error(span, "典键须为数、文、理或空"));
     }
@@ -10052,6 +10487,7 @@ fn parse_iterator_result(value: VmValue, span: &Span) -> Result<Option<VmValue>,
 
 fn number(value: &VmValue, span: &Span) -> Result<f64, VmError> {
     match value {
+        VmValue::Int(value) => Ok(*value as f64),
         VmValue::Number(value) if value.is_finite() => Ok(*value),
         value => Err(error(
             span,
@@ -10066,6 +10502,12 @@ fn vm_positive_u64(
     name: &str,
     span: &Span,
 ) -> Result<u64, VmError> {
+    if let VmValue::Int(n) = value {
+        if *n <= 0 {
+            return Err(error(span, format!("“{function}”之{name}须为安全正整数")));
+        }
+        return Ok(*n as u64);
+    }
     let number = number(value, span)?;
     if number <= 0.0 || number.fract() != 0.0 || number > 9_007_199_254_740_991.0 {
         return Err(error(span, format!("“{function}”之{name}须为安全正整数")));
@@ -10074,6 +10516,12 @@ fn vm_positive_u64(
 }
 
 fn vm_nonnegative_safe_u64(value: &VmValue, function: &str, span: &Span) -> Result<u64, VmError> {
+    if let VmValue::Int(n) = value {
+        if *n < 0 {
+            return Err(error(span, format!("“{function}”参数须为安全非负整数")));
+        }
+        return Ok(*n as u64);
+    }
     let number = number(value, span)?;
     if number < 0.0 || number.fract() != 0.0 || number > 9_007_199_254_740_991.0 {
         return Err(error(span, format!("“{function}”参数须为安全非负整数")));
@@ -10087,6 +10535,19 @@ fn vm_nonnegative_usize(
     maximum: usize,
     span: &Span,
 ) -> Result<usize, VmError> {
+    if let VmValue::Int(n) = value {
+        if *n >= 0
+            && let Ok(val) = usize::try_from(*n)
+            && val <= maximum
+        {
+            return Ok(val);
+        }
+        return Err(bytes_error(
+            span,
+            "BYTES_RANGE",
+            format!("“{function}”参数须为 0..={maximum} 的整数"),
+        ));
+    }
     let number = number(value, span)?;
     if number < 0.0 || number.fract() != 0.0 || number > maximum as f64 {
         return Err(bytes_error(
@@ -10259,11 +10720,17 @@ fn vm_json_to_value(json: serde_json::Value, span: &Span) -> Result<VmValue, VmE
     Ok(match json {
         serde_json::Value::Null => VmValue::Nil,
         serde_json::Value::Bool(value) => VmValue::Bool(value),
-        serde_json::Value::Number(value) => VmValue::Number(
-            value
-                .as_f64()
-                .ok_or_else(|| error(span, "JSON 数超出言序数值范围"))?,
-        ),
+        serde_json::Value::Number(value) => {
+            if let Some(int_value) = value.as_i64() {
+                VmValue::Int(int_value)
+            } else {
+                VmValue::Number(
+                    value
+                        .as_f64()
+                        .ok_or_else(|| error(span, "JSON 数超出言序数值范围"))?,
+                )
+            }
+        }
         serde_json::Value::String(value) => VmValue::String(value),
         serde_json::Value::Array(items) => VmValue::List(Rc::new(RefCell::new(
             items
@@ -10286,6 +10753,7 @@ fn vm_value_to_json(value: &VmValue, span: &Span) -> Result<serde_json::Value, V
     Ok(match value {
         VmValue::Nil => serde_json::Value::Null,
         VmValue::Bool(value) => serde_json::Value::Bool(*value),
+        VmValue::Int(value) => serde_json::Value::Number(serde_json::Number::from(*value)),
         VmValue::Number(value) => serde_json::Value::Number(
             serde_json::Number::from_f64(*value)
                 .ok_or_else(|| error(span, "非有限数不可序列化为 JSON"))?,
@@ -10338,6 +10806,7 @@ fn vm_number_sequence(value: &VmValue, function: &str, span: &Span) -> Result<Ve
         .iter()
         .enumerate()
         .map(|(index, value)| match value {
+            VmValue::Int(number) => Ok(*number as f64),
             VmValue::Number(number) if number.is_finite() => Ok(*number),
             value => Err(error(
                 span,
@@ -10653,7 +11122,7 @@ fn mark_value(value: &VmValue, marked: &mut HashSet<usize>) {
                         mark_value(predicate, marked);
                     }
                     VmIterator::Object(instance) => mark_instance(instance, marked),
-                    VmIterator::Range { .. } => {}
+                    VmIterator::Range { .. } | VmIterator::IntRange { .. } => {}
                 }
             }
         }
@@ -11124,5 +11593,38 @@ mod tests {
                 .as_deref(),
             Some("99")
         );
+    }
+
+    #[test]
+    fn abi_v2_host_value_preserves_full_64bit_integers_losslessly() {
+        let vm = Vm::silent();
+        let span = Span::synthetic();
+        let mut callbacks = Vec::new();
+        for sample in [
+            i64::MIN,
+            i64::MIN + 7,
+            -9_007_199_254_740_993,
+            0,
+            42,
+            9_007_199_254_740_993,
+            i64::MAX - 7,
+            i64::MAX,
+        ] {
+            let host = vm
+                .vm_to_host_value(&VmValue::Int(sample), &span, &mut callbacks)
+                .expect("int64 to HostValue");
+            assert_eq!(host, host_events::HostValue::Integer(sample));
+            let roundtrip = Vm::host_to_vm_value(host, &span).expect("HostValue to VmValue");
+            assert!(
+                matches!(roundtrip, VmValue::Int(actual) if actual == sample),
+                "expected VmValue::Int({sample}), got {roundtrip:?}"
+            );
+        }
+        let float_host = vm
+            .vm_to_host_value(&VmValue::Number(1.5), &span, &mut callbacks)
+            .expect("float to HostValue");
+        assert_eq!(float_host, host_events::HostValue::Number(1.5));
+        let float_back = Vm::host_to_vm_value(float_host, &span).expect("float HostValue back");
+        assert!(matches!(float_back, VmValue::Number(v) if v == 1.5));
     }
 }

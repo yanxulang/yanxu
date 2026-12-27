@@ -771,7 +771,7 @@ impl Parser {
             TokenKind::Ampersand => 8,
             TokenKind::LessLess | TokenKind::GreaterGreater | TokenKind::GreaterGreaterGreater => 9,
             TokenKind::Plus | TokenKind::Minus => 10,
-            TokenKind::Star | TokenKind::Slash | TokenKind::Percent => 11,
+            TokenKind::Star | TokenKind::Slash | TokenKind::FloorDiv | TokenKind::Percent => 11,
             _ => return None,
         })
     }
@@ -796,6 +796,17 @@ impl Parser {
             || self.matches(&TokenKind::Tilde)
         {
             let operator_token = self.previous().clone();
+            if operator_token.kind == TokenKind::Minus
+                && matches!(
+                    self.peek().kind,
+                    TokenKind::Number(value) if value == (i64::MIN.unsigned_abs() as f64)
+                )
+                && is_int_min_magnitude_token(self.peek())
+            {
+                let num_token = self.advance().clone();
+                let span = operator_token.span.through(&num_token.span);
+                return self.parsed_expr(ExprKind::Literal(Literal::Int(i64::MIN)), span, 1);
+            }
             let right = self.with_expression_depth(Self::unary)?;
             let span = operator_token.span.through(&right.expr.span);
             let depth = right.depth.saturating_add(1);
@@ -955,6 +966,9 @@ impl Parser {
             TokenKind::False => self.parsed_expr(ExprKind::Literal(Literal::Bool(false)), span, 1),
             TokenKind::True => self.parsed_expr(ExprKind::Literal(Literal::Bool(true)), span, 1),
             TokenKind::Nil => self.parsed_expr(ExprKind::Literal(Literal::Nil), span, 1),
+            TokenKind::Int(value) => {
+                self.parsed_expr(ExprKind::Literal(Literal::Int(value)), span, 1)
+            }
             TokenKind::Number(value) => {
                 self.parsed_expr(ExprKind::Literal(Literal::Number(value)), span, 1)
             }
@@ -1388,6 +1402,33 @@ impl Parser {
             span: self.previous().span.clone(),
         }
     }
+}
+
+fn is_int_min_magnitude_token(token: &Token) -> bool {
+    if token.span.line != token.span.end_line {
+        return false;
+    }
+    let Some(line) = token.span.source.line(token.span.line) else {
+        return false;
+    };
+    let slice: String = line
+        .chars()
+        .skip(token.span.column.saturating_sub(1))
+        .take(token.span.end_column.saturating_sub(token.span.column))
+        .collect();
+    if slice.is_empty() || slice.contains('.') {
+        return false;
+    }
+    if slice.starts_with("0x")
+        || slice.starts_with("0X")
+        || slice.starts_with("0b")
+        || slice.starts_with("0B")
+        || slice.starts_with("0o")
+        || slice.starts_with("0O")
+    {
+        return true;
+    }
+    !slice.contains('e') && !slice.contains('E')
 }
 
 #[cfg(test)]

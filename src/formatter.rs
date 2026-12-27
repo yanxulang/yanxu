@@ -436,7 +436,9 @@ fn binary_precedence(operator: &TokenKind) -> Precedence {
             Precedence::Shift
         }
         TokenKind::Plus | TokenKind::Minus => Precedence::Term,
-        TokenKind::Star | TokenKind::Slash | TokenKind::Percent => Precedence::Factor,
+        TokenKind::Star | TokenKind::Slash | TokenKind::FloorDiv | TokenKind::Percent => {
+            Precedence::Factor
+        }
         _ => Precedence::Lowest,
     }
 }
@@ -1464,8 +1466,9 @@ impl Formatter {
         }
         match &expression.kind {
             ExprKind::Literal(literal) => match literal {
+                Literal::Int(number) => self.output.push_str(&number.to_string()),
                 Literal::Number(number) if number.fract() == 0.0 => {
-                    self.output.push_str(&format!("{number:.0}"));
+                    self.output.push_str(&format!("{number:.1}"));
                 }
                 Literal::Number(number) => self.output.push_str(&number.to_string()),
                 Literal::String(text) => {
@@ -1780,6 +1783,7 @@ fn operator_text(operator: &TokenKind) -> &'static str {
         TokenKind::Minus => "减",
         TokenKind::Star => "乘",
         TokenKind::Slash => "除",
+        TokenKind::FloorDiv => "整除",
         TokenKind::Percent => "%",
         TokenKind::Ampersand => "&",
         TokenKind::Pipe => "|",

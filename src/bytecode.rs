@@ -23,6 +23,7 @@ const BYTECODE_FORMAT_UNSUPPORTED_CODE: &str = "BYTECODE_FORMAT_UNSUPPORTED";
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum Constant {
+    Int(i64),
     Number(f64),
     String(String),
     Bool(bool),
@@ -98,6 +99,7 @@ pub enum Instruction {
     Subtract,
     Multiply,
     Divide,
+    FloorDiv,
     Modulo,
     BitAnd,
     BitOr,
@@ -536,6 +538,7 @@ impl Compiler {
             TokenKind::Minus => Instruction::Subtract,
             TokenKind::Star => Instruction::Multiply,
             TokenKind::Slash => Instruction::Divide,
+            TokenKind::FloorDiv => Instruction::FloorDiv,
             TokenKind::Percent => Instruction::Modulo,
             TokenKind::Ampersand => Instruction::BitAnd,
             TokenKind::Pipe => Instruction::BitOr,
@@ -992,6 +995,7 @@ impl Compiler {
         match &expression.kind {
             ExprKind::Literal(literal) => {
                 let value = match literal {
+                    Literal::Int(value) => Constant::Int(*value),
                     Literal::Number(value) => Constant::Number(*value),
                     Literal::String(value) => Constant::String(value.clone()),
                     Literal::Bool(value) => Constant::Bool(*value),
