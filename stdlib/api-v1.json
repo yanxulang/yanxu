@@ -14,7 +14,9 @@
         {"name":"查找","signature":"法（文，文）：数?"},{"name":"比较","signature":"法（文，文）：数"},
         {"name":"大写","signature":"法（文）：文"},{"name":"小写","signature":"法（文）：文"},
         {"name":"字符列","signature":"法（文）：列<文>"},
-        {"name":"联结","signature":"法（列<文>|元<文>，文）：文","errors":["非文字元素"]}
+        {"name":"联结","signature":"法（列<文>|元<文>，文）：文","errors":["非文字元素"]},
+        {"name":"转数","signature":"法（文）：数","errors":["非法数值"]},
+        {"name":"从数","signature":"法（数）：文"}
       ]
     },
     {
@@ -27,7 +29,11 @@
         {"name":"拼接","signature":"法（字节串，字节串）：字节串","errors":["BYTES_LIMIT"]},
         {"name":"查找","signature":"法（字节串，字节串）：数?"},
         {"name":"从数列","signature":"法（列<数>）：字节串","errors":["BYTES_VALUE","BYTES_LIMIT"]},
-        {"name":"转数列","signature":"法（字节串）：列<数>"}
+        {"name":"转数列","signature":"法（字节串）：列<数>"},
+        {"name":"Gzip压缩","signature":"法（字节串）：字节串","errors":["BYTES_LIMIT","BYTES_COMPRESS"]},
+        {"name":"Gzip解压","signature":"法（字节串）：字节串","errors":["BYTES_LIMIT","BYTES_COMPRESS"]},
+        {"name":"Tar打包","signature":"法（典<文，字节串>）：字节串","errors":["BYTES_LIMIT","BYTES_ARCHIVE"]},
+        {"name":"Tar解包","signature":"法（字节串）：典<文，字节串>","errors":["BYTES_LIMIT","BYTES_ARCHIVE"]}
       ]
     },
     {
@@ -64,7 +70,11 @@
         {"name":"创建目录","signature":"法（文）：空","errors":["权限","I/O"]},
         {"name":"删除","signature":"法（文，递归：理）：空","errors":["权限","I/O","特殊文件"]},
         {"name":"快照","signature":"法（列<文>）：典<文，文>","errors":["权限","I/O"]},
-        {"name":"检测变更","signature":"法（列<文>，典<文，文>）：典<文，任意>","errors":["权限","I/O"]}
+        {"name":"检测变更","signature":"法（列<文>，典<文，文>）：典<文，任意>","errors":["权限","I/O"]},
+        {"name":"重命名","signature":"法（文，文）：空","errors":["权限","I/O"]},
+        {"name":"复制","signature":"法（文，文）：数","errors":["权限","I/O"]},
+        {"name":"临时目录","signature":"法（）：文"},
+        {"name":"设权限","signature":"法（文，数）：空","errors":["权限","I/O","模式无效"]}
       ]
     },
     {
@@ -134,7 +144,16 @@
     {
       "name": "进程", "permissions": ["process"], "platforms": ["native"], "deterministic": false,
       "members": [
-        {"name":"执行","signature":"法（程序：文，参数：列<文>，工作目录：文?，超时毫秒：数）：典<文，任意>","errors":["PROCESS_PROGRAM","PROCESS_SPAWN","PROCESS_WAIT","PROCESS_TIMEOUT","PROCESS_LIMIT","PROCESS_READ","PROCESS_UTF8","PROCESS_UNSUPPORTED"]}
+        {"name":"执行","signature":"法（程序：文，参数：列<文>，工作目录：文?，超时毫秒：数）：典<文，任意>","errors":["PROCESS_PROGRAM","PROCESS_SPAWN","PROCESS_WAIT","PROCESS_TIMEOUT","PROCESS_LIMIT","PROCESS_READ","PROCESS_UTF8","PROCESS_UNSUPPORTED"]},
+        {"name":"执行带输入","signature":"法（程序：文，参数：列<文>，工作目录：文?，标准输入：文，超时毫秒：数）：典<文，任意>","errors":["PROCESS_PROGRAM","PROCESS_SPAWN","PROCESS_WAIT","PROCESS_TIMEOUT","PROCESS_LIMIT","PROCESS_READ","PROCESS_UTF8","PROCESS_UNSUPPORTED"]},
+        {"name":"退出","signature":"法（状态码：数）：空","errors":["PROCESS_EXIT"]},
+        {"name":"标准输出写","signature":"法（文）：空"},
+        {"name":"标准错误写","signature":"法（文）：空"},
+        {"name":"读取标准输入","signature":"法（）：文","errors":["PROCESS_READ","PROCESS_LIMIT","PROCESS_UTF8"]},
+        {"name":"读取一行","signature":"法（）：文?","errors":["PROCESS_READ","PROCESS_LIMIT","PROCESS_UTF8"]},
+        {"name":"是否终端","signature":"法（）：理"},
+        {"name":"监听中断","signature":"法（）：空"},
+        {"name":"已收中断","signature":"法（）：理"}
       ]
     },
     {
@@ -149,6 +168,7 @@
       "name": "哈希", "permissions": [], "platforms": ["all"], "deterministic": true,
       "members": [
         {"name":"SHA256","signature":"法（文）：文"},
+        {"name":"SHA256字节","signature":"法（字节串）：文"},
         {"name":"HMACSHA256","signature":"法（密钥：字节串，正文：字节串）：字节串","errors":["BYTES_CRYPTO"]},
         {"name":"恒时相等","signature":"法（字节串，字节串）：理"}
       ]
@@ -157,6 +177,7 @@
       "name": "编码", "permissions": [], "platforms": ["all"], "deterministic": true,
       "members": [
         {"name":"十六进制","signature":"法（文）：文"},{"name":"解十六进制","signature":"法（文）：文","errors":["非法十六进制","非 UTF-8"]},
+        {"name":"十六进制字节","signature":"法（字节串）：文"},{"name":"解十六进制字节","signature":"法（文）：字节串","errors":["非法十六进制","BYTES_LIMIT"]},
         {"name":"百分号","signature":"法（文）：文"},{"name":"解百分号","signature":"法（文）：文","errors":["非法百分号编码","非 UTF-8"]}
       ]
     },
@@ -215,7 +236,11 @@
         {"name":"编码","signature":"法（文）：文"},
         {"name":"解码","signature":"法（文）：文","errors":["非法 Base64","非 UTF-8"]},
         {"name":"网址编码","signature":"法（文）：文"},
-        {"name":"解网址编码","signature":"法（文）：文","errors":["非法 URL 安全 Base64","非 UTF-8"]}
+        {"name":"解网址编码","signature":"法（文）：文","errors":["非法 URL 安全 Base64","非 UTF-8"]},
+        {"name":"编码字节","signature":"法（字节串）：文"},
+        {"name":"解码字节","signature":"法（文）：字节串","errors":["非法 Base64","BYTES_LIMIT"]},
+        {"name":"网址编码字节","signature":"法（字节串）：文"},
+        {"name":"解网址编码字节","signature":"法（文）：字节串","errors":["非法 URL 安全 Base64","BYTES_LIMIT"]}
       ]
     },
     {
@@ -223,6 +248,8 @@
       "members": [
         {"name":"匹配","signature":"法（模式：文，文字：文）：理","errors":["非法模式"]},
         {"name":"首项","signature":"法（模式：文，文字：文）：文?","errors":["非法模式"]},
+        {"name":"查找全部","signature":"法（模式：文，文字：文）：列<文>","errors":["非法模式"]},
+        {"name":"捕获","signature":"法（模式：文，文字：文）：列<文?>?","errors":["非法模式"]},
         {"name":"替换全部","signature":"法（模式：文，文字：文，替换：文）：文","errors":["非法模式"]},
         {"name":"分割","signature":"法（模式：文，文字：文）：列<文>","errors":["非法模式"]}
       ]

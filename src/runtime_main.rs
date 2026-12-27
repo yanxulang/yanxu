@@ -66,6 +66,12 @@ fn main() -> ExitCode {
     vm.set_arguments(args);
     match vm.execute_application(&archive) {
         Ok(_) => ExitCode::SUCCESS,
-        Err(error) => fail(error.to_string()),
+        Err(error) => {
+            if let Some(code) = error.process_exit_code() {
+                ExitCode::from((code & 0xff) as u8)
+            } else {
+                fail(error.to_string())
+            }
+        }
     }
 }

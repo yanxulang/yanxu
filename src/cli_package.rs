@@ -143,7 +143,13 @@ pub(crate) fn package_run(path: &str, arguments: &[String]) -> ExitCode {
     interpreter.set_arguments(arguments.to_vec());
     match run_file_with(&mut interpreter, entry) {
         Ok(_) => ExitCode::SUCCESS,
-        Err(error) => fail(error.to_string()),
+        Err(error) => {
+            if let Some(code) = error.process_exit_code() {
+                ExitCode::from((code & 0xff) as u8)
+            } else {
+                fail(error.to_string())
+            }
+        }
     }
 }
 
@@ -360,7 +366,13 @@ pub(crate) fn run_archive(
     vm.set_arguments(arguments.to_vec());
     match vm.execute_application(archive) {
         Ok(_) => ExitCode::SUCCESS,
-        Err(error) => fail(error.to_string()),
+        Err(error) => {
+            if let Some(code) = error.process_exit_code() {
+                ExitCode::from((code & 0xff) as u8)
+            } else {
+                fail(error.to_string())
+            }
+        }
     }
 }
 

@@ -69,6 +69,15 @@ impl fmt::Display for YanxuError {
 
 impl std::error::Error for YanxuError {}
 
+impl YanxuError {
+    pub fn process_exit_code(&self) -> Option<i32> {
+        match self {
+            Self::Runtime(error) => error.process_exit_code(),
+            _ => None,
+        }
+    }
+}
+
 pub fn parse(source: &str) -> Result<Vec<ast::Stmt>, YanxuError> {
     parse_named(source, "<文句>")
 }
