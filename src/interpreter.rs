@@ -55,6 +55,9 @@ enum GuardedNative {
     RemovePath,
     FileSnapshot,
     FileDetectChanges,
+    FileRename,
+    FileCopy,
+    FileSetMode,
     HttpGet,
     HttpPost,
     HttpRequest,
@@ -81,6 +84,9 @@ enum GuardedNative {
     EnvExists,
     Arguments,
     ProcessRun,
+    ProcessRunWithStdin,
+    ProcessStdoutWrite,
+    ProcessStderrWrite,
     ResourceReadBytes,
     ResourceReadText,
     ResourceList,
@@ -287,6 +293,14 @@ impl RuntimeError {
     fn with_frame(mut self, frame: impl Into<String>) -> Self {
         self.frames.push(frame.into());
         self
+    }
+
+    pub fn process_exit_code(&self) -> Option<i32> {
+        if self.code == "PROCESS_EXIT" {
+            self.message.trim().parse::<i32>().ok()
+        } else {
+            None
+        }
     }
 
     fn at(mut self, span: Span) -> Self {
@@ -1571,6 +1585,7 @@ impl Interpreter {
                 let try_env = self.child_env(env.clone());
                 match self.execute_statements(try_branch, try_env) {
                     Ok(control) => Ok(control),
+                    Err(error) if error.process_exit_code().is_some() => Err(error),
                     Err(error) => {
                         let catch_env = self.child_env(env);
                         let error_value = Value::Error(Rc::new(YanxuErrorValue {
@@ -2141,6 +2156,41 @@ impl Interpreter {
                     ("删除", to_list(diff.removed)),
                 ]))
             }
+            GuardedNative::FileRename => {
+                let source = string_argument(arguments, 0, "文件.重命名")?;
+                let target = string_argument(arguments, 1, "文件.重命名")?;
+                self.permissions
+                    .check_file(Path::new(source))
+                    .map_err(|error| RuntimeError::new(error.to_string()))?;
+                self.permissions
+                    .check_file(Path::new(target))
+                    .map_err(|error| RuntimeError::new(error.to_string()))?;
+                crate::stdlib::rename_path(Path::new(source), Path::new(target))
+                    .map_err(RuntimeError::new)?;
+                Ok(Value::Nil)
+            }
+            GuardedNative::FileCopy => {
+                let source = string_argument(arguments, 0, "文件.复制")?;
+                let target = string_argument(arguments, 1, "文件.复制")?;
+                self.permissions
+                    .check_file(Path::new(source))
+                    .map_err(|error| RuntimeError::new(error.to_string()))?;
+                self.permissions
+                    .check_file(Path::new(target))
+                    .map_err(|error| RuntimeError::new(error.to_string()))?;
+                let copied = crate::stdlib::copy_file(Path::new(source), Path::new(target))
+                    .map_err(RuntimeError::new)?;
+                Ok(Value::Number(copied as f64))
+            }
+            GuardedNative::FileSetMode => {
+                let path = string_argument(arguments, 0, "文件.设权限")?;
+                let mode = number_argument(arguments, 1, "文件.设权限")?;
+                self.permissions
+                    .check_file(Path::new(path))
+                    .map_err(|error| RuntimeError::new(error.to_string()))?;
+                crate::stdlib::set_file_mode(Path::new(path), mode).map_err(RuntimeError::new)?;
+                Ok(Value::Nil)
+            }
             GuardedNative::HttpGet => {
                 native_http_get(arguments, &self.permissions, self.resources.host_limits())
             }
@@ -2218,6 +2268,31 @@ impl Interpreter {
                     .check_process()
                     .map_err(|error| RuntimeError::new(error.to_string()))?;
                 native_process_run(arguments)
+            }
+            GuardedNative::ProcessRunWithStdin => {
+                self.permissions
+                    .check_process()
+                    .map_err(|error| RuntimeError::new(error.to_string()))?;
+                native_process_run_with_stdin(arguments)
+            }
+            GuardedNative::ProcessStdoutWrite => {
+                let text = string_argument(arguments, 0, "进程.标准输出写")?.to_owned();
+                if self.echo {
+                    let mut stdout = std::io::stdout().lock();
+                    let _ = stdout.write_all(text.as_bytes());
+                    let _ = stdout.flush();
+                }
+                self.output.push(text);
+                Ok(Value::Nil)
+            }
+            GuardedNative::ProcessStderrWrite => {
+                let text = string_argument(arguments, 0, "进程.标准错误写")?;
+                if self.echo {
+                    let mut stderr = std::io::stderr().lock();
+                    let _ = stderr.write_all(text.as_bytes());
+                    let _ = stderr.flush();
+                }
+                Ok(Value::Nil)
             }
             GuardedNative::ResourceReadBytes | GuardedNative::ResourceReadText => {
                 let requested = string_argument(arguments, 0, "资源.读取")?;
@@ -3279,6 +3354,14 @@ fn standard_module(name: &str) -> Result<Rc<YanxuModule>, RuntimeError> {
             define_export_native(&environment, &mut exports, "小写", 1, native_lowercase);
             define_export_native(&environment, &mut exports, "字符列", 1, native_characters);
             define_export_native(&environment, &mut exports, "联结", 2, native_join);
+            define_export_native(&environment, &mut exports, "转数", 1, native_text_to_number);
+            define_export_native(
+                &environment,
+                &mut exports,
+                "从数",
+                1,
+                native_text_from_number,
+            );
         }
         "字节" => {
             define_export_native(
@@ -3312,6 +3395,34 @@ fn standard_module(name: &str) -> Result<Rc<YanxuModule>, RuntimeError> {
                 "转数列",
                 1,
                 native_bytes_to_numbers,
+            );
+            define_export_native(
+                &environment,
+                &mut exports,
+                "Gzip压缩",
+                1,
+                native_bytes_gzip_compress,
+            );
+            define_export_native(
+                &environment,
+                &mut exports,
+                "Gzip解压",
+                1,
+                native_bytes_gzip_decompress,
+            );
+            define_export_native(
+                &environment,
+                &mut exports,
+                "Tar打包",
+                1,
+                native_bytes_tar_pack,
+            );
+            define_export_native(
+                &environment,
+                &mut exports,
+                "Tar解包",
+                1,
+                native_bytes_tar_unpack,
             );
         }
         "时间" => {
@@ -3364,6 +3475,9 @@ fn standard_module(name: &str) -> Result<Rc<YanxuModule>, RuntimeError> {
                 ("删除", 2, GuardedNative::RemovePath),
                 ("快照", 1, GuardedNative::FileSnapshot),
                 ("检测变更", 2, GuardedNative::FileDetectChanges),
+                ("重命名", 2, GuardedNative::FileRename),
+                ("复制", 2, GuardedNative::FileCopy),
+                ("设权限", 2, GuardedNative::FileSetMode),
             ] {
                 define_export_intrinsic(
                     &environment,
@@ -3373,6 +3487,13 @@ fn standard_module(name: &str) -> Result<Rc<YanxuModule>, RuntimeError> {
                     NativeKind::Guarded(function),
                 );
             }
+            define_export_native(
+                &environment,
+                &mut exports,
+                "临时目录",
+                0,
+                native_file_temp_dir,
+            );
         }
         "JSON" | "json" => {
             define_export_native(&environment, &mut exports, "解析", 1, native_json_parse);
@@ -3521,6 +3642,63 @@ fn standard_module(name: &str) -> Result<Rc<YanxuModule>, RuntimeError> {
                 4,
                 NativeKind::Guarded(GuardedNative::ProcessRun),
             );
+            define_export_intrinsic(
+                &environment,
+                &mut exports,
+                "执行带输入",
+                5,
+                NativeKind::Guarded(GuardedNative::ProcessRunWithStdin),
+            );
+            define_export_native(&environment, &mut exports, "退出", 1, native_process_exit);
+            define_export_intrinsic(
+                &environment,
+                &mut exports,
+                "标准输出写",
+                1,
+                NativeKind::Guarded(GuardedNative::ProcessStdoutWrite),
+            );
+            define_export_intrinsic(
+                &environment,
+                &mut exports,
+                "标准错误写",
+                1,
+                NativeKind::Guarded(GuardedNative::ProcessStderrWrite),
+            );
+            define_export_native(
+                &environment,
+                &mut exports,
+                "读取标准输入",
+                0,
+                native_process_read_stdin,
+            );
+            define_export_native(
+                &environment,
+                &mut exports,
+                "读取一行",
+                0,
+                native_process_read_line,
+            );
+            define_export_native(
+                &environment,
+                &mut exports,
+                "是否终端",
+                0,
+                native_process_is_tty,
+            );
+            define_export_native(
+                &environment,
+                &mut exports,
+                "监听中断",
+                0,
+                native_process_watch_interrupt,
+            );
+            define_export_native(
+                &environment,
+                &mut exports,
+                "已收中断",
+                0,
+                native_process_interrupt_received,
+            );
         }
         "资源" => {
             for (name, function) in [
@@ -3539,6 +3717,13 @@ fn standard_module(name: &str) -> Result<Rc<YanxuModule>, RuntimeError> {
         }
         "哈希" => {
             define_export_native(&environment, &mut exports, "SHA256", 1, native_sha256);
+            define_export_native(
+                &environment,
+                &mut exports,
+                "SHA256字节",
+                1,
+                native_sha256_bytes,
+            );
             define_export_native(
                 &environment,
                 &mut exports,
@@ -3562,6 +3747,20 @@ fn standard_module(name: &str) -> Result<Rc<YanxuModule>, RuntimeError> {
                 "解十六进制",
                 1,
                 native_hex_decode,
+            );
+            define_export_native(
+                &environment,
+                &mut exports,
+                "十六进制字节",
+                1,
+                native_hex_encode_bytes,
+            );
+            define_export_native(
+                &environment,
+                &mut exports,
+                "解十六进制字节",
+                1,
+                native_hex_decode_bytes,
             );
             define_export_native(
                 &environment,
@@ -3682,10 +3881,46 @@ fn standard_module(name: &str) -> Result<Rc<YanxuModule>, RuntimeError> {
                 1,
                 native_base64_url_decode,
             );
+            define_export_native(
+                &environment,
+                &mut exports,
+                "编码字节",
+                1,
+                native_base64_encode_bytes,
+            );
+            define_export_native(
+                &environment,
+                &mut exports,
+                "解码字节",
+                1,
+                native_base64_decode_bytes,
+            );
+            define_export_native(
+                &environment,
+                &mut exports,
+                "网址编码字节",
+                1,
+                native_base64_url_encode_bytes,
+            );
+            define_export_native(
+                &environment,
+                &mut exports,
+                "解网址编码字节",
+                1,
+                native_base64_url_decode_bytes,
+            );
         }
         "正则" => {
             define_export_native(&environment, &mut exports, "匹配", 2, native_regex_is_match);
             define_export_native(&environment, &mut exports, "首项", 2, native_regex_first);
+            define_export_native(
+                &environment,
+                &mut exports,
+                "查找全部",
+                2,
+                native_regex_find_all,
+            );
+            define_export_native(&environment, &mut exports, "捕获", 2, native_regex_captures);
             define_export_native(
                 &environment,
                 &mut exports,
@@ -3970,6 +4205,258 @@ fn native_process_run(arguments: &[Value]) -> Result<Value, RuntimeError> {
         ("标准输出", Value::String(output.stdout)),
         ("标准错误", Value::String(output.stderr)),
     ]))
+}
+
+fn native_process_run_with_stdin(arguments: &[Value]) -> Result<Value, RuntimeError> {
+    let program = string_argument(arguments, 0, "进程.执行带输入")?;
+    let process_arguments = string_sequence_argument(arguments, 1, "进程.执行带输入")?;
+    let directory = match &arguments[2] {
+        Value::Nil => None,
+        Value::String(directory) => Some(directory.as_str()),
+        value => {
+            return Err(RuntimeError::new(format!(
+                "“进程.执行带输入”第三参数须为文或空，不可为{}",
+                value.type_name()
+            )));
+        }
+    };
+    let stdin_input = string_argument(arguments, 3, "进程.执行带输入")?;
+    let timeout = nonnegative_safe_u64_argument(arguments, 4, "进程.执行带输入")?;
+    let output = crate::stdlib::process_run_with_stdin(
+        program,
+        &process_arguments,
+        directory,
+        stdin_input,
+        timeout,
+    )
+    .map_err(RuntimeError::new)?;
+    Ok(string_key_map(vec![
+        ("状态", Value::Number(f64::from(output.status))),
+        ("成功", Value::Bool(output.success)),
+        ("标准输出", Value::String(output.stdout)),
+        ("标准错误", Value::String(output.stderr)),
+    ]))
+}
+
+fn native_process_exit(arguments: &[Value]) -> Result<Value, RuntimeError> {
+    let raw = number_argument(arguments, 0, "进程.退出")?;
+    if !raw.is_finite() || raw.fract() != 0.0 || !(0.0..=255.0).contains(&raw) {
+        return Err(RuntimeError::new(
+            "“进程.退出”状态码须为 0..=255 之间的整数",
+        ));
+    }
+    Err(RuntimeError::coded(
+        "PROCESS_EXIT",
+        (raw as i32).to_string(),
+    ))
+}
+
+fn native_process_read_stdin(_: &[Value]) -> Result<Value, RuntimeError> {
+    crate::stdlib::process_read_stdin()
+        .map(Value::String)
+        .map_err(RuntimeError::new)
+}
+
+fn native_process_read_line(_: &[Value]) -> Result<Value, RuntimeError> {
+    crate::stdlib::process_read_stdin_line()
+        .map(optional_string)
+        .map_err(RuntimeError::new)
+}
+
+fn native_process_is_tty(_: &[Value]) -> Result<Value, RuntimeError> {
+    Ok(Value::Bool(crate::stdlib::process_is_tty()))
+}
+
+fn native_process_watch_interrupt(_: &[Value]) -> Result<Value, RuntimeError> {
+    crate::stdlib::process_install_interrupt_handler();
+    Ok(Value::Nil)
+}
+
+fn native_process_interrupt_received(_: &[Value]) -> Result<Value, RuntimeError> {
+    Ok(Value::Bool(crate::stdlib::process_interrupt_received()))
+}
+
+fn native_file_temp_dir(_: &[Value]) -> Result<Value, RuntimeError> {
+    Ok(Value::String(crate::stdlib::temp_dir_path()))
+}
+
+fn native_text_to_number(arguments: &[Value]) -> Result<Value, RuntimeError> {
+    crate::stdlib::text_to_number(string_argument(arguments, 0, "文字.转数")?)
+        .map(Value::Number)
+        .map_err(RuntimeError::new)
+}
+
+fn native_text_from_number(arguments: &[Value]) -> Result<Value, RuntimeError> {
+    Ok(Value::String(crate::stdlib::text_from_number(
+        number_argument(arguments, 0, "文字.从数")?,
+    )))
+}
+
+fn native_sha256_bytes(arguments: &[Value]) -> Result<Value, RuntimeError> {
+    let bytes = bytes_argument(arguments, 0, "哈希.SHA256字节")?;
+    Ok(Value::String(crate::stdlib::sha256_bytes(&bytes)))
+}
+
+fn native_hex_encode_bytes(arguments: &[Value]) -> Result<Value, RuntimeError> {
+    let bytes = bytes_argument(arguments, 0, "编码.十六进制字节")?;
+    Ok(Value::String(crate::stdlib::hex_encode_bytes(&bytes)))
+}
+
+fn native_hex_decode_bytes(arguments: &[Value]) -> Result<Value, RuntimeError> {
+    crate::stdlib::hex_decode_bytes(string_argument(arguments, 0, "编码.解十六进制字节")?)
+        .map(|bytes| Value::Bytes(Rc::new(bytes)))
+        .map_err(|message| {
+            if message.starts_with("BYTES_LIMIT") {
+                RuntimeError::bytes("BYTES_LIMIT", message)
+            } else {
+                RuntimeError::new(message)
+            }
+        })
+}
+
+fn native_base64_encode_bytes(arguments: &[Value]) -> Result<Value, RuntimeError> {
+    let bytes = bytes_argument(arguments, 0, "Base64.编码字节")?;
+    Ok(Value::String(crate::stdlib::base64_encode_bytes(&bytes)))
+}
+
+fn native_base64_decode_bytes(arguments: &[Value]) -> Result<Value, RuntimeError> {
+    crate::stdlib::base64_decode_bytes(string_argument(arguments, 0, "Base64.解码字节")?)
+        .map(|bytes| Value::Bytes(Rc::new(bytes)))
+        .map_err(|message| {
+            if message.starts_with("BYTES_LIMIT") {
+                RuntimeError::bytes("BYTES_LIMIT", message)
+            } else {
+                RuntimeError::new(message)
+            }
+        })
+}
+
+fn native_base64_url_encode_bytes(arguments: &[Value]) -> Result<Value, RuntimeError> {
+    let bytes = bytes_argument(arguments, 0, "Base64.网址编码字节")?;
+    Ok(Value::String(crate::stdlib::base64_url_encode_bytes(
+        &bytes,
+    )))
+}
+
+fn native_base64_url_decode_bytes(arguments: &[Value]) -> Result<Value, RuntimeError> {
+    crate::stdlib::base64_url_decode_bytes(string_argument(arguments, 0, "Base64.解网址编码字节")?)
+        .map(|bytes| Value::Bytes(Rc::new(bytes)))
+        .map_err(|message| {
+            if message.starts_with("BYTES_LIMIT") {
+                RuntimeError::bytes("BYTES_LIMIT", message)
+            } else {
+                RuntimeError::new(message)
+            }
+        })
+}
+
+fn native_bytes_gzip_compress(arguments: &[Value]) -> Result<Value, RuntimeError> {
+    let bytes = bytes_argument(arguments, 0, "字节.Gzip压缩")?;
+    crate::stdlib::gzip_compress(&bytes)
+        .map(|out| Value::Bytes(Rc::new(out)))
+        .map_err(|message| {
+            let code = if message.starts_with("BYTES_LIMIT") {
+                "BYTES_LIMIT"
+            } else {
+                "BYTES_COMPRESS"
+            };
+            RuntimeError::bytes(code, message)
+        })
+}
+
+fn native_bytes_gzip_decompress(arguments: &[Value]) -> Result<Value, RuntimeError> {
+    let bytes = bytes_argument(arguments, 0, "字节.Gzip解压")?;
+    crate::stdlib::gzip_decompress(&bytes)
+        .map(|out| Value::Bytes(Rc::new(out)))
+        .map_err(|message| {
+            let code = if message.starts_with("BYTES_LIMIT") {
+                "BYTES_LIMIT"
+            } else {
+                "BYTES_COMPRESS"
+            };
+            RuntimeError::bytes(code, message)
+        })
+}
+
+fn native_bytes_tar_pack(arguments: &[Value]) -> Result<Value, RuntimeError> {
+    let Value::Map(map) = &arguments[0] else {
+        return Err(RuntimeError::new(format!(
+            "“字节.Tar打包”须收典，不可收{}",
+            arguments[0].type_name()
+        )));
+    };
+    let mut entries = std::collections::BTreeMap::new();
+    for (key, value) in &map.borrow().entries {
+        let Value::String(name) = key else {
+            return Err(RuntimeError::new(format!(
+                "“字节.Tar打包”键须为文，不可为{}",
+                key.type_name()
+            )));
+        };
+        let Value::Bytes(data) = value else {
+            return Err(RuntimeError::new(format!(
+                "“字节.Tar打包”值须为字节串，不可为{}",
+                value.type_name()
+            )));
+        };
+        entries.insert(name.clone(), data.as_ref().clone());
+    }
+    crate::stdlib::tar_pack(&entries)
+        .map(|out| Value::Bytes(Rc::new(out)))
+        .map_err(|message| {
+            let code = if message.starts_with("BYTES_LIMIT") {
+                "BYTES_LIMIT"
+            } else {
+                "BYTES_ARCHIVE"
+            };
+            RuntimeError::bytes(code, message)
+        })
+}
+
+fn native_bytes_tar_unpack(arguments: &[Value]) -> Result<Value, RuntimeError> {
+    let bytes = bytes_argument(arguments, 0, "字节.Tar解包")?;
+    let entries = crate::stdlib::tar_unpack(&bytes).map_err(|message| {
+        let code = if message.starts_with("BYTES_LIMIT") {
+            "BYTES_LIMIT"
+        } else {
+            "BYTES_ARCHIVE"
+        };
+        RuntimeError::bytes(code, message)
+    })?;
+    let map_entries = entries
+        .into_iter()
+        .map(|(name, data)| (Value::String(name), Value::Bytes(Rc::new(data))))
+        .collect();
+    Ok(Value::Map(Rc::new(RefCell::new(YanxuMap {
+        entries: map_entries,
+    }))))
+}
+
+fn native_regex_find_all(arguments: &[Value]) -> Result<Value, RuntimeError> {
+    crate::stdlib::regex_find_all(
+        string_argument(arguments, 0, "正则.查找全部")?,
+        string_argument(arguments, 1, "正则.查找全部")?,
+    )
+    .map(|items| {
+        Value::List(Rc::new(RefCell::new(
+            items.into_iter().map(Value::String).collect(),
+        )))
+    })
+    .map_err(RuntimeError::new)
+}
+
+fn native_regex_captures(arguments: &[Value]) -> Result<Value, RuntimeError> {
+    crate::stdlib::regex_captures(
+        string_argument(arguments, 0, "正则.捕获")?,
+        string_argument(arguments, 1, "正则.捕获")?,
+    )
+    .map(|captures| match captures {
+        Some(groups) => Value::List(Rc::new(RefCell::new(
+            groups.into_iter().map(optional_string).collect(),
+        ))),
+        None => Value::Nil,
+    })
+    .map_err(RuntimeError::new)
 }
 
 fn native_sha256(arguments: &[Value]) -> Result<Value, RuntimeError> {

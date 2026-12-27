@@ -8,9 +8,12 @@ use base64::Engine as _;
 use hmac::{Hmac, Mac};
 use regex::Regex;
 use sha2::{Digest, Sha256};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::OsString;
-use std::io::Read;
+use std::io::{IsTerminal, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use url::Url;
 
 pub const API_MANIFEST_SCHEMA_VERSION: u32 = 1;
@@ -19,6 +22,10 @@ const _: () = assert!(BYTES_MAX_VALUE_BYTES as u64 == crate::budget::MAX_BYTE_VA
 pub const SECURE_RANDOM_MAX_BYTES: usize = 1024 * 1024;
 pub const PROCESS_MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 pub const PROCESS_MAX_TIMEOUT_MILLIS: u64 = 24 * 60 * 60 * 1_000;
+
+static PROCESS_INTERRUPT_RECEIVED: AtomicBool = AtomicBool::new(false);
+#[cfg(any(unix, windows))]
+static PROCESS_INTERRUPT_INSTALLED: std::sync::Once = std::sync::Once::new();
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessOutput {
@@ -31,12 +38,11 @@ pub struct ProcessOutput {
 pub fn api_manifest() -> Result<serde_json::Value, serde_json::Error> {
     serde_json::from_str(include_str!("../stdlib/api-v1.json"))
 }
-#[cfg(not(target_family = "wasm"))]
-use std::io::Write;
+
 #[cfg(not(target_family = "wasm"))]
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 #[cfg(not(target_family = "wasm"))]
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
 #[cfg(not(target_family = "wasm"))]
 use std::sync::{Arc, Mutex, mpsc};
 #[cfg(not(target_family = "wasm"))]
@@ -44,11 +50,142 @@ use std::thread;
 #[cfg(not(target_family = "wasm"))]
 use std::time::{Duration, Instant};
 
+pub fn process_install_interrupt_handler() {
+    #[cfg(unix)]
+    {
+        const SIGINT: i32 = 2;
+        const SIGTERM: i32 = 15;
+        unsafe extern "C" {
+            fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+        }
+        extern "C" fn handle_signal(_sig: i32) {
+            PROCESS_INTERRUPT_RECEIVED.store(true, Ordering::SeqCst);
+        }
+        PROCESS_INTERRUPT_INSTALLED.call_once(|| unsafe {
+            let _ = signal(SIGINT, handle_signal);
+            let _ = signal(SIGTERM, handle_signal);
+        });
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn SetConsoleCtrlHandler(
+                handler: Option<unsafe extern "system" fn(u32) -> i32>,
+                add: i32,
+            ) -> i32;
+        }
+        unsafe extern "system" fn handle_ctrl(_ctrl_type: u32) -> i32 {
+            PROCESS_INTERRUPT_RECEIVED.store(true, Ordering::SeqCst);
+            1
+        }
+        PROCESS_INTERRUPT_INSTALLED.call_once(|| unsafe {
+            let _ = SetConsoleCtrlHandler(Some(handle_ctrl), 1);
+        });
+    }
+}
+
+pub fn process_interrupt_received() -> bool {
+    PROCESS_INTERRUPT_RECEIVED.load(Ordering::SeqCst)
+}
+
+pub fn process_is_tty() -> bool {
+    std::io::stdout().is_terminal()
+}
+
+pub fn process_read_stdin() -> Result<String, String> {
+    let stdin = std::io::stdin();
+    let mut handle = stdin.lock();
+    let mut bytes = Vec::new();
+    let mut buffer = [0_u8; 8 * 1024];
+    loop {
+        let length = handle
+            .read(&mut buffer)
+            .map_err(|error| format!("PROCESS_READ：读取标准输入失败：{error}"))?;
+        if length == 0 {
+            break;
+        }
+        if bytes.len().saturating_add(length) > PROCESS_MAX_OUTPUT_BYTES {
+            return Err(format!(
+                "PROCESS_LIMIT：标准输入不得超过 {PROCESS_MAX_OUTPUT_BYTES} 字节"
+            ));
+        }
+        bytes.extend_from_slice(&buffer[..length]);
+    }
+    String::from_utf8(bytes).map_err(|_| "PROCESS_UTF8：标准输入不是 UTF-8 文字".to_owned())
+}
+
+pub fn process_read_stdin_line() -> Result<Option<String>, String> {
+    let stdin = std::io::stdin();
+    let mut handle = stdin.lock();
+    let mut bytes = Vec::new();
+    let mut byte = [0_u8; 1];
+    loop {
+        let read = handle
+            .read(&mut byte)
+            .map_err(|error| format!("PROCESS_READ：读取标准输入失败：{error}"))?;
+        if read == 0 {
+            if bytes.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if byte[0] == b'\n' {
+            break;
+        }
+        if bytes.len() >= PROCESS_MAX_OUTPUT_BYTES {
+            return Err(format!(
+                "PROCESS_LIMIT：单行标准输入不得超过 {PROCESS_MAX_OUTPUT_BYTES} 字节"
+            ));
+        }
+        bytes.push(byte[0]);
+    }
+    if bytes.last() == Some(&b'\r') {
+        bytes.pop();
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| "PROCESS_UTF8：标准输入不是 UTF-8 文字".to_owned())
+}
+
 #[cfg(not(target_family = "wasm"))]
 pub fn process_run(
     program: &str,
     arguments: &[String],
     directory: Option<&str>,
+    timeout_millis: u64,
+) -> Result<ProcessOutput, String> {
+    process_run_inner(program, arguments, directory, None, timeout_millis)
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub fn process_run_with_stdin(
+    program: &str,
+    arguments: &[String],
+    directory: Option<&str>,
+    stdin_input: &str,
+    timeout_millis: u64,
+) -> Result<ProcessOutput, String> {
+    if stdin_input.len() > PROCESS_MAX_OUTPUT_BYTES {
+        return Err(format!(
+            "PROCESS_LIMIT：子进程标准输入不得超过 {PROCESS_MAX_OUTPUT_BYTES} 字节"
+        ));
+    }
+    process_run_inner(
+        program,
+        arguments,
+        directory,
+        Some(stdin_input.as_bytes()),
+        timeout_millis,
+    )
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn process_run_inner(
+    program: &str,
+    arguments: &[String],
+    directory: Option<&str>,
+    stdin_bytes: Option<&[u8]>,
     timeout_millis: u64,
 ) -> Result<ProcessOutput, String> {
     use std::process::{Command, Stdio};
@@ -63,7 +200,11 @@ pub fn process_run(
     let mut command = Command::new(program);
     command
         .args(arguments)
-        .stdin(Stdio::null())
+        .stdin(if stdin_bytes.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     if let Some(directory) = directory {
@@ -72,6 +213,14 @@ pub fn process_run(
     let mut child = command
         .spawn()
         .map_err(|error| format!("PROCESS_SPAWN：不能启动“{program}”：{error}"))?;
+    let stdin_writer = stdin_bytes.map(|bytes| {
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        let payload = bytes.to_vec();
+        thread::spawn(move || {
+            let _ = stdin.write_all(&payload);
+            let _ = stdin.flush();
+        })
+    });
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
     let stdout_reader = thread::spawn(move || read_process_output(stdout));
@@ -91,6 +240,9 @@ pub fn process_run(
         }
         thread::sleep(Duration::from_millis(5));
     };
+    if let Some(writer) = stdin_writer {
+        let _ = writer.join();
+    }
     let stdout = stdout_reader
         .join()
         .map_err(|_| "PROCESS_READ：读取标准输出的线程异常".to_owned())??;
@@ -132,6 +284,17 @@ pub fn process_run(
     _program: &str,
     _arguments: &[String],
     _directory: Option<&str>,
+    _timeout_millis: u64,
+) -> Result<ProcessOutput, String> {
+    Err("PROCESS_UNSUPPORTED：WASI 不支持启动宿主进程".into())
+}
+
+#[cfg(target_family = "wasm")]
+pub fn process_run_with_stdin(
+    _program: &str,
+    _arguments: &[String],
+    _directory: Option<&str>,
+    _stdin_input: &str,
     _timeout_millis: u64,
 ) -> Result<ProcessOutput, String> {
     Err("PROCESS_UNSUPPORTED：WASI 不支持启动宿主进程".into())
@@ -232,6 +395,77 @@ pub fn remove_path(path: &Path, recursive: bool) -> Result<(), String> {
         .map_err(|error| format!("不能删除目录“{}”：{error}", path.display()));
     }
     Err(format!("不可删除特殊文件“{}”", path.display()))
+}
+
+pub fn rename_path(source: &Path, target: &Path) -> Result<(), String> {
+    std::fs::rename(source, target).map_err(|error| {
+        format!(
+            "不能重命名“{}”至“{}”：{error}",
+            source.display(),
+            target.display()
+        )
+    })
+}
+
+pub fn copy_file(source: &Path, target: &Path) -> Result<u64, String> {
+    std::fs::copy(source, target).map_err(|error| {
+        format!(
+            "不能复制“{}”至“{}”：{error}",
+            source.display(),
+            target.display()
+        )
+    })
+}
+
+pub fn temp_dir_path() -> String {
+    std::env::temp_dir().to_string_lossy().into_owned()
+}
+
+pub fn set_file_mode(path: &Path, mode: f64) -> Result<(), String> {
+    if !mode.is_finite() || mode.fract() != 0.0 || !(0.0..=4095.0).contains(&mode) {
+        return Err("模式无效：文件权限模式须为 0..=0o7777 之间的整数".into());
+    }
+    let mode_bits = mode as u32;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let permissions = std::fs::Permissions::from_mode(mode_bits);
+        std::fs::set_permissions(path, permissions)
+            .map_err(|error| format!("不能设置“{}”权限：{error}", path.display()))
+    }
+    #[cfg(not(unix))]
+    {
+        let mut permissions = std::fs::metadata(path)
+            .map_err(|error| format!("不能取得“{}”状态：{error}", path.display()))?
+            .permissions();
+        permissions.set_readonly((mode_bits & 0o222) == 0);
+        std::fs::set_permissions(path, permissions)
+            .map_err(|error| format!("不能设置“{}”权限：{error}", path.display()))
+    }
+}
+
+pub fn text_to_number(text: &str) -> Result<f64, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("非法数值：不可将空文字转为数值".into());
+    }
+    let parsed = trimmed
+        .parse::<f64>()
+        .map_err(|_| format!("非法数值：无法将“{trimmed}”解析为数"))?;
+    if !parsed.is_finite() {
+        return Err(format!("非法数值：“{trimmed}”不是有限数值"));
+    }
+    Ok(if parsed == 0.0 { 0.0 } else { parsed })
+}
+
+pub fn text_from_number(number: f64) -> String {
+    if number == 0.0 {
+        "0".into()
+    } else if number.is_finite() && number.fract() == 0.0 {
+        format!("{number:.0}")
+    } else {
+        number.to_string()
+    }
 }
 
 const FILE_SNAPSHOT_MAX_ENTRIES: usize = 100_000;
@@ -503,19 +737,34 @@ pub fn read_file_bytes(path: &Path) -> Result<Vec<u8>, FileBytesError> {
     Ok(bytes)
 }
 
+pub fn sha256_bytes(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 pub fn hex_encode(text: &str) -> String {
-    text.as_bytes()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    hex_encode_bytes(text.as_bytes())
+}
+
+pub fn hex_encode_bytes(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 pub fn hex_decode(text: &str) -> Result<String, String> {
+    let bytes = hex_decode_bytes(text)?;
+    String::from_utf8(bytes).map_err(|_| "解码结果不是有效 UTF-8 文字".into())
+}
+
+pub fn hex_decode_bytes(text: &str) -> Result<Vec<u8>, String> {
     if !text.len().is_multiple_of(2) {
         return Err("十六进制文本长度须为偶数".into());
     }
-    let bytes = text
-        .as_bytes()
+    if text.len() / 2 > BYTES_MAX_VALUE_BYTES {
+        return Err(format!(
+            "BYTES_LIMIT：十六进制解码结果超过 {BYTES_MAX_VALUE_BYTES} 字节上限"
+        ));
+    }
+    text.as_bytes()
         .as_chunks::<2>()
         .0
         .iter()
@@ -524,8 +773,7 @@ pub fn hex_decode(text: &str) -> Result<String, String> {
             let low = hex_digit(pair[1]).ok_or_else(|| "含有非十六进制字符".to_string())?;
             Ok((high << 4) | low)
         })
-        .collect::<Result<Vec<_>, String>>()?;
-    String::from_utf8(bytes).map_err(|_| "解码结果不是有效 UTF-8 文字".into())
+        .collect()
 }
 
 pub fn percent_encode(text: &str) -> String {
@@ -564,15 +812,27 @@ pub fn percent_decode(text: &str) -> Result<String, String> {
 }
 
 pub fn base64_encode(text: &str) -> String {
-    base64::engine::general_purpose::STANDARD.encode(text.as_bytes())
+    base64_encode_bytes(text.as_bytes())
+}
+
+pub fn base64_encode_bytes(bytes: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
 pub fn base64_decode(text: &str) -> Result<String, String> {
     decode_base64(&base64::engine::general_purpose::STANDARD, text, "Base64")
 }
 
+pub fn base64_decode_bytes(text: &str) -> Result<Vec<u8>, String> {
+    decode_base64_bytes(&base64::engine::general_purpose::STANDARD, text, "Base64")
+}
+
 pub fn base64_url_encode(text: &str) -> String {
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(text.as_bytes())
+    base64_url_encode_bytes(text.as_bytes())
+}
+
+pub fn base64_url_encode_bytes(bytes: &[u8]) -> String {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
 pub fn base64_url_decode(text: &str) -> Result<String, String> {
@@ -583,15 +843,197 @@ pub fn base64_url_decode(text: &str) -> Result<String, String> {
     )
 }
 
-fn decode_base64(engine: &impl base64::Engine, text: &str, name: &str) -> Result<String, String> {
+pub fn base64_url_decode_bytes(text: &str) -> Result<Vec<u8>, String> {
+    decode_base64_bytes(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+        text,
+        "网址 Base64",
+    )
+}
+
+fn decode_base64_bytes(
+    engine: &impl base64::Engine,
+    text: &str,
+    name: &str,
+) -> Result<Vec<u8>, String> {
     let bytes = engine
         .decode(text)
         .map_err(|_| format!("{name}文字含非法字母、长度或填充"))?;
+    if bytes.len() > BYTES_MAX_VALUE_BYTES {
+        return Err(format!(
+            "BYTES_LIMIT：{name}解码结果超过 {BYTES_MAX_VALUE_BYTES} 字节上限"
+        ));
+    }
+    Ok(bytes)
+}
+
+fn decode_base64(engine: &impl base64::Engine, text: &str, name: &str) -> Result<String, String> {
+    let bytes = decode_base64_bytes(engine, text, name)?;
     String::from_utf8(bytes).map_err(|_| format!("{name}解码结果不是有效 UTF-8 文字"))
 }
 
+pub fn gzip_compress(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    if bytes.len() > BYTES_MAX_VALUE_BYTES {
+        return Err(format!(
+            "BYTES_LIMIT：Gzip 输入超过 {BYTES_MAX_VALUE_BYTES} 字节上限"
+        ));
+    }
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder
+        .write_all(bytes)
+        .map_err(|error| format!("BYTES_COMPRESS：Gzip 压缩失败：{error}"))?;
+    let out = encoder
+        .finish()
+        .map_err(|error| format!("BYTES_COMPRESS：Gzip 压缩收尾失败：{error}"))?;
+    if out.len() > BYTES_MAX_VALUE_BYTES {
+        return Err(format!(
+            "BYTES_LIMIT：Gzip 压缩结果超过 {BYTES_MAX_VALUE_BYTES} 字节上限"
+        ));
+    }
+    Ok(out)
+}
+
+pub fn gzip_decompress(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let decoder = flate2::read::GzDecoder::new(bytes);
+    let mut out = Vec::new();
+    decoder
+        .take(BYTES_MAX_VALUE_BYTES as u64 + 1)
+        .read_to_end(&mut out)
+        .map_err(|error| format!("BYTES_COMPRESS：Gzip 解压失败：{error}"))?;
+    if out.len() > BYTES_MAX_VALUE_BYTES {
+        return Err(format!(
+            "BYTES_LIMIT：Gzip 解压结果超过 {BYTES_MAX_VALUE_BYTES} 字节上限"
+        ));
+    }
+    Ok(out)
+}
+
+fn validate_tar_entry_path(raw: &str) -> Result<String, String> {
+    if raw.is_empty() || raw.contains('\0') {
+        return Err("BYTES_ARCHIVE：Tar 条目路径不可为空或含空字符".into());
+    }
+    let normalized = raw.replace('\\', "/");
+    let path = Path::new(&normalized);
+    if path.is_absolute() {
+        return Err(format!("BYTES_ARCHIVE：Tar 条目不得使用绝对路径“{raw}”"));
+    }
+    let mut clean_parts = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => clean_parts.push(part.to_string_lossy().into_owned()),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!("BYTES_ARCHIVE：Tar 条目路径越界“{raw}”"));
+            }
+        }
+    }
+    if clean_parts.is_empty() {
+        return Err(format!("BYTES_ARCHIVE：Tar 条目路径无效“{raw}”"));
+    }
+    Ok(clean_parts.join("/"))
+}
+
+pub fn tar_pack(entries: &BTreeMap<String, Vec<u8>>) -> Result<Vec<u8>, String> {
+    let mut total_input = 0usize;
+    let mut sanitized = BTreeMap::new();
+    for (name, data) in entries {
+        let clean = validate_tar_entry_path(name)?;
+        total_input = total_input.saturating_add(data.len());
+        if total_input > BYTES_MAX_VALUE_BYTES {
+            return Err(format!(
+                "BYTES_LIMIT：Tar 打包输入总大小超过 {BYTES_MAX_VALUE_BYTES} 字节上限"
+            ));
+        }
+        sanitized.insert(clean, data.as_slice());
+    }
+    let mut builder = tar::Builder::new(Vec::new());
+    for (name, data) in sanitized {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        header.set_mtime(0);
+        header.set_uid(0);
+        header.set_gid(0);
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, &name, data)
+            .map_err(|error| format!("BYTES_ARCHIVE：Tar 写入条目“{name}”失败：{error}"))?;
+    }
+    let out = builder
+        .into_inner()
+        .map_err(|error| format!("BYTES_ARCHIVE：Tar 打包收尾失败：{error}"))?;
+    if out.len() > BYTES_MAX_VALUE_BYTES {
+        return Err(format!(
+            "BYTES_LIMIT：Tar 打包结果超过 {BYTES_MAX_VALUE_BYTES} 字节上限"
+        ));
+    }
+    Ok(out)
+}
+
+pub fn tar_unpack(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    let mut archive = tar::Archive::new(bytes);
+    let entries = archive
+        .entries()
+        .map_err(|error| format!("BYTES_ARCHIVE：Tar 归档无效：{error}"))?;
+    let mut result = BTreeMap::new();
+    let mut total_bytes = 0usize;
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("BYTES_ARCHIVE：读取 Tar 条目失败：{error}"))?;
+        let entry_type = entry.header().entry_type();
+        if entry_type.is_dir() {
+            continue;
+        }
+        if !entry_type.is_file() {
+            return Err("BYTES_ARCHIVE：Tar 解包只允许普通文件与目录条目".into());
+        }
+        let raw_path = entry
+            .path()
+            .map_err(|error| format!("BYTES_ARCHIVE：Tar 条目路径无效：{error}"))?;
+        let clean_name = validate_tar_entry_path(&raw_path.to_string_lossy())?;
+        let remaining = BYTES_MAX_VALUE_BYTES.saturating_sub(total_bytes);
+        let mut content = Vec::new();
+        entry
+            .take(remaining as u64 + 1)
+            .read_to_end(&mut content)
+            .map_err(|error| format!("BYTES_ARCHIVE：读取 Tar 条目正文失败：{error}"))?;
+        if content.len() > remaining {
+            return Err(format!(
+                "BYTES_LIMIT：Tar 解包总大小超过 {BYTES_MAX_VALUE_BYTES} 字节上限"
+            ));
+        }
+        total_bytes += content.len();
+        result.insert(clean_name, content);
+    }
+    Ok(result)
+}
+
+const REGEX_CACHE_CAPACITY: usize = 128;
+
+thread_local! {
+    static REGEX_CACHE: RefCell<(HashMap<String, Regex>, VecDeque<String>)> =
+        RefCell::new((HashMap::new(), VecDeque::new()));
+}
+
 fn compile_regex(pattern: &str) -> Result<Regex, String> {
-    Regex::new(pattern).map_err(|error| format!("正则模式不合法：{error}"))
+    if let Some(cached) = REGEX_CACHE.with(|cache| cache.borrow().0.get(pattern).cloned()) {
+        return Ok(cached);
+    }
+    let compiled = Regex::new(pattern).map_err(|error| format!("正则模式不合法：{error}"))?;
+    REGEX_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if !cache.0.contains_key(pattern) {
+            if cache.1.len() >= REGEX_CACHE_CAPACITY
+                && let Some(oldest) = cache.1.pop_front()
+            {
+                cache.0.remove(&oldest);
+            }
+            let key = pattern.to_owned();
+            cache.0.insert(key.clone(), compiled.clone());
+            cache.1.push_back(key);
+        }
+    });
+    Ok(compiled)
 }
 
 pub fn regex_is_match(pattern: &str, text: &str) -> Result<bool, String> {
@@ -602,6 +1044,25 @@ pub fn regex_first(pattern: &str, text: &str) -> Result<Option<String>, String> 
     Ok(compile_regex(pattern)?
         .find(text)
         .map(|matched| matched.as_str().to_string()))
+}
+
+pub fn regex_find_all(pattern: &str, text: &str) -> Result<Vec<String>, String> {
+    Ok(compile_regex(pattern)?
+        .find_iter(text)
+        .map(|matched| matched.as_str().to_string())
+        .collect())
+}
+
+pub fn regex_captures(pattern: &str, text: &str) -> Result<Option<Vec<Option<String>>>, String> {
+    Ok(compile_regex(pattern)?.captures(text).map(|captures| {
+        (0..captures.len())
+            .map(|index| {
+                captures
+                    .get(index)
+                    .map(|matched| matched.as_str().to_string())
+            })
+            .collect()
+    }))
 }
 
 pub fn regex_replace_all(pattern: &str, text: &str, replacement: &str) -> Result<String, String> {

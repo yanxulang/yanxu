@@ -255,7 +255,13 @@ fn run_file(path: &str, arguments: &[String]) -> ExitCode {
     interpreter.set_arguments(arguments.to_vec());
     match run_file_with(&mut interpreter, path) {
         Ok(_) => ExitCode::SUCCESS,
-        Err(error) => fail(error.to_string()),
+        Err(error) => {
+            if let Some(code) = error.process_exit_code() {
+                ExitCode::from((code & 0xff) as u8)
+            } else {
+                fail(error.to_string())
+            }
+        }
     }
 }
 
@@ -314,7 +320,13 @@ fn run_vm(path: &str, disassemble: bool, arguments: &[String]) -> ExitCode {
     vm.set_arguments(arguments.to_vec());
     match vm.execute_in_directory(&chunk, canonical.parent().unwrap_or_else(|| Path::new("."))) {
         Ok(_) => ExitCode::SUCCESS,
-        Err(error) => fail(error.to_string()),
+        Err(error) => {
+            if let Some(code) = error.process_exit_code() {
+                ExitCode::from((code & 0xff) as u8)
+            } else {
+                fail(error.to_string())
+            }
+        }
     }
 }
 

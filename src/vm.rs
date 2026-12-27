@@ -194,6 +194,14 @@ impl fmt::Display for VmError {
 impl std::error::Error for VmError {}
 
 impl VmError {
+    pub fn process_exit_code(&self) -> Option<i32> {
+        if self.code == "PROCESS_EXIT" {
+            self.message.trim().parse::<i32>().ok()
+        } else {
+            None
+        }
+    }
+
     fn category(&self) -> &'static str {
         if self.code.starts_with("NET_") {
             "网络"
@@ -2296,7 +2304,7 @@ impl Vm {
     ) -> Result<(), VmError> {
         loop {
             let handler_base = self.frames.last().expect("active frame").handler_base;
-            if self.handlers.len() > handler_base {
+            if runtime_error.process_exit_code().is_none() && self.handlers.len() > handler_base {
                 let handler = self.handlers.pop().expect("handler");
                 self.stack.truncate(handler.stack_len);
                 *current_env = handler.environment;
@@ -4589,6 +4597,15 @@ impl Vm {
                 let items = vm_string_sequence(&arguments[0], "联结", span)?;
                 Ok(VmValue::String(items.join(separator)))
             }
+            Std::TextToNumber => {
+                crate::stdlib::text_to_number(vm_string(&arguments[0], "文字.转数", span)?)
+                    .map(VmValue::Number)
+                    .map_err(|message| error(span, message))
+            }
+            Std::TextFromNumber => Ok(VmValue::String(crate::stdlib::text_from_number(number(
+                &arguments[0],
+                span,
+            )?))),
             Std::BytesFromText => {
                 let text = vm_string(&arguments[0], "字节.从文字", span)?;
                 if text.len() > crate::stdlib::BYTES_MAX_VALUE_BYTES {
@@ -4649,6 +4666,83 @@ impl Vm {
                         .map(|byte| VmValue::Number(f64::from(*byte)))
                         .collect(),
                 ))))
+            }
+            Std::BytesGzipCompress => {
+                let bytes = vm_bytes(&arguments[0], "字节.Gzip压缩", span)?;
+                crate::stdlib::gzip_compress(&bytes)
+                    .map(|out| VmValue::Bytes(Rc::new(out)))
+                    .map_err(|message| {
+                        let code = if message.starts_with("BYTES_LIMIT") {
+                            "BYTES_LIMIT"
+                        } else {
+                            "BYTES_COMPRESS"
+                        };
+                        bytes_error(span, code, message)
+                    })
+            }
+            Std::BytesGzipDecompress => {
+                let bytes = vm_bytes(&arguments[0], "字节.Gzip解压", span)?;
+                crate::stdlib::gzip_decompress(&bytes)
+                    .map(|out| VmValue::Bytes(Rc::new(out)))
+                    .map_err(|message| {
+                        let code = if message.starts_with("BYTES_LIMIT") {
+                            "BYTES_LIMIT"
+                        } else {
+                            "BYTES_COMPRESS"
+                        };
+                        bytes_error(span, code, message)
+                    })
+            }
+            Std::BytesTarPack => {
+                let VmValue::Map(map) = &arguments[0] else {
+                    return Err(error(
+                        span,
+                        format!("“字节.Tar打包”须收典，不可收{}", arguments[0].type_name()),
+                    ));
+                };
+                let mut entries = std::collections::BTreeMap::new();
+                for (key, value) in &map.borrow().entries {
+                    let VmValue::String(name) = key else {
+                        return Err(error(
+                            span,
+                            format!("“字节.Tar打包”键须为文，不可为{}", key.type_name()),
+                        ));
+                    };
+                    let VmValue::Bytes(data) = value else {
+                        return Err(error(
+                            span,
+                            format!("“字节.Tar打包”值须为字节串，不可为{}", value.type_name()),
+                        ));
+                    };
+                    entries.insert(name.clone(), data.as_ref().clone());
+                }
+                crate::stdlib::tar_pack(&entries)
+                    .map(|out| VmValue::Bytes(Rc::new(out)))
+                    .map_err(|message| {
+                        let code = if message.starts_with("BYTES_LIMIT") {
+                            "BYTES_LIMIT"
+                        } else {
+                            "BYTES_ARCHIVE"
+                        };
+                        bytes_error(span, code, message)
+                    })
+            }
+            Std::BytesTarUnpack => {
+                let bytes = vm_bytes(&arguments[0], "字节.Tar解包", span)?;
+                let entries = crate::stdlib::tar_unpack(&bytes).map_err(|message| {
+                    let code = if message.starts_with("BYTES_LIMIT") {
+                        "BYTES_LIMIT"
+                    } else {
+                        "BYTES_ARCHIVE"
+                    };
+                    bytes_error(span, code, message)
+                })?;
+                Ok(VmValue::Map(Rc::new(RefCell::new(VmMap::from_entries(
+                    entries
+                        .into_iter()
+                        .map(|(name, data)| (VmValue::String(name), VmValue::Bytes(Rc::new(data))))
+                        .collect(),
+                )))))
             }
             Std::Millis => Ok(VmValue::Number(
                 SystemTime::now()
@@ -4864,6 +4958,43 @@ impl Vm {
                     ("修改", to_list(diff.modified)),
                     ("删除", to_list(diff.removed)),
                 ]))
+            }
+            Std::FileRename => {
+                let source = vm_string(&arguments[0], "文件.重命名", span)?;
+                let target = vm_string(&arguments[1], "文件.重命名", span)?;
+                self.permissions
+                    .check_file(Path::new(source))
+                    .map_err(|permission| error(span, permission.to_string()))?;
+                self.permissions
+                    .check_file(Path::new(target))
+                    .map_err(|permission| error(span, permission.to_string()))?;
+                crate::stdlib::rename_path(Path::new(source), Path::new(target))
+                    .map_err(|message| error(span, message))?;
+                Ok(VmValue::Nil)
+            }
+            Std::FileCopy => {
+                let source = vm_string(&arguments[0], "文件.复制", span)?;
+                let target = vm_string(&arguments[1], "文件.复制", span)?;
+                self.permissions
+                    .check_file(Path::new(source))
+                    .map_err(|permission| error(span, permission.to_string()))?;
+                self.permissions
+                    .check_file(Path::new(target))
+                    .map_err(|permission| error(span, permission.to_string()))?;
+                let copied = crate::stdlib::copy_file(Path::new(source), Path::new(target))
+                    .map_err(|message| error(span, message))?;
+                Ok(VmValue::Number(copied as f64))
+            }
+            Std::FileTempDir => Ok(VmValue::String(crate::stdlib::temp_dir_path())),
+            Std::FileSetMode => {
+                let path = vm_string(&arguments[0], "文件.设权限", span)?;
+                let mode = number(&arguments[1], span)?;
+                self.permissions
+                    .check_file(Path::new(path))
+                    .map_err(|permission| error(span, permission.to_string()))?;
+                crate::stdlib::set_file_mode(Path::new(path), mode)
+                    .map_err(|message| error(span, message))?;
+                Ok(VmValue::Nil)
             }
             Std::JsonParse => {
                 let json = serde_json::from_str(vm_string(&arguments[0], "JSON.解析", span)?)
@@ -5309,6 +5440,89 @@ impl Vm {
                     ("标准错误", VmValue::String(output.stderr)),
                 ]))
             }
+            Std::ProcessRunWithStdin => {
+                self.permissions
+                    .check_process()
+                    .map_err(|permission| error(span, permission.to_string()))?;
+                let program = vm_string(&arguments[0], "进程.执行带输入", span)?;
+                let process_arguments = vm_string_sequence(&arguments[1], "进程.执行带输入", span)?;
+                let directory = match &arguments[2] {
+                    VmValue::Nil => None,
+                    VmValue::String(directory) => Some(directory.as_str()),
+                    value => {
+                        return Err(error(
+                            span,
+                            format!(
+                                "“进程.执行带输入”第三参数须为文或空，不可为{}",
+                                value.type_name()
+                            ),
+                        ));
+                    }
+                };
+                let stdin_input = vm_string(&arguments[3], "进程.执行带输入", span)?;
+                let timeout = vm_nonnegative_safe_u64(&arguments[4], "进程.执行带输入", span)?;
+                let output = crate::stdlib::process_run_with_stdin(
+                    program,
+                    &process_arguments,
+                    directory,
+                    stdin_input,
+                    timeout,
+                )
+                .map_err(|message| error(span, message))?;
+                Ok(vm_string_key_map(vec![
+                    ("状态", VmValue::Number(f64::from(output.status))),
+                    ("成功", VmValue::Bool(output.success)),
+                    ("标准输出", VmValue::String(output.stdout)),
+                    ("标准错误", VmValue::String(output.stderr)),
+                ]))
+            }
+            Std::ProcessExit => {
+                let raw = number(&arguments[0], span)?;
+                if !raw.is_finite() || raw.fract() != 0.0 || !(0.0..=255.0).contains(&raw) {
+                    return Err(error(span, "“进程.退出”状态码须为 0..=255 之间的整数"));
+                }
+                Err(VmError {
+                    code: "PROCESS_EXIT",
+                    message: (raw as i32).to_string(),
+                    span: span.clone(),
+                    frames: Vec::new(),
+                })
+            }
+            Std::ProcessStdoutWrite => {
+                use std::io::Write as _;
+                let text = vm_string(&arguments[0], "进程.标准输出写", span)?.to_owned();
+                if self.echo {
+                    let mut stdout = std::io::stdout().lock();
+                    let _ = stdout.write_all(text.as_bytes());
+                    let _ = stdout.flush();
+                }
+                self.output.push(text);
+                Ok(VmValue::Nil)
+            }
+            Std::ProcessStderrWrite => {
+                use std::io::Write as _;
+                let text = vm_string(&arguments[0], "进程.标准错误写", span)?;
+                if self.echo {
+                    let mut stderr = std::io::stderr().lock();
+                    let _ = stderr.write_all(text.as_bytes());
+                    let _ = stderr.flush();
+                }
+                Ok(VmValue::Nil)
+            }
+            Std::ProcessReadStdin => crate::stdlib::process_read_stdin()
+                .map(VmValue::String)
+                .map_err(|message| error(span, message)),
+            Std::ProcessReadLine => crate::stdlib::process_read_stdin_line()
+                .map(vm_optional_string)
+                .map_err(|message| error(span, message)),
+            Std::ProcessIsTty => Ok(VmValue::Bool(crate::stdlib::process_is_tty())),
+            Std::ProcessWatchInterrupt => {
+                crate::stdlib::process_install_interrupt_handler();
+                Ok(VmValue::Nil)
+            }
+            Std::ProcessInterruptReceived => {
+                Ok(VmValue::Bool(crate::stdlib::process_interrupt_received()))
+            }
             Std::ResourceReadBytes | Std::ResourceReadText => {
                 let requested = vm_string(&arguments[0], "资源.读取", span)?;
                 let bytes = if let Some(resources) = &self.application_resources {
@@ -5433,6 +5647,10 @@ impl Vm {
                 "SHA256",
                 span,
             )?))),
+            Std::Sha256Bytes => {
+                let bytes = vm_bytes(&arguments[0], "哈希.SHA256字节", span)?;
+                Ok(VmValue::String(crate::stdlib::sha256_bytes(&bytes)))
+            }
             Std::HmacSha256 => {
                 let key = vm_bytes(&arguments[0], "哈希.HMACSHA256", span)?;
                 let body = vm_bytes(&arguments[1], "哈希.HMACSHA256", span)?;
@@ -5457,6 +5675,23 @@ impl Vm {
                     .map(VmValue::String)
                     .map_err(|message| error(span, message))
             }
+            Std::HexEncodeBytes => {
+                let bytes = vm_bytes(&arguments[0], "编码.十六进制字节", span)?;
+                Ok(VmValue::String(crate::stdlib::hex_encode_bytes(&bytes)))
+            }
+            Std::HexDecodeBytes => crate::stdlib::hex_decode_bytes(vm_string(
+                &arguments[0],
+                "编码.解十六进制字节",
+                span,
+            )?)
+            .map(|bytes| VmValue::Bytes(Rc::new(bytes)))
+            .map_err(|message| {
+                if message.starts_with("BYTES_LIMIT") {
+                    bytes_error(span, "BYTES_LIMIT", message)
+                } else {
+                    error(span, message)
+                }
+            }),
             Std::PercentEncode => Ok(VmValue::String(crate::stdlib::percent_encode(vm_string(
                 &arguments[0],
                 "百分号",
@@ -5591,6 +5826,42 @@ impl Vm {
             )?)
             .map(VmValue::String)
             .map_err(|message| error(span, message)),
+            Std::Base64EncodeBytes => {
+                let bytes = vm_bytes(&arguments[0], "Base64.编码字节", span)?;
+                Ok(VmValue::String(crate::stdlib::base64_encode_bytes(&bytes)))
+            }
+            Std::Base64DecodeBytes => crate::stdlib::base64_decode_bytes(vm_string(
+                &arguments[0],
+                "Base64.解码字节",
+                span,
+            )?)
+            .map(|bytes| VmValue::Bytes(Rc::new(bytes)))
+            .map_err(|message| {
+                if message.starts_with("BYTES_LIMIT") {
+                    bytes_error(span, "BYTES_LIMIT", message)
+                } else {
+                    error(span, message)
+                }
+            }),
+            Std::Base64UrlEncodeBytes => {
+                let bytes = vm_bytes(&arguments[0], "Base64.网址编码字节", span)?;
+                Ok(VmValue::String(crate::stdlib::base64_url_encode_bytes(
+                    &bytes,
+                )))
+            }
+            Std::Base64UrlDecodeBytes => crate::stdlib::base64_url_decode_bytes(vm_string(
+                &arguments[0],
+                "Base64.解网址编码字节",
+                span,
+            )?)
+            .map(|bytes| VmValue::Bytes(Rc::new(bytes)))
+            .map_err(|message| {
+                if message.starts_with("BYTES_LIMIT") {
+                    bytes_error(span, "BYTES_LIMIT", message)
+                } else {
+                    error(span, message)
+                }
+            }),
             Std::RegexIsMatch => crate::stdlib::regex_is_match(
                 vm_string(&arguments[0], "正则.匹配", span)?,
                 vm_string(&arguments[1], "正则.匹配", span)?,
@@ -5602,6 +5873,27 @@ impl Vm {
                 vm_string(&arguments[1], "正则.首项", span)?,
             )
             .map(vm_optional_string)
+            .map_err(|message| error(span, message)),
+            Std::RegexFindAll => crate::stdlib::regex_find_all(
+                vm_string(&arguments[0], "正则.查找全部", span)?,
+                vm_string(&arguments[1], "正则.查找全部", span)?,
+            )
+            .map(|items| {
+                VmValue::List(Rc::new(RefCell::new(
+                    items.into_iter().map(VmValue::String).collect(),
+                )))
+            })
+            .map_err(|message| error(span, message)),
+            Std::RegexCaptures => crate::stdlib::regex_captures(
+                vm_string(&arguments[0], "正则.捕获", span)?,
+                vm_string(&arguments[1], "正则.捕获", span)?,
+            )
+            .map(|captures| match captures {
+                Some(groups) => VmValue::List(Rc::new(RefCell::new(
+                    groups.into_iter().map(vm_optional_string).collect(),
+                ))),
+                None => VmValue::Nil,
+            })
             .map_err(|message| error(span, message)),
             Std::RegexReplaceAll => crate::stdlib::regex_replace_all(
                 vm_string(&arguments[0], "正则.替换全部", span)?,
@@ -6281,6 +6573,16 @@ impl Vm {
                     NativeKind::Standard(StandardNative::Characters),
                 ),
                 ("联结", 2, NativeKind::Standard(StandardNative::Join)),
+                (
+                    "转数",
+                    1,
+                    NativeKind::Standard(StandardNative::TextToNumber),
+                ),
+                (
+                    "从数",
+                    1,
+                    NativeKind::Standard(StandardNative::TextFromNumber),
+                ),
             ],
             "字节" => &[
                 (
@@ -6306,6 +6608,26 @@ impl Vm {
                     "转数列",
                     1,
                     NativeKind::Standard(StandardNative::BytesToNumbers),
+                ),
+                (
+                    "Gzip压缩",
+                    1,
+                    NativeKind::Standard(StandardNative::BytesGzipCompress),
+                ),
+                (
+                    "Gzip解压",
+                    1,
+                    NativeKind::Standard(StandardNative::BytesGzipDecompress),
+                ),
+                (
+                    "Tar打包",
+                    1,
+                    NativeKind::Standard(StandardNative::BytesTarPack),
+                ),
+                (
+                    "Tar解包",
+                    1,
+                    NativeKind::Standard(StandardNative::BytesTarUnpack),
                 ),
             ],
             "时间" => &[
@@ -6354,6 +6676,22 @@ impl Vm {
                     "检测变更",
                     2,
                     NativeKind::Standard(StandardNative::FileDetectChanges),
+                ),
+                (
+                    "重命名",
+                    2,
+                    NativeKind::Standard(StandardNative::FileRename),
+                ),
+                ("复制", 2, NativeKind::Standard(StandardNative::FileCopy)),
+                (
+                    "临时目录",
+                    0,
+                    NativeKind::Standard(StandardNative::FileTempDir),
+                ),
+                (
+                    "设权限",
+                    2,
+                    NativeKind::Standard(StandardNative::FileSetMode),
                 ),
             ],
             "JSON" | "json" => &[
@@ -6503,7 +6841,50 @@ impl Vm {
                 ("架构", 0, NativeKind::Standard(StandardNative::Arch)),
                 ("参数", 0, NativeKind::Standard(StandardNative::Arguments)),
             ],
-            "进程" => &[("执行", 4, NativeKind::Standard(StandardNative::ProcessRun))],
+            "进程" => &[
+                ("执行", 4, NativeKind::Standard(StandardNative::ProcessRun)),
+                (
+                    "执行带输入",
+                    5,
+                    NativeKind::Standard(StandardNative::ProcessRunWithStdin),
+                ),
+                ("退出", 1, NativeKind::Standard(StandardNative::ProcessExit)),
+                (
+                    "标准输出写",
+                    1,
+                    NativeKind::Standard(StandardNative::ProcessStdoutWrite),
+                ),
+                (
+                    "标准错误写",
+                    1,
+                    NativeKind::Standard(StandardNative::ProcessStderrWrite),
+                ),
+                (
+                    "读取标准输入",
+                    0,
+                    NativeKind::Standard(StandardNative::ProcessReadStdin),
+                ),
+                (
+                    "读取一行",
+                    0,
+                    NativeKind::Standard(StandardNative::ProcessReadLine),
+                ),
+                (
+                    "是否终端",
+                    0,
+                    NativeKind::Standard(StandardNative::ProcessIsTty),
+                ),
+                (
+                    "监听中断",
+                    0,
+                    NativeKind::Standard(StandardNative::ProcessWatchInterrupt),
+                ),
+                (
+                    "已收中断",
+                    0,
+                    NativeKind::Standard(StandardNative::ProcessInterruptReceived),
+                ),
+            ],
             "资源" => &[
                 (
                     "读取字节",
@@ -6543,6 +6924,11 @@ impl Vm {
             "哈希" => &[
                 ("SHA256", 1, NativeKind::Standard(StandardNative::Sha256)),
                 (
+                    "SHA256字节",
+                    1,
+                    NativeKind::Standard(StandardNative::Sha256Bytes),
+                ),
+                (
                     "HMACSHA256",
                     2,
                     NativeKind::Standard(StandardNative::HmacSha256),
@@ -6563,6 +6949,16 @@ impl Vm {
                     "解十六进制",
                     1,
                     NativeKind::Standard(StandardNative::HexDecode),
+                ),
+                (
+                    "十六进制字节",
+                    1,
+                    NativeKind::Standard(StandardNative::HexEncodeBytes),
+                ),
+                (
+                    "解十六进制字节",
+                    1,
+                    NativeKind::Standard(StandardNative::HexDecodeBytes),
                 ),
                 (
                     "百分号",
@@ -6681,6 +7077,26 @@ impl Vm {
                     1,
                     NativeKind::Standard(StandardNative::Base64UrlDecode),
                 ),
+                (
+                    "编码字节",
+                    1,
+                    NativeKind::Standard(StandardNative::Base64EncodeBytes),
+                ),
+                (
+                    "解码字节",
+                    1,
+                    NativeKind::Standard(StandardNative::Base64DecodeBytes),
+                ),
+                (
+                    "网址编码字节",
+                    1,
+                    NativeKind::Standard(StandardNative::Base64UrlEncodeBytes),
+                ),
+                (
+                    "解网址编码字节",
+                    1,
+                    NativeKind::Standard(StandardNative::Base64UrlDecodeBytes),
+                ),
             ],
             "正则" => &[
                 (
@@ -6689,6 +7105,16 @@ impl Vm {
                     NativeKind::Standard(StandardNative::RegexIsMatch),
                 ),
                 ("首项", 2, NativeKind::Standard(StandardNative::RegexFirst)),
+                (
+                    "查找全部",
+                    2,
+                    NativeKind::Standard(StandardNative::RegexFindAll),
+                ),
+                (
+                    "捕获",
+                    2,
+                    NativeKind::Standard(StandardNative::RegexCaptures),
+                ),
                 (
                     "替换全部",
                     3,

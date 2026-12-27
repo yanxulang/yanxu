@@ -2706,6 +2706,18 @@ fn standard_module_shape(name: &str) -> Option<ObjectShape> {
                 vec![TypeSet::named("列"), TypeSet::named("文")],
                 TypeSet::named("文"),
             );
+            insert_std_function(
+                &mut shape,
+                "转数",
+                vec![TypeSet::named("文")],
+                TypeSet::named("数"),
+            );
+            insert_std_function(
+                &mut shape,
+                "从数",
+                vec![TypeSet::named("数")],
+                TypeSet::named("文"),
+            );
         }
         "字节" => {
             for function in ["从文字", "转文字"] {
@@ -2761,6 +2773,30 @@ fn standard_module_shape(name: &str) -> Option<ObjectShape> {
                 "转数列",
                 vec![TypeSet::named("字节串")],
                 number_list,
+            );
+            for function in ["Gzip压缩", "Gzip解压"] {
+                insert_std_function(
+                    &mut shape,
+                    function,
+                    vec![TypeSet::named("字节串")],
+                    TypeSet::named("字节串"),
+                );
+            }
+            let bytes_map = TypeSet::single(StaticType::Map(
+                Box::new(TypeSet::named("文")),
+                Box::new(TypeSet::named("字节串")),
+            ));
+            insert_std_function(
+                &mut shape,
+                "Tar打包",
+                vec![bytes_map.clone()],
+                TypeSet::named("字节串"),
+            );
+            insert_std_function(
+                &mut shape,
+                "Tar解包",
+                vec![TypeSet::named("字节串")],
+                bytes_map,
             );
         }
         "时间" => {
@@ -2855,6 +2891,25 @@ fn standard_module_shape(name: &str) -> Option<ObjectShape> {
                     Box::new(TypeSet::named("文")),
                     Box::new(TypeSet::any()),
                 )),
+            );
+            insert_std_function(
+                &mut shape,
+                "重命名",
+                vec![TypeSet::named("文"), TypeSet::named("文")],
+                TypeSet::named("空"),
+            );
+            insert_std_function(
+                &mut shape,
+                "复制",
+                vec![TypeSet::named("文"), TypeSet::named("文")],
+                TypeSet::named("数"),
+            );
+            insert_std_function(&mut shape, "临时目录", vec![], TypeSet::named("文"));
+            insert_std_function(
+                &mut shape,
+                "设权限",
+                vec![TypeSet::named("文"), TypeSet::named("数")],
+                TypeSet::named("空"),
             );
         }
         "JSON" | "json" => {
@@ -3120,6 +3175,10 @@ fn standard_module_shape(name: &str) -> Option<ObjectShape> {
             insert_std_function(&mut shape, "参数", vec![], TypeSet::named("列"));
         }
         "进程" => {
+            let map_any = TypeSet::single(StaticType::Map(
+                Box::new(TypeSet::named("文")),
+                Box::new(TypeSet::any()),
+            ));
             insert_std_function(
                 &mut shape,
                 "执行",
@@ -3129,11 +3188,44 @@ fn standard_module_shape(name: &str) -> Option<ObjectShape> {
                     TypeSet::union(vec![TypeSet::named("文"), TypeSet::named("空")]),
                     TypeSet::named("数"),
                 ],
-                TypeSet::single(StaticType::Map(
-                    Box::new(TypeSet::named("文")),
-                    Box::new(TypeSet::any()),
-                )),
+                map_any.clone(),
             );
+            insert_std_function(
+                &mut shape,
+                "执行带输入",
+                vec![
+                    TypeSet::named("文"),
+                    TypeSet::named("列"),
+                    TypeSet::union(vec![TypeSet::named("文"), TypeSet::named("空")]),
+                    TypeSet::named("文"),
+                    TypeSet::named("数"),
+                ],
+                map_any,
+            );
+            insert_std_function(
+                &mut shape,
+                "退出",
+                vec![TypeSet::named("数")],
+                TypeSet::named("空"),
+            );
+            for function in ["标准输出写", "标准错误写"] {
+                insert_std_function(
+                    &mut shape,
+                    function,
+                    vec![TypeSet::named("文")],
+                    TypeSet::named("空"),
+                );
+            }
+            insert_std_function(&mut shape, "读取标准输入", vec![], TypeSet::named("文"));
+            insert_std_function(
+                &mut shape,
+                "读取一行",
+                vec![],
+                TypeSet::union(vec![TypeSet::named("文"), TypeSet::named("空")]),
+            );
+            insert_std_function(&mut shape, "是否终端", vec![], TypeSet::named("理"));
+            insert_std_function(&mut shape, "监听中断", vec![], TypeSet::named("空"));
+            insert_std_function(&mut shape, "已收中断", vec![], TypeSet::named("理"));
         }
         "资源" => {
             insert_std_function(
@@ -3203,6 +3295,12 @@ fn standard_module_shape(name: &str) -> Option<ObjectShape> {
             );
             insert_std_function(
                 &mut shape,
+                "SHA256字节",
+                vec![TypeSet::named("字节串")],
+                TypeSet::named("文"),
+            );
+            insert_std_function(
+                &mut shape,
                 "HMACSHA256",
                 vec![TypeSet::named("字节串"), TypeSet::named("字节串")],
                 TypeSet::named("字节串"),
@@ -3223,6 +3321,18 @@ fn standard_module_shape(name: &str) -> Option<ObjectShape> {
                     TypeSet::named("文"),
                 );
             }
+            insert_std_function(
+                &mut shape,
+                "十六进制字节",
+                vec![TypeSet::named("字节串")],
+                TypeSet::named("文"),
+            );
+            insert_std_function(
+                &mut shape,
+                "解十六进制字节",
+                vec![TypeSet::named("文")],
+                TypeSet::named("字节串"),
+            );
         }
         "统计" => {
             let number_list = TypeSet::single(StaticType::List(Box::new(TypeSet::named("数"))));
@@ -3335,8 +3445,25 @@ fn standard_module_shape(name: &str) -> Option<ObjectShape> {
                     TypeSet::named("文"),
                 );
             }
+            for function in ["编码字节", "网址编码字节"] {
+                insert_std_function(
+                    &mut shape,
+                    function,
+                    vec![TypeSet::named("字节串")],
+                    TypeSet::named("文"),
+                );
+            }
+            for function in ["解码字节", "解网址编码字节"] {
+                insert_std_function(
+                    &mut shape,
+                    function,
+                    vec![TypeSet::named("文")],
+                    TypeSet::named("字节串"),
+                );
+            }
         }
         "正则" => {
+            let nullable_text = TypeSet::union(vec![TypeSet::named("文"), TypeSet::named("空")]);
             insert_std_function(
                 &mut shape,
                 "匹配",
@@ -3347,7 +3474,22 @@ fn standard_module_shape(name: &str) -> Option<ObjectShape> {
                 &mut shape,
                 "首项",
                 vec![TypeSet::named("文"), TypeSet::named("文")],
-                TypeSet::union(vec![TypeSet::named("文"), TypeSet::named("空")]),
+                nullable_text.clone(),
+            );
+            insert_std_function(
+                &mut shape,
+                "查找全部",
+                vec![TypeSet::named("文"), TypeSet::named("文")],
+                TypeSet::single(StaticType::List(Box::new(TypeSet::named("文")))),
+            );
+            insert_std_function(
+                &mut shape,
+                "捕获",
+                vec![TypeSet::named("文"), TypeSet::named("文")],
+                TypeSet::union(vec![
+                    TypeSet::single(StaticType::List(Box::new(nullable_text))),
+                    TypeSet::named("空"),
+                ]),
             );
             insert_std_function(
                 &mut shape,
