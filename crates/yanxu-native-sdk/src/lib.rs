@@ -652,6 +652,9 @@ pub unsafe extern "C" fn free_raw_value(value: *mut RawValue) {
 /// # Safety
 /// 若 `ptr` 非空，至少须指向合法的 `RawNativeHostPrefix`（并在大小达标时指向完整 `RawNativeHost`）。
 pub unsafe fn validate_raw_host(ptr: *const RawNativeHost) -> SdkResult<RawNativeHost> {
+    if ptr.is_null() || !ptr.is_aligned() {
+        return Err(SdkError::new("NATIVE_HOST_ABI", "缺少宿主表指针"));
+    }
     let prefix = unsafe { ptr.cast::<RawNativeHostPrefix>().as_ref() }
         .ok_or_else(|| SdkError::new("NATIVE_HOST_ABI", "缺少宿主表指针"))?;
     if prefix.abi_version != ABI_VERSION
@@ -665,7 +668,9 @@ pub unsafe fn validate_raw_host(ptr: *const RawNativeHost) -> SdkResult<RawNativ
             ),
         ));
     }
-    Ok(unsafe { ptr.read() })
+    let host = unsafe { ptr.as_ref() }
+        .ok_or_else(|| SdkError::new("NATIVE_HOST_ABI", "缺少宿主表指针"))?;
+    Ok(*host)
 }
 
 /// 宿主能力与回调桥接的安全包装。

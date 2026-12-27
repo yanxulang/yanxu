@@ -217,6 +217,11 @@ pub fn migrate_v2_with_options(source: &str, options: MigrateOptions) -> V2Migra
     items.extend(bare_items);
     current = after_bare;
 
+    // 2.5. YXM007：将 1.x 的 `类型(x) 等于/不等于 「数」` 改写为 1.x 与 2.0 双兼容的 `（x 是 数）` / `（非 （x 是 数））`
+    let (after_num_ty, num_ty_items) = rewrite_numeric_type_checks(&current);
+    items.extend(num_ty_items);
+    current = after_num_ty;
+
     // 3. YXM003：展平 1.x 嵌套 `否则 / 若 ... 终 / 终` 为现代 `否则若`（双兼容模式下跳过以保持 1.5 语法兼容）
     if !options.compat_15 {
         let (after_else_if, else_if_items) = flatten_nested_else_if(&current);
@@ -1045,6 +1050,328 @@ fn infer_simple_expr_type(expr: &Expr, compat_15: bool) -> Option<String> {
     }
 }
 
+fn rewrite_numeric_type_checks(source: &str) -> (String, Vec<V2MigrationItem>) {
+    let Ok(statements) = crate::parse(source) else {
+        return (source.to_owned(), Vec::new());
+    };
+    let line_index = LineIndex::new(source);
+    let mut edits = Vec::new();
+    for stmt in &statements {
+        collect_num_type_checks_in_stmt(stmt, source, &line_index, &mut edits);
+    }
+    if edits.is_empty() {
+        return (source.to_owned(), Vec::new());
+    }
+    edits.sort_by_key(|edit| (edit.start, edit.end));
+    edits.dedup_by(|a, b| a.start == b.start && a.end == b.end);
+
+    let mut migrated = source.to_owned();
+    let mut items = Vec::with_capacity(edits.len());
+    for edit in edits.iter().rev() {
+        if edit.start <= edit.end && edit.end <= migrated.len() {
+            migrated.replace_range(edit.start..edit.end, &edit.replacement);
+        }
+    }
+    for edit in edits {
+        items.push(edit.item);
+    }
+    if crate::parse(&migrated).is_ok() {
+        (migrated, items)
+    } else {
+        (source.to_owned(), Vec::new())
+    }
+}
+
+fn extract_typeof_arg(expr: &Expr) -> Option<&Expr> {
+    if let ExprKind::Call { callee, arguments } = &expr.kind
+        && let ExprKind::Variable(name) = &callee.kind
+        && name == "类型"
+        && arguments.len() == 1
+    {
+        return Some(&arguments[0]);
+    }
+    None
+}
+
+fn is_number_type_name_literal(expr: &Expr) -> bool {
+    matches!(&expr.kind, ExprKind::Literal(Literal::String(s)) if s == "数")
+}
+
+fn collect_num_type_checks_in_stmt(
+    stmt: &Stmt,
+    source: &str,
+    line_index: &LineIndex,
+    edits: &mut Vec<TextEdit>,
+) {
+    match &stmt.kind {
+        StmtKind::Let { value, .. }
+        | StmtKind::Destructure { value, .. }
+        | StmtKind::Print(value)
+        | StmtKind::Expression(value)
+        | StmtKind::Throw(value)
+        | StmtKind::Return(Some(value)) => {
+            collect_num_type_checks_in_expr(value, source, line_index, edits);
+        }
+        StmtKind::Set { target, value } | StmtKind::CompoundSet { target, value, .. } => {
+            collect_num_type_checks_in_expr(target, source, line_index, edits);
+            collect_num_type_checks_in_expr(value, source, line_index, edits);
+        }
+        StmtKind::If {
+            condition,
+            then_branch,
+            else_if_branches,
+            else_branch,
+        } => {
+            collect_num_type_checks_in_expr(condition, source, line_index, edits);
+            for s in then_branch {
+                collect_num_type_checks_in_stmt(s, source, line_index, edits);
+            }
+            for (cond, body) in else_if_branches {
+                collect_num_type_checks_in_expr(cond, source, line_index, edits);
+                for s in body {
+                    collect_num_type_checks_in_stmt(s, source, line_index, edits);
+                }
+            }
+            for s in else_branch {
+                collect_num_type_checks_in_stmt(s, source, line_index, edits);
+            }
+        }
+        StmtKind::Match { subject, arms } => {
+            collect_num_type_checks_in_expr(subject, source, line_index, edits);
+            for arm in arms {
+                if let Some(guard) = &arm.guard {
+                    collect_num_type_checks_in_expr(guard, source, line_index, edits);
+                }
+                match &arm.body {
+                    MatchArmBody::Expr(e) => {
+                        collect_num_type_checks_in_expr(e, source, line_index, edits)
+                    }
+                    MatchArmBody::Stmt(s) => {
+                        collect_num_type_checks_in_stmt(s, source, line_index, edits)
+                    }
+                    MatchArmBody::Block(stmts) => {
+                        for s in stmts {
+                            collect_num_type_checks_in_stmt(s, source, line_index, edits);
+                        }
+                    }
+                }
+            }
+        }
+        StmtKind::While { condition, body } => {
+            collect_num_type_checks_in_expr(condition, source, line_index, edits);
+            for s in body {
+                collect_num_type_checks_in_stmt(s, source, line_index, edits);
+            }
+        }
+        StmtKind::For { iterable, body, .. } => {
+            collect_num_type_checks_in_expr(iterable, source, line_index, edits);
+            for s in body {
+                collect_num_type_checks_in_stmt(s, source, line_index, edits);
+            }
+        }
+        StmtKind::Try {
+            try_branch,
+            catch_branch,
+            finally_branch,
+            ..
+        } => {
+            for s in try_branch {
+                collect_num_type_checks_in_stmt(s, source, line_index, edits);
+            }
+            for s in catch_branch {
+                collect_num_type_checks_in_stmt(s, source, line_index, edits);
+            }
+            if let Some(stmts) = finally_branch {
+                for s in stmts {
+                    collect_num_type_checks_in_stmt(s, source, line_index, edits);
+                }
+            }
+        }
+        StmtKind::Function { params, body, .. } => {
+            for p in params {
+                if let Some(default) = &p.default {
+                    collect_num_type_checks_in_expr(default, source, line_index, edits);
+                }
+            }
+            for s in body {
+                collect_num_type_checks_in_stmt(s, source, line_index, edits);
+            }
+        }
+        StmtKind::Class {
+            fields, methods, ..
+        }
+        | StmtKind::Protocol {
+            fields, methods, ..
+        } => {
+            for f in fields {
+                if let Some(init) = &f.initial {
+                    collect_num_type_checks_in_expr(init, source, line_index, edits);
+                }
+            }
+            for m in methods {
+                collect_num_type_checks_in_stmt(m, source, line_index, edits);
+            }
+        }
+        StmtKind::Enum { methods, .. } => {
+            for m in methods {
+                collect_num_type_checks_in_stmt(m, source, line_index, edits);
+            }
+        }
+        StmtKind::Return(None)
+        | StmtKind::Break
+        | StmtKind::Continue
+        | StmtKind::Import { .. }
+        | StmtKind::ImportMembers { .. } => {}
+    }
+}
+
+fn collect_num_type_checks_in_expr(
+    expr: &Expr,
+    source: &str,
+    line_index: &LineIndex,
+    edits: &mut Vec<TextEdit>,
+) {
+    match &expr.kind {
+        ExprKind::Binary {
+            operator,
+            left,
+            right,
+        } => {
+            if matches!(operator, TokenKind::EqualEqual | TokenKind::BangEqual) {
+                let target_arg = if let Some(arg) = extract_typeof_arg(left)
+                    && is_number_type_name_literal(right)
+                {
+                    Some(arg)
+                } else if let Some(arg) = extract_typeof_arg(right)
+                    && is_number_type_name_literal(left)
+                {
+                    Some(arg)
+                } else {
+                    None
+                };
+                if let Some(arg) = target_arg
+                    && let Some((start, end)) = line_index.span_bytes(source, &expr.span)
+                    && let Some((arg_start, arg_end)) = line_index.span_bytes(source, &arg.span)
+                {
+                    let original = source[start..end].to_owned();
+                    let arg_src = &source[arg_start..arg_end];
+                    let replacement = if matches!(operator, TokenKind::EqualEqual) {
+                        format!("（{arg_src} 是 数）")
+                    } else {
+                        format!("（非 （{arg_src} 是 数））")
+                    };
+                    edits.push(TextEdit {
+                        start,
+                        end,
+                        replacement: replacement.clone(),
+                        item: V2MigrationItem {
+                            rule: "YXM007",
+                            level: DiagnosticLevel::Warning,
+                            line: expr.span.line,
+                            column: expr.span.column,
+                            auto_fixable: true,
+                            original,
+                            replacement: Some(replacement),
+                            message: "2.0 中整数的 类型() 返回“整”而非“数”，已改写为 1.x/2.0 双兼容的“是 数”判断".to_owned(),
+                        },
+                    });
+                    return;
+                }
+            }
+            collect_num_type_checks_in_expr(left, source, line_index, edits);
+            collect_num_type_checks_in_expr(right, source, line_index, edits);
+        }
+        ExprKind::StringInterpolation(parts) => {
+            for part in parts {
+                if let InterpolationPart::Expr(inner) = part {
+                    collect_num_type_checks_in_expr(inner, source, line_index, edits);
+                }
+            }
+        }
+        ExprKind::List(items) | ExprKind::Tuple(items) => {
+            for item in items {
+                collect_num_type_checks_in_expr(item, source, line_index, edits);
+            }
+        }
+        ExprKind::Map(entries) => {
+            for (k, v) in entries {
+                collect_num_type_checks_in_expr(k, source, line_index, edits);
+                collect_num_type_checks_in_expr(v, source, line_index, edits);
+            }
+        }
+        ExprKind::Unary { right, .. } | ExprKind::Await { task: right } => {
+            collect_num_type_checks_in_expr(right, source, line_index, edits);
+        }
+        ExprKind::TypeTest { value, .. } => {
+            collect_num_type_checks_in_expr(value, source, line_index, edits);
+        }
+        ExprKind::TypeApply { target, .. } => {
+            collect_num_type_checks_in_expr(target, source, line_index, edits);
+        }
+        ExprKind::Call { callee, arguments } => {
+            collect_num_type_checks_in_expr(callee, source, line_index, edits);
+            for arg in arguments {
+                collect_num_type_checks_in_expr(arg, source, line_index, edits);
+            }
+        }
+        ExprKind::Get { object, .. } => {
+            collect_num_type_checks_in_expr(object, source, line_index, edits);
+        }
+        ExprKind::Index { object, index } => {
+            collect_num_type_checks_in_expr(object, source, line_index, edits);
+            collect_num_type_checks_in_expr(index, source, line_index, edits);
+        }
+        ExprKind::Slice { object, start, end } => {
+            collect_num_type_checks_in_expr(object, source, line_index, edits);
+            if let Some(s) = start {
+                collect_num_type_checks_in_expr(s, source, line_index, edits);
+            }
+            if let Some(e) = end {
+                collect_num_type_checks_in_expr(e, source, line_index, edits);
+            }
+        }
+        ExprKind::Lambda { params, body, .. } => {
+            for p in params {
+                if let Some(d) = &p.default {
+                    collect_num_type_checks_in_expr(d, source, line_index, edits);
+                }
+            }
+            match body {
+                LambdaBody::Expr(inner) => {
+                    collect_num_type_checks_in_expr(inner, source, line_index, edits);
+                }
+                LambdaBody::Block(stmts) => {
+                    for s in stmts {
+                        collect_num_type_checks_in_stmt(s, source, line_index, edits);
+                    }
+                }
+            }
+        }
+        ExprKind::Match { subject, arms } => {
+            collect_num_type_checks_in_expr(subject, source, line_index, edits);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    collect_num_type_checks_in_expr(g, source, line_index, edits);
+                }
+                match &arm.body {
+                    MatchArmBody::Expr(e) => {
+                        collect_num_type_checks_in_expr(e, source, line_index, edits);
+                    }
+                    MatchArmBody::Stmt(s) => {
+                        collect_num_type_checks_in_stmt(s, source, line_index, edits);
+                    }
+                    MatchArmBody::Block(stmts) => {
+                        for s in stmts {
+                            collect_num_type_checks_in_stmt(s, source, line_index, edits);
+                        }
+                    }
+                }
+            }
+        }
+        ExprKind::Literal(_) | ExprKind::Variable(_) | ExprKind::This | ExprKind::Super { .. } => {}
+    }
+}
+
 fn flatten_nested_else_if(source: &str) -> (String, Vec<V2MigrationItem>) {
     let mut current = source.to_owned();
     let mut items = Vec::new();
@@ -1431,5 +1758,35 @@ mod tests {
         let native_plan = migrate_v2(v2_native);
         assert!(!native_plan.changed);
         assert!(!native_plan.items.iter().any(|i| i.rule == "YXM006"));
+    }
+
+    #[test]
+    fn yxm007_rewrites_typeof_number_comparisons_to_dual_compatible_is_number() {
+        let legacy = r#"法 检（值：任意）：理 则
+    若 类型（值） 等于 「数」 则
+        归 真；
+    终
+    若 （类型（值） 不等于 「数」） 则
+        归 假；
+    终
+    归 类型（值） 等于 「文」；
+终
+"#;
+        let plan = migrate_v2_with_options(legacy, MigrateOptions { compat_15: true });
+        assert!(plan.changed);
+        assert_eq!(plan.items.iter().filter(|i| i.rule == "YXM007").count(), 2);
+        assert!(
+            plan.migrated.contains("若 （值 是 数） 则"),
+            "{}",
+            plan.migrated
+        );
+        assert!(
+            plan.migrated.contains("若 （（非 （值 是 数））） 则"),
+            "{}",
+            plan.migrated
+        );
+        assert!(plan.migrated.contains("归 类型（值） 等于 「文」；"));
+        let second = migrate_v2_with_options(&plan.migrated, MigrateOptions { compat_15: true });
+        assert!(!second.changed);
     }
 }
