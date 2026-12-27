@@ -91,6 +91,45 @@ enum GuardedNative {
     ResourceReadBytes,
     ResourceReadText,
     ResourceList,
+    MathRem,
+    FileCreateDirExclusive,
+    FileStreamOpen,
+    FileStreamRead,
+    FileStreamWrite,
+    FileStreamSeek,
+    FileStreamFlush,
+    FileStreamClose,
+    HttpDownloadToFile,
+    SocketTlsListen,
+    BitAnd,
+    BitOr,
+    BitXor,
+    BitNot,
+    BitShl,
+    BitShr,
+    BitUshr,
+    BitRotl,
+    BitRotr,
+    Int64Parse,
+    Int64FromNumber,
+    Int64Add,
+    Int64Sub,
+    Int64Mul,
+    Int64Div,
+    Int64Rem,
+    Int64Cmp,
+    Int64And,
+    Int64Or,
+    Int64Xor,
+    Int64Shl,
+    Int64Shr,
+    TaskSleep,
+    TaskYield,
+    TaskState,
+    TaskCancel,
+    TaskIsDone,
+    TaskIsCancelled,
+    TaskRace,
 }
 
 #[derive(Clone)]
@@ -910,6 +949,7 @@ pub struct Interpreter {
     socket_quota: crate::stdlib::SocketQuota,
     resources: crate::budget::ResourceMeter,
     arguments: Vec<String>,
+    file_streams: crate::stdlib_v15::FileStreamTable,
 }
 
 struct ActiveDebugFrame {
@@ -1026,6 +1066,7 @@ impl Interpreter {
             socket_quota: crate::stdlib::SocketQuota::default(),
             resources: crate::budget::ResourceMeter::new(crate::budget::ExecutionBudget::default()),
             arguments: Vec::new(),
+            file_streams: crate::stdlib_v15::FileStreamTable::default(),
         }
     }
 
@@ -2373,6 +2414,383 @@ impl Interpreter {
                     entries.into_iter().map(Value::String).collect(),
                 ))))
             }
+            GuardedNative::MathRem => {
+                let left = number_argument(arguments, 0, "数学.取模")?;
+                let right = number_argument(arguments, 1, "数学.取模")?;
+                if right == 0.0 {
+                    return Err(RuntimeError::new("“数学.取模”除数不可为零"));
+                }
+                Ok(Value::Number(left % right))
+            }
+            GuardedNative::FileCreateDirExclusive => {
+                let path = string_argument(arguments, 0, "文件.创建单目录")?;
+                crate::stdlib_v15::file_create_dir_exclusive(path, &self.permissions)
+                    .map(|()| Value::Nil)
+                    .map_err(RuntimeError::new)
+            }
+            GuardedNative::FileStreamOpen => {
+                let path = string_argument(arguments, 0, "文件.打开")?;
+                let mode = string_argument(arguments, 1, "文件.打开")?;
+                self.file_streams
+                    .open(path, mode, &self.permissions)
+                    .map(|id| Value::Number(id as f64))
+                    .map_err(RuntimeError::new)
+            }
+            GuardedNative::FileStreamRead => {
+                let handle = nonnegative_safe_u64_argument(arguments, 0, "文件.流读")?;
+                let max_bytes = nonnegative_usize_argument(
+                    arguments,
+                    1,
+                    "文件.流读",
+                    crate::stdlib::BYTES_MAX_VALUE_BYTES,
+                )?;
+                self.file_streams
+                    .read(handle, max_bytes)
+                    .map(|bytes| Value::Bytes(Rc::new(bytes)))
+                    .map_err(RuntimeError::new)
+            }
+            GuardedNative::FileStreamWrite => {
+                let handle = nonnegative_safe_u64_argument(arguments, 0, "文件.流写")?;
+                let written = match &arguments[1] {
+                    Value::Bytes(bytes) => self.file_streams.write(handle, bytes.as_ref()),
+                    Value::String(text) => self.file_streams.write(handle, text.as_bytes()),
+                    value => {
+                        return Err(RuntimeError::new(format!(
+                            "“文件.流写”第二参数须为字节串或文，不可为{}",
+                            value.type_name()
+                        )));
+                    }
+                };
+                written
+                    .map(|count| Value::Number(count as f64))
+                    .map_err(RuntimeError::new)
+            }
+            GuardedNative::FileStreamSeek => {
+                let handle = nonnegative_safe_u64_argument(arguments, 0, "文件.流定位")?;
+                let offset_num = number_argument(arguments, 1, "文件.流定位")?;
+                if !offset_num.is_finite() || offset_num.fract() != 0.0 {
+                    return Err(RuntimeError::new("“文件.流定位”偏移须为整数"));
+                }
+                let whence = string_argument(arguments, 2, "文件.流定位")?;
+                self.file_streams
+                    .seek(handle, offset_num as i64, whence)
+                    .map(|pos| Value::Number(pos as f64))
+                    .map_err(RuntimeError::new)
+            }
+            GuardedNative::FileStreamFlush => {
+                let handle = nonnegative_safe_u64_argument(arguments, 0, "文件.流刷新")?;
+                self.file_streams
+                    .flush(handle)
+                    .map(|()| Value::Nil)
+                    .map_err(RuntimeError::new)
+            }
+            GuardedNative::FileStreamClose => {
+                let handle = nonnegative_safe_u64_argument(arguments, 0, "文件.流关闭")?;
+                self.file_streams
+                    .close(handle)
+                    .map(|()| Value::Nil)
+                    .map_err(RuntimeError::new)
+            }
+            GuardedNative::HttpDownloadToFile => {
+                let method = string_argument(arguments, 0, "网络.下载到文件")?;
+                let url = string_argument(arguments, 1, "网络.下载到文件")?;
+                let headers = string_map_argument(arguments, 2, "网络.下载到文件")?;
+                let body = match &arguments[3] {
+                    Value::Nil => None,
+                    Value::Bytes(bytes) => Some(bytes.as_slice()),
+                    value => {
+                        return Err(RuntimeError::bytes(
+                            "BYTES_TYPE",
+                            format!(
+                                "“网络.下载到文件”第 4 参数须为字节串或空，不可为{}",
+                                value.type_name()
+                            ),
+                        ));
+                    }
+                };
+                let dest = string_argument(arguments, 4, "网络.下载到文件")?;
+                let timeout = positive_u64_argument(arguments, 5, "网络.下载到文件", "超时毫秒")?;
+                let downloaded = crate::stdlib::http_download_to_file_guarded(
+                    method,
+                    url,
+                    &headers,
+                    body,
+                    dest,
+                    timeout,
+                    &self.permissions,
+                )
+                .map_err(RuntimeError::network)?;
+                let resp_headers = Value::Map(Rc::new(RefCell::new(YanxuMap {
+                    entries: downloaded
+                        .headers
+                        .into_iter()
+                        .map(|(k, v)| (Value::String(k), Value::String(v)))
+                        .collect(),
+                })));
+                Ok(string_key_map(vec![
+                    ("状态", Value::Number(f64::from(downloaded.status))),
+                    ("地址", Value::String(downloaded.url)),
+                    ("字节数", Value::Number(downloaded.bytes as f64)),
+                    ("首部", resp_headers),
+                ]))
+            }
+            GuardedNative::SocketTlsListen => {
+                let address = string_argument(arguments, 0, "套接字.TLS监听")?;
+                let cert_path = string_argument(arguments, 1, "套接字.TLS监听")?;
+                let key_path = string_argument(arguments, 2, "套接字.TLS监听")?;
+                crate::stdlib::socket_tls_listen_guarded(
+                    address,
+                    cert_path,
+                    key_path,
+                    &self.permissions,
+                    &self.socket_quota,
+                )
+                .map(|socket| Value::Socket(Rc::new(RefCell::new(socket))))
+                .map_err(RuntimeError::socket)
+            }
+            GuardedNative::BitAnd => crate::stdlib_v15::bit_and(
+                number_argument(arguments, 0, "位.与")?,
+                number_argument(arguments, 1, "位.与")?,
+            )
+            .map(Value::Number)
+            .map_err(RuntimeError::new),
+            GuardedNative::BitOr => crate::stdlib_v15::bit_or(
+                number_argument(arguments, 0, "位.或")?,
+                number_argument(arguments, 1, "位.或")?,
+            )
+            .map(Value::Number)
+            .map_err(RuntimeError::new),
+            GuardedNative::BitXor => crate::stdlib_v15::bit_xor(
+                number_argument(arguments, 0, "位.异或")?,
+                number_argument(arguments, 1, "位.异或")?,
+            )
+            .map(Value::Number)
+            .map_err(RuntimeError::new),
+            GuardedNative::BitNot => {
+                crate::stdlib_v15::bit_not(number_argument(arguments, 0, "位.非")?)
+                    .map(Value::Number)
+                    .map_err(RuntimeError::new)
+            }
+            GuardedNative::BitShl => crate::stdlib_v15::bit_shl(
+                number_argument(arguments, 0, "位.左移")?,
+                number_argument(arguments, 1, "位.左移")?,
+            )
+            .map(Value::Number)
+            .map_err(RuntimeError::new),
+            GuardedNative::BitShr => crate::stdlib_v15::bit_shr(
+                number_argument(arguments, 0, "位.算术右移")?,
+                number_argument(arguments, 1, "位.算术右移")?,
+            )
+            .map(Value::Number)
+            .map_err(RuntimeError::new),
+            GuardedNative::BitUshr => crate::stdlib_v15::bit_ushr(
+                number_argument(arguments, 0, "位.逻辑右移")?,
+                number_argument(arguments, 1, "位.逻辑右移")?,
+            )
+            .map(Value::Number)
+            .map_err(RuntimeError::new),
+            GuardedNative::BitRotl => crate::stdlib_v15::bit_rotl(
+                number_argument(arguments, 0, "位.循环左移")?,
+                number_argument(arguments, 1, "位.循环左移")?,
+            )
+            .map(Value::Number)
+            .map_err(RuntimeError::new),
+            GuardedNative::BitRotr => crate::stdlib_v15::bit_rotr(
+                number_argument(arguments, 0, "位.循环右移")?,
+                number_argument(arguments, 1, "位.循环右移")?,
+            )
+            .map(Value::Number)
+            .map_err(RuntimeError::new),
+            GuardedNative::Int64Parse => {
+                crate::stdlib_v15::int64_parse(string_argument(arguments, 0, "整64.解析")?)
+                    .map(Value::String)
+                    .map_err(RuntimeError::new)
+            }
+            GuardedNative::Int64FromNumber => {
+                crate::stdlib_v15::int64_from_number(number_argument(arguments, 0, "整64.自数")?)
+                    .map(Value::String)
+                    .map_err(RuntimeError::new)
+            }
+            GuardedNative::Int64Add => crate::stdlib_v15::int64_add(
+                string_argument(arguments, 0, "整64.加")?,
+                string_argument(arguments, 1, "整64.加")?,
+            )
+            .map(Value::String)
+            .map_err(RuntimeError::new),
+            GuardedNative::Int64Sub => crate::stdlib_v15::int64_sub(
+                string_argument(arguments, 0, "整64.减")?,
+                string_argument(arguments, 1, "整64.减")?,
+            )
+            .map(Value::String)
+            .map_err(RuntimeError::new),
+            GuardedNative::Int64Mul => crate::stdlib_v15::int64_mul(
+                string_argument(arguments, 0, "整64.乘")?,
+                string_argument(arguments, 1, "整64.乘")?,
+            )
+            .map(Value::String)
+            .map_err(RuntimeError::new),
+            GuardedNative::Int64Div => crate::stdlib_v15::int64_div(
+                string_argument(arguments, 0, "整64.除")?,
+                string_argument(arguments, 1, "整64.除")?,
+            )
+            .map(Value::String)
+            .map_err(RuntimeError::new),
+            GuardedNative::Int64Rem => crate::stdlib_v15::int64_rem(
+                string_argument(arguments, 0, "整64.取模")?,
+                string_argument(arguments, 1, "整64.取模")?,
+            )
+            .map(Value::String)
+            .map_err(RuntimeError::new),
+            GuardedNative::Int64Cmp => crate::stdlib_v15::int64_cmp(
+                string_argument(arguments, 0, "整64.比较")?,
+                string_argument(arguments, 1, "整64.比较")?,
+            )
+            .map(Value::Number)
+            .map_err(RuntimeError::new),
+            GuardedNative::Int64And => crate::stdlib_v15::int64_and(
+                string_argument(arguments, 0, "整64.与")?,
+                string_argument(arguments, 1, "整64.与")?,
+            )
+            .map(Value::String)
+            .map_err(RuntimeError::new),
+            GuardedNative::Int64Or => crate::stdlib_v15::int64_or(
+                string_argument(arguments, 0, "整64.或")?,
+                string_argument(arguments, 1, "整64.或")?,
+            )
+            .map(Value::String)
+            .map_err(RuntimeError::new),
+            GuardedNative::Int64Xor => crate::stdlib_v15::int64_xor(
+                string_argument(arguments, 0, "整64.异或")?,
+                string_argument(arguments, 1, "整64.异或")?,
+            )
+            .map(Value::String)
+            .map_err(RuntimeError::new),
+            GuardedNative::Int64Shl => crate::stdlib_v15::int64_shl(
+                string_argument(arguments, 0, "整64.左移")?,
+                number_argument(arguments, 1, "整64.左移")?,
+            )
+            .map(Value::String)
+            .map_err(RuntimeError::new),
+            GuardedNative::Int64Shr => crate::stdlib_v15::int64_shr(
+                string_argument(arguments, 0, "整64.右移")?,
+                number_argument(arguments, 1, "整64.右移")?,
+            )
+            .map(Value::String)
+            .map_err(RuntimeError::new),
+            GuardedNative::TaskSleep => {
+                let millis = number_argument(arguments, 0, "任务.休眠")?;
+                if !millis.is_finite() || !(0.0..=60_000.0).contains(&millis) {
+                    return Err(RuntimeError::new("“任务.休眠”毫秒数须在 0 至 60000 之间"));
+                }
+                if millis > 0.0 {
+                    std::thread::sleep(std::time::Duration::from_secs_f64(millis / 1000.0));
+                }
+                Ok(Value::Nil)
+            }
+            GuardedNative::TaskYield => Ok(Value::Nil),
+            GuardedNative::TaskState => match &arguments[0] {
+                Value::Task(task) => {
+                    let label = match &task.borrow().state {
+                        YanxuTaskState::Pending { .. } => "待行",
+                        YanxuTaskState::Running => "运行中",
+                        YanxuTaskState::Completed(_) => "已成",
+                        YanxuTaskState::Failed(_) => "已败",
+                        YanxuTaskState::Cancelled => "已取消",
+                    };
+                    Ok(Value::String(label.into()))
+                }
+                value => Err(RuntimeError::new(format!(
+                    "“任务.状态”须收任务，不可收{}",
+                    value.type_name()
+                ))),
+            },
+            GuardedNative::TaskCancel => match &arguments[0] {
+                Value::Task(task) => {
+                    let mut state = task.borrow_mut();
+                    if matches!(state.state, YanxuTaskState::Pending { .. }) {
+                        state.state = YanxuTaskState::Cancelled;
+                        Ok(Value::Bool(true))
+                    } else {
+                        Ok(Value::Bool(false))
+                    }
+                }
+                value => Err(RuntimeError::new(format!(
+                    "“任务.取消”须收任务，不可收{}",
+                    value.type_name()
+                ))),
+            },
+            GuardedNative::TaskIsDone => match &arguments[0] {
+                Value::Task(task) => Ok(Value::Bool(matches!(
+                    task.borrow().state,
+                    YanxuTaskState::Completed(_)
+                        | YanxuTaskState::Failed(_)
+                        | YanxuTaskState::Cancelled
+                ))),
+                value => Err(RuntimeError::new(format!(
+                    "“任务.是否完成”须收任务，不可收{}",
+                    value.type_name()
+                ))),
+            },
+            GuardedNative::TaskIsCancelled => match &arguments[0] {
+                Value::Task(task) => Ok(Value::Bool(matches!(
+                    task.borrow().state,
+                    YanxuTaskState::Cancelled
+                ))),
+                value => Err(RuntimeError::new(format!(
+                    "“任务.是否取消”须收任务，不可收{}",
+                    value.type_name()
+                ))),
+            },
+            GuardedNative::TaskRace => {
+                let values = match &arguments[0] {
+                    Value::List(values) => values.borrow().clone(),
+                    Value::Tuple(values) => values.as_ref().clone(),
+                    value => {
+                        return Err(RuntimeError::new(format!(
+                            "“任务.竞候”须收任务列，不可收{}",
+                            value.type_name()
+                        )));
+                    }
+                };
+                if values.is_empty() {
+                    return Err(RuntimeError::new("“任务.竞候”不可接收空任务列"));
+                }
+                let tasks = values
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| match v {
+                        Value::Task(task) => Ok(task.clone()),
+                        other => Err(RuntimeError::new(format!(
+                            "“任务.竞候”第 {} 项须为任务，不可为{}",
+                            i + 1,
+                            other.type_name()
+                        ))),
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let mut first_error = None;
+                for (index, task) in tasks.iter().enumerate() {
+                    match self.await_task(task) {
+                        Ok(value) => {
+                            for other in &tasks[index + 1..] {
+                                let mut t = other.borrow_mut();
+                                if matches!(t.state, YanxuTaskState::Pending { .. }) {
+                                    t.state = YanxuTaskState::Cancelled;
+                                }
+                            }
+                            return Ok(value);
+                        }
+                        Err(err) => {
+                            if first_error.is_none() {
+                                first_error = Some(err);
+                            }
+                        }
+                    }
+                }
+                let mut err =
+                    first_error.unwrap_or_else(|| RuntimeError::new("“任务.竞候”所有任务均失败"));
+                err.frames.push("结构化竞候".into());
+                Err(err)
+            }
         }
     }
 
@@ -3390,6 +3808,13 @@ fn standard_module(name: &str) -> Result<Rc<YanxuModule>, RuntimeError> {
             define_export_native(&environment, &mut exports, "余弦", 1, native_cos);
             define_export_native(&environment, &mut exports, "最小", 2, native_min);
             define_export_native(&environment, &mut exports, "最大", 2, native_max);
+            define_export_intrinsic(
+                &environment,
+                &mut exports,
+                "取模",
+                2,
+                NativeKind::Guarded(GuardedNative::MathRem),
+            );
         }
         "文字" => {
             define_export_native(&environment, &mut exports, "修剪", 1, native_trim);
@@ -3522,6 +3947,13 @@ fn standard_module(name: &str) -> Result<Rc<YanxuModule>, RuntimeError> {
                 ("追加字节", 2, GuardedNative::AppendBytes),
                 ("状态", 1, GuardedNative::FileStatus),
                 ("创建目录", 1, GuardedNative::CreateDirectory),
+                ("创建单目录", 1, GuardedNative::FileCreateDirExclusive),
+                ("打开", 2, GuardedNative::FileStreamOpen),
+                ("流读", 2, GuardedNative::FileStreamRead),
+                ("流写", 2, GuardedNative::FileStreamWrite),
+                ("流定位", 3, GuardedNative::FileStreamSeek),
+                ("流刷新", 1, GuardedNative::FileStreamFlush),
+                ("流关闭", 1, GuardedNative::FileStreamClose),
                 ("删除", 2, GuardedNative::RemovePath),
                 ("快照", 1, GuardedNative::FileSnapshot),
                 ("检测变更", 2, GuardedNative::FileDetectChanges),
@@ -3584,11 +4016,19 @@ fn standard_module(name: &str) -> Result<Rc<YanxuModule>, RuntimeError> {
                 6,
                 NativeKind::Guarded(GuardedNative::HttpBytesRequest),
             );
+            define_export_intrinsic(
+                &environment,
+                &mut exports,
+                "下载到文件",
+                6,
+                NativeKind::Guarded(GuardedNative::HttpDownloadToFile),
+            );
         }
         "套接字" => {
             for (name, arity, function) in [
                 ("TCP连接", 2, GuardedNative::SocketTcpConnect),
                 ("TCP监听", 1, GuardedNative::SocketTcpListen),
+                ("TLS监听", 3, GuardedNative::SocketTlsListen),
                 ("接受", 2, GuardedNative::SocketAccept),
                 ("发送", 3, GuardedNative::SocketSend),
                 ("接收", 3, GuardedNative::SocketReceive),
@@ -4039,6 +4479,71 @@ fn standard_module(name: &str) -> Result<Rc<YanxuModule>, RuntimeError> {
                 1,
                 native_parse_http_date,
             );
+        }
+        "位运算" => {
+            for (name, arity, function) in [
+                ("按位与", 2, GuardedNative::BitAnd),
+                ("按位或", 2, GuardedNative::BitOr),
+                ("按位异或", 2, GuardedNative::BitXor),
+                ("按位非", 1, GuardedNative::BitNot),
+                ("左移", 2, GuardedNative::BitShl),
+                ("右移", 2, GuardedNative::BitShr),
+                ("无符号右移", 2, GuardedNative::BitUshr),
+                ("循环左移", 2, GuardedNative::BitRotl),
+                ("循环右移", 2, GuardedNative::BitRotr),
+            ] {
+                define_export_intrinsic(
+                    &environment,
+                    &mut exports,
+                    name,
+                    arity,
+                    NativeKind::Guarded(function),
+                );
+            }
+        }
+        "整64" => {
+            for (name, arity, function) in [
+                ("解析", 1, GuardedNative::Int64Parse),
+                ("从数", 1, GuardedNative::Int64FromNumber),
+                ("相加", 2, GuardedNative::Int64Add),
+                ("相减", 2, GuardedNative::Int64Sub),
+                ("相乘", 2, GuardedNative::Int64Mul),
+                ("相除", 2, GuardedNative::Int64Div),
+                ("取模", 2, GuardedNative::Int64Rem),
+                ("比较", 2, GuardedNative::Int64Cmp),
+                ("按位与", 2, GuardedNative::Int64And),
+                ("按位或", 2, GuardedNative::Int64Or),
+                ("按位异或", 2, GuardedNative::Int64Xor),
+                ("左移", 2, GuardedNative::Int64Shl),
+                ("右移", 2, GuardedNative::Int64Shr),
+            ] {
+                define_export_intrinsic(
+                    &environment,
+                    &mut exports,
+                    name,
+                    arity,
+                    NativeKind::Guarded(function),
+                );
+            }
+        }
+        "任务" => {
+            for (name, arity, function) in [
+                ("休眠", 1, GuardedNative::TaskSleep),
+                ("让出", 0, GuardedNative::TaskYield),
+                ("状态", 1, GuardedNative::TaskState),
+                ("取消", 1, GuardedNative::TaskCancel),
+                ("是否完成", 1, GuardedNative::TaskIsDone),
+                ("是否取消", 1, GuardedNative::TaskIsCancelled),
+                ("竞候", 1, GuardedNative::TaskRace),
+            ] {
+                define_export_intrinsic(
+                    &environment,
+                    &mut exports,
+                    name,
+                    arity,
+                    NativeKind::Guarded(function),
+                );
+            }
         }
         _ => return Err(RuntimeError::new(format!("未有标准模块“{name}”"))),
     }

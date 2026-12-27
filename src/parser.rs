@@ -7,7 +7,9 @@ use crate::token::{Token, TokenKind};
 use std::fmt;
 
 const MAX_SYNTAX_DEPTH: usize = 32;
+const MAX_CHAIN_DEPTH: usize = 128;
 const SYNTAX_DEPTH_ERROR: &str = "语法结构深度不得超过 32 层";
+const CHAIN_DEPTH_ERROR: &str = "链式表达式长度不得超过 128 层";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParseError {
@@ -635,7 +637,7 @@ impl Parser {
             let right = self.and()?;
             let span = expr.expr.span.through(&right.expr.span);
             let depth = expr.depth.max(right.depth).saturating_add(1);
-            expr = self.parsed_expr(
+            expr = self.parsed_chain_expr(
                 ExprKind::Binary {
                     left: Box::new(expr.expr),
                     operator,
@@ -655,7 +657,7 @@ impl Parser {
             let right = self.equality()?;
             let span = expr.expr.span.through(&right.expr.span);
             let depth = expr.depth.max(right.depth).saturating_add(1);
-            expr = self.parsed_expr(
+            expr = self.parsed_chain_expr(
                 ExprKind::Binary {
                     left: Box::new(expr.expr),
                     operator,
@@ -727,7 +729,7 @@ impl Parser {
             let right = next(self)?;
             let span = expr.expr.span.through(&right.expr.span);
             let depth = expr.depth.max(right.depth).saturating_add(1);
-            expr = self.parsed_expr(
+            expr = self.parsed_chain_expr(
                 ExprKind::Binary {
                     left: Box::new(expr.expr),
                     operator,
@@ -805,7 +807,7 @@ impl Parser {
                     .unwrap_or(0)
                     .max(expr.depth)
                     .saturating_add(1);
-                expr = self.parsed_expr(
+                expr = self.parsed_chain_expr(
                     ExprKind::Call {
                         callee: Box::new(expr.expr),
                         arguments: arguments
@@ -820,7 +822,7 @@ impl Parser {
                 let (name, name_span) = self.identifier_token("点号之后须有成员名")?;
                 let span = expr.expr.span.through(&name_span);
                 let depth = expr.depth.saturating_add(1);
-                expr = self.parsed_expr(
+                expr = self.parsed_chain_expr(
                     ExprKind::Get {
                         object: Box::new(expr.expr),
                         name,
@@ -1284,6 +1286,26 @@ impl Parser {
         })
     }
 
+    fn parsed_chain_expr(
+        &self,
+        kind: ExprKind,
+        span: Span,
+        depth: usize,
+    ) -> Result<ParsedExpr, ParseError> {
+        if depth > MAX_CHAIN_DEPTH {
+            return Err(ParseError {
+                message: CHAIN_DEPTH_ERROR.into(),
+                line: span.line,
+                column: span.column,
+                span,
+            });
+        }
+        Ok(ParsedExpr {
+            expr: Expr::new(kind, span),
+            depth,
+        })
+    }
+
     fn error_here(&self, message: impl Into<String>) -> ParseError {
         ParseError {
             message: message.into(),
@@ -1546,12 +1568,18 @@ mod tests {
     }
 
     #[test]
+    fn accepts_long_flat_binary_and_member_chains() {
+        let binary_chain = format!("言 {}1；", "1 加 ".repeat(MAX_CHAIN_DEPTH - 1));
+        let member_chain = format!("言 值{}；", ".成员".repeat(MAX_CHAIN_DEPTH - 1));
+        parse(lexer::scan(&binary_chain).unwrap()).unwrap();
+        parse(lexer::scan(&member_chain).unwrap()).unwrap();
+    }
+
+    #[test]
     fn rejects_every_unbounded_syntax_depth_path() {
-        let sources = [
+        let syntax_sources = [
             "[".repeat(MAX_SYNTAX_DEPTH + 1),
             format!("言 {}1；", "-".repeat(MAX_SYNTAX_DEPTH)),
-            format!("言 {}1；", "1 加 ".repeat(MAX_SYNTAX_DEPTH)),
-            format!("言 值{}；", ".成员".repeat(MAX_SYNTAX_DEPTH)),
             format!(
                 "定 值：{}数{} 为 1；",
                 "列<".repeat(MAX_SYNTAX_DEPTH),
@@ -1564,9 +1592,18 @@ mod tests {
             ),
         ];
 
-        for source in sources {
+        for source in syntax_sources {
             let error = parse(lexer::scan(&source).unwrap()).unwrap_err();
             assert_eq!(error.message, SYNTAX_DEPTH_ERROR, "source: {source}");
+        }
+
+        let chain_sources = [
+            format!("言 {}1；", "1 加 ".repeat(MAX_CHAIN_DEPTH)),
+            format!("言 值{}；", ".成员".repeat(MAX_CHAIN_DEPTH)),
+        ];
+        for source in chain_sources {
+            let error = parse(lexer::scan(&source).unwrap()).unwrap_err();
+            assert_eq!(error.message, CHAIN_DEPTH_ERROR, "source: {source}");
         }
     }
 }

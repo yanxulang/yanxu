@@ -32,6 +32,7 @@ pub mod resolver;
 pub mod semantic;
 pub mod source;
 pub mod stdlib;
+pub(crate) mod stdlib_v15;
 pub mod testing;
 pub mod token;
 pub mod type_checker;

@@ -1,6 +1,6 @@
 [package]
 name = "yanxu"
-version = "1.4.0"
+version = "1.5.0"
 edition = "2024"
 rust-version = "1.89"
 description = "言序：以 Rust 编写的文言风格解释型编程语言"
@@ -42,6 +42,7 @@ include = [
 [workspace]
 members = [
     "crates/yanxu-package",
+    "crates/yanxu-native-sdk",
     "examples/native-extension-rust",
     "examples/native-extension-v2-rust",
 ]
@@ -82,16 +83,18 @@ spdx = "0.13.4"
 toml = "0.8"
 tar = "0.4"
 url = "2"
-yanxu-package = { path = "crates/yanxu-package", version = "1.4.0" }
+yanxu-package = { path = "crates/yanxu-package", version = "1.5.0" }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 goblin = "0.10.7"
 libloading = "0.8"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = { version = "1", features = ["std"] }
 rustyline = "18.0.1"
 ureq = { version = "3.3", default-features = false, features = ["rustls"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 proc-macro2 = "1"

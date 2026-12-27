@@ -4,7 +4,7 @@
 
 ## 当前版本
 
-- 当前源码版本：`1.4.0`
+- 当前源码版本：`1.5.0`
 - 正式语言规范：版本 `1`
 - 最早受兼容语料持续验证的源码版本：`0.3`
 - Rust 最低支持版本：`1.89`；六个原生目标与 WASI 均在最低版本工具链执行构建门禁
@@ -19,7 +19,7 @@
 | 字节码 | 2 | 2 |
 | 原生扩展 ABI | 2 | 1、2 |
 | 工程协议 | 1 | 1 |
-| 标准库 API 清单 | 1 | 25 个模块 |
+| 标准库 API 清单 | 1 | 28 个模块 |
 | 兼容报告 | 1 | 13 卷语料 |
 
 以下 JSON 与上表共同维护，并由工作区测试直接核对实现常量、Cargo 版本、标准库清单和`compat/`内容。版本或计数变化而未同步本文件时，质量门禁会失败。
@@ -27,7 +27,7 @@
 ```json
 {
   "status_schema": 1,
-  "current_version": "1.4.0",
+  "current_version": "1.5.0",
   "language_spec_version": 1,
   "manifest_format": { "current": 2, "readable": [1, 2] },
   "lock_format": { "current": 2, "readable": [1, 2] },
@@ -36,7 +36,7 @@
   "native_abi": { "current": 2, "provided": [1, 2] },
   "engineering_protocol": { "current": 1, "readable": [1] },
   "stdlib_api_schema": 1,
-  "stdlib_modules": 25,
+  "stdlib_modules": 28,
   "compatibility_report_schema": 1,
   "compatibility_cases": 13,
   "minimum_supported_source_version": "0.3",

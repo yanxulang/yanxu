@@ -400,13 +400,15 @@ jobs:
           )
           cargo_metadata="$(cargo metadata --no-deps --format-version 1)"
           package_version="$(jq -er '.packages[] | select(.name == "yanxu-package") | .version' <<<"$cargo_metadata")"
+          native_sdk_version="$(jq -er '.packages[] | select(.name == "yanxu-native-sdk") | .version' <<<"$cargo_metadata")"
           native_v1_version="$(jq -er '.packages[] | select(.name == "yanxu-native-example") | .version' <<<"$cargo_metadata")"
           native_v2_version="$(jq -er '.packages[] | select(.name == "yanxu-native-v2-example") | .version' <<<"$cargo_metadata")"
-          component_names=(yanxu yanxu-package yanxu-native-example yanxu-native-v2-example)
-          component_versions=("$VERSION" "$package_version" "$native_v1_version" "$native_v2_version")
+          component_names=(yanxu yanxu-package yanxu-native-sdk yanxu-native-example yanxu-native-v2-example)
+          component_versions=("$VERSION" "$package_version" "$native_sdk_version" "$native_v1_version" "$native_v2_version")
           component_sboms=(
             "yanxu-$VERSION.cdx.json"
             "yanxu-package-$package_version.cdx.json"
+            "yanxu-native-sdk-$native_sdk_version.cdx.json"
             "yanxu-native-example-$native_v1_version.cdx.json"
             "yanxu-native-v2-example-$native_v2_version.cdx.json"
           )
@@ -432,9 +434,9 @@ jobs:
             provenance_subjects+=("$component_sbom")
             expected_assets+=("$component_sbom")
           done
-          test "${#expected_assets[@]}" -eq 24
-          test "$(find dist -mindepth 1 -maxdepth 1 | wc -l)" -eq 24
-          test "$(find dist -mindepth 1 -maxdepth 1 -type f | wc -l)" -eq 24
+          test "${#expected_assets[@]}" -eq 25
+          test "$(find dist -mindepth 1 -maxdepth 1 | wc -l)" -eq 25
+          test "$(find dist -mindepth 1 -maxdepth 1 -type f | wc -l)" -eq 25
 
           # 任何资产内容在解析或解包前，必须先匹配本次受信任发行工作流的构建来源证明。
           for subject in "${provenance_subjects[@]}"; do
@@ -569,7 +571,7 @@ jobs:
           remote_dir="$RUNNER_TEMP/yanxu-release-uploaded"
           mkdir -p "$remote_dir"
           gh release download "$TAG" --repo "$REPOSITORY" --dir "$remote_dir"
-          test "$(find "$remote_dir" -mindepth 1 -maxdepth 1 -type f | wc -l)" -eq 24
+          test "$(find "$remote_dir" -mindepth 1 -maxdepth 1 -type f | wc -l)" -eq 25
           for asset in "${expected_assets[@]}"; do
             cmp -- "dist/$asset" "$remote_dir/$asset"
           done
@@ -577,7 +579,7 @@ jobs:
             --draft=false --prerelease=true --latest=false --title "言序 $VERSION"
           test "$(gh release view "$TAG" --repo "$REPOSITORY" \
             --json isDraft,isPrerelease,assets \
-            --jq '.isDraft == false and .isPrerelease == true and (.assets | length) == 24')" = "true"
+            --jq '.isDraft == false and .isPrerelease == true and (.assets | length) == 25')" = "true"
 
   verify-published:
     name: 发布后安装 · ${{ matrix.target }}
@@ -675,7 +677,7 @@ jobs:
           fi
           release_state="$(gh release view "$TAG" --repo "$REPOSITORY" \
             --json isDraft,isPrerelease,assets \
-            --jq 'if .isDraft or (.assets | length) != 24 then "invalid"
+            --jq 'if .isDraft or (.assets | length) != 25 then "invalid"
                   elif .isPrerelease then "prerelease" else "stable" end')"
           case "$release_state" in
             prerelease|stable)
@@ -689,7 +691,7 @@ jobs:
           esac
           test "$(gh release view "$TAG" --repo "$REPOSITORY" \
             --json isDraft,isPrerelease,assets \
-            --jq '.isDraft == false and .isPrerelease == false and (.assets | length) == 24')" = "true"
+            --jq '.isDraft == false and .isPrerelease == false and (.assets | length) == 25')" = "true"
           final_latest="$(gh release view --repo "$REPOSITORY" --json tagName --jq .tagName)"
           if [[ "$promote_latest" == "true" ]]; then
             test "$final_latest" = "$TAG"

@@ -1349,7 +1349,7 @@ dependencies = [
 
 [[package]]
 name = "yanxu"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "base64",
  "editpe",
@@ -1363,6 +1363,8 @@ dependencies = [
  "proc-macro2",
  "quote",
  "regex",
+ "rustls",
+ "rustls-pki-types",
  "rustyline",
  "semver",
  "serde",
@@ -1386,12 +1388,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "yanxu-native-sdk"
+version = "1.5.0"
+
+[[package]]
 name = "yanxu-native-v2-example"
 version = "0.1.0"
 
 [[package]]
 name = "yanxu-package"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "cap-fs-ext",
  "cap-std",

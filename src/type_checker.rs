@@ -2799,7 +2799,7 @@ fn standard_module_shape(name: &str) -> Option<ObjectShape> {
                     TypeSet::named("数"),
                 );
             }
-            for function in ["最小", "最大"] {
+            for function in ["最小", "最大", "取模"] {
                 insert_std_function(
                     &mut shape,
                     function,
@@ -3023,6 +3023,51 @@ fn standard_module_shape(name: &str) -> Option<ObjectShape> {
             );
             insert_std_function(
                 &mut shape,
+                "创建单目录",
+                vec![TypeSet::named("文")],
+                TypeSet::named("空"),
+            );
+            insert_std_function(
+                &mut shape,
+                "打开",
+                vec![TypeSet::named("文"), TypeSet::named("文")],
+                TypeSet::named("数"),
+            );
+            insert_std_function(
+                &mut shape,
+                "流读",
+                vec![TypeSet::named("数"), TypeSet::named("数")],
+                TypeSet::named("字节串"),
+            );
+            insert_std_function(
+                &mut shape,
+                "流写",
+                vec![
+                    TypeSet::named("数"),
+                    TypeSet::union(vec![TypeSet::named("字节串"), TypeSet::named("文")]),
+                ],
+                TypeSet::named("数"),
+            );
+            insert_std_function(
+                &mut shape,
+                "流定位",
+                vec![
+                    TypeSet::named("数"),
+                    TypeSet::named("数"),
+                    TypeSet::named("文"),
+                ],
+                TypeSet::named("数"),
+            );
+            for function in ["流刷新", "流关闭"] {
+                insert_std_function(
+                    &mut shape,
+                    function,
+                    vec![TypeSet::named("数")],
+                    TypeSet::named("空"),
+                );
+            }
+            insert_std_function(
+                &mut shape,
                 "删除",
                 vec![TypeSet::named("文"), TypeSet::named("理")],
                 TypeSet::named("空"),
@@ -3128,6 +3173,25 @@ fn standard_module_shape(name: &str) -> Option<ObjectShape> {
                     Box::new(TypeSet::any()),
                 )),
             );
+            insert_std_function(
+                &mut shape,
+                "下载到文件",
+                vec![
+                    TypeSet::named("文"),
+                    TypeSet::named("文"),
+                    TypeSet::single(StaticType::Map(
+                        Box::new(TypeSet::named("文")),
+                        Box::new(TypeSet::named("文")),
+                    )),
+                    TypeSet::union(vec![TypeSet::named("字节串"), TypeSet::named("空")]),
+                    TypeSet::named("文"),
+                    TypeSet::named("数"),
+                ],
+                TypeSet::single(StaticType::Map(
+                    Box::new(TypeSet::named("文")),
+                    Box::new(TypeSet::any()),
+                )),
+            );
         }
         "套接字" => {
             let socket = TypeSet::named("套接字");
@@ -3141,6 +3205,16 @@ fn standard_module_shape(name: &str) -> Option<ObjectShape> {
                 &mut shape,
                 "TCP监听",
                 vec![TypeSet::named("文")],
+                socket.clone(),
+            );
+            insert_std_function(
+                &mut shape,
+                "TLS监听",
+                vec![
+                    TypeSet::named("文"),
+                    TypeSet::named("文"),
+                    TypeSet::named("文"),
+                ],
                 socket.clone(),
             );
             insert_std_function(
@@ -3745,6 +3819,107 @@ fn standard_module_shape(name: &str) -> Option<ObjectShape> {
                 "解析HTTP日期",
                 vec![TypeSet::named("文")],
                 TypeSet::union(vec![TypeSet::named("数"), TypeSet::named("空")]),
+            );
+        }
+        "位运算" => {
+            insert_std_function(
+                &mut shape,
+                "按位非",
+                vec![TypeSet::named("数")],
+                TypeSet::named("数"),
+            );
+            for function in [
+                "按位与",
+                "按位或",
+                "按位异或",
+                "左移",
+                "右移",
+                "无符号右移",
+                "循环左移",
+                "循环右移",
+            ] {
+                insert_std_function(
+                    &mut shape,
+                    function,
+                    vec![TypeSet::named("数"), TypeSet::named("数")],
+                    TypeSet::named("数"),
+                );
+            }
+        }
+        "整64" => {
+            insert_std_function(
+                &mut shape,
+                "解析",
+                vec![TypeSet::named("文")],
+                TypeSet::named("文"),
+            );
+            insert_std_function(
+                &mut shape,
+                "从数",
+                vec![TypeSet::named("数")],
+                TypeSet::named("文"),
+            );
+            for function in [
+                "相加",
+                "相减",
+                "相乘",
+                "相除",
+                "取模",
+                "按位与",
+                "按位或",
+                "按位异或",
+            ] {
+                insert_std_function(
+                    &mut shape,
+                    function,
+                    vec![TypeSet::named("文"), TypeSet::named("文")],
+                    TypeSet::named("文"),
+                );
+            }
+            insert_std_function(
+                &mut shape,
+                "比较",
+                vec![TypeSet::named("文"), TypeSet::named("文")],
+                TypeSet::named("数"),
+            );
+            for function in ["左移", "右移"] {
+                insert_std_function(
+                    &mut shape,
+                    function,
+                    vec![TypeSet::named("文"), TypeSet::named("数")],
+                    TypeSet::named("文"),
+                );
+            }
+        }
+        "任务" => {
+            insert_std_function(
+                &mut shape,
+                "休眠",
+                vec![TypeSet::named("数")],
+                TypeSet::named("空"),
+            );
+            insert_std_function(&mut shape, "让出", vec![], TypeSet::named("空"));
+            insert_std_function(
+                &mut shape,
+                "状态",
+                vec![TypeSet::named("任务")],
+                TypeSet::named("文"),
+            );
+            for function in ["取消", "是否完成", "是否取消"] {
+                insert_std_function(
+                    &mut shape,
+                    function,
+                    vec![TypeSet::named("任务")],
+                    TypeSet::named("理"),
+                );
+            }
+            insert_std_function(
+                &mut shape,
+                "竞候",
+                vec![TypeSet::single(StaticType::List(Box::new(TypeSet::named(
+                    "任务",
+                ))))],
+                TypeSet::any(),
             );
         }
         _ => return None,

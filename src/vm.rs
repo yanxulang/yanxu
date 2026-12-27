@@ -991,9 +991,36 @@ pub struct Vm {
     debug_defined_locals: HashSet<(usize, u16)>,
     utf8_slot_cache: Vec<Utf8SlotEntry>,
     source_module_loader: Option<SourceModuleLoader>,
+    file_streams: crate::stdlib_v15::FileStreamTable,
+    in_fiber_scheduler: bool,
+    fiber_yield_allowed: bool,
+    pending_suspension: Option<FiberSuspension>,
+    #[cfg(not(target_family = "wasm"))]
+    fiber_wake: Option<std::sync::Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>>,
 }
 
 type OutputHook = Box<dyn FnMut(&str)>;
+
+enum FiberSuspension {
+    YieldOnce,
+    SleepUntil {
+        deadline: std::time::Instant,
+    },
+    #[cfg(not(target_family = "wasm"))]
+    BackgroundOp {
+        rx: std::sync::mpsc::Receiver<BackgroundOpResult>,
+        span: Span,
+    },
+}
+
+#[cfg(not(target_family = "wasm"))]
+enum BackgroundOpResult {
+    Process(Result<crate::stdlib::ProcessOutput, String>),
+    HttpText(Result<crate::stdlib::HttpResponse, crate::stdlib::NetworkError>),
+    HttpBytes(Result<crate::stdlib::HttpBytesResponse, crate::stdlib::NetworkError>),
+    HttpDownload(Result<crate::stdlib::HttpDownloadResult, crate::stdlib::NetworkError>),
+    TcpConnect(Result<crate::stdlib::SocketHandle, crate::stdlib::SocketError>),
+}
 
 pub(crate) struct VmDebugVariable {
     pub(crate) name: String,
@@ -1145,6 +1172,12 @@ impl Vm {
             debug_defined_locals: HashSet::new(),
             utf8_slot_cache: Vec::with_capacity(UTF8_SLOT_CACHE_CAPACITY),
             source_module_loader: None,
+            file_streams: crate::stdlib_v15::FileStreamTable::default(),
+            in_fiber_scheduler: false,
+            fiber_yield_allowed: false,
+            pending_suspension: None,
+            #[cfg(not(target_family = "wasm"))]
+            fiber_wake: None,
         };
         for (name, arity, kind) in [
             ("时刻", 0, NativeKind::Clock),
@@ -1473,7 +1506,10 @@ impl Vm {
         let mut directory = self.frames.last().expect("active frame").directory.clone();
 
         loop {
-            if target_depth == 0 && self.gc_allocations_since_sweep >= self.gc_threshold {
+            if target_depth == 0
+                && !self.in_fiber_scheduler
+                && self.gc_allocations_since_sweep >= self.gc_threshold
+            {
                 self.collect_garbage_with_active(Some((
                     &current_env,
                     &last,
@@ -1997,6 +2033,9 @@ impl Vm {
                                     active.current_env = current_env.clone();
                                 }
                                 let span = exec.spans[offset].clone();
+                                let prev_yield = self.fiber_yield_allowed;
+                                self.fiber_yield_allowed =
+                                    self.in_fiber_scheduler && target_depth == 0;
                                 let call_res = match arg_count {
                                     0 => {
                                         self.stack.pop();
@@ -2031,6 +2070,7 @@ impl Vm {
                                         self.call_native(native.kind, &arguments, &span, &directory)
                                     }
                                 };
+                                self.fiber_yield_allowed = prev_yield;
                                 match call_res {
                                     Ok(value) => {
                                         self.ensure_value_budget_fast(&value, &span)?;
@@ -2481,6 +2521,14 @@ impl Vm {
             };
 
             if let Err(runtime_error) = step_result {
+                if self.pending_suspension.is_some() {
+                    let active = self.frames.last_mut().expect("active frame");
+                    active.ip = ip;
+                    active.current_env = current_env;
+                    active.last = last;
+                    active.pending_error = pending_error;
+                    return Err(runtime_error);
+                }
                 self.handle_or_unwind(
                     runtime_error,
                     target_depth,
@@ -3850,6 +3898,22 @@ impl Vm {
         span: &Span,
         _directory: &Path,
     ) -> Result<VmValue, VmError> {
+        let target_depth = self.frames.len();
+        self.push_closure_frame(closure, instance, arguments, span)?;
+        let prev_yield = self.fiber_yield_allowed;
+        self.fiber_yield_allowed = false;
+        let result = self.run_frames_until(target_depth);
+        self.fiber_yield_allowed = prev_yield;
+        result
+    }
+
+    fn push_closure_frame(
+        &mut self,
+        closure: Rc<VmClosure>,
+        instance: Option<Rc<RefCell<VmInstance>>>,
+        arguments: Vec<VmValue>,
+        span: &Span,
+    ) -> Result<(), VmError> {
         let func = &closure.function;
         if arguments.len() != func.param_names.len() {
             return Err(error(
@@ -3875,7 +3939,6 @@ impl Vm {
         self.resources
             .enter_call()
             .map_err(|message| error(span, message))?;
-        let target_depth = self.frames.len();
         let stack_base = self.stack.len();
         let new_local_base = self.locals.len();
 
@@ -3970,7 +4033,7 @@ impl Vm {
             debug_param_slots,
             debug_last_step: None,
         });
-        self.run_frames_until(target_depth)
+        Ok(())
     }
 
     #[inline]
@@ -4879,18 +4942,179 @@ impl Vm {
         }
     }
 
-    fn join_tasks(&mut self, value: &VmValue, span: &Span) -> Result<VmValue, VmError> {
+    fn suspend_fiber(
+        &mut self,
+        suspension: FiberSuspension,
+        span: &Span,
+    ) -> Result<VmValue, VmError> {
+        self.pending_suspension = Some(suspension);
+        Err(error(span, "__FIBER_YIELD__"))
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn spawn_fiber_background<F>(&mut self, span: &Span, work: F) -> Result<VmValue, VmError>
+    where
+        F: FnOnce() -> BackgroundOpResult + Send + 'static,
+    {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wake = self.fiber_wake.clone();
+        std::thread::spawn(move || {
+            let outcome = work();
+            let _ = tx.send(outcome);
+            if let Some(wake) = wake {
+                let (lock, cvar) = &*wake;
+                let mut seq = lock.lock().expect("fiber wake mutex");
+                *seq = seq.wrapping_add(1);
+                cvar.notify_all();
+            }
+        });
+        self.suspend_fiber(
+            FiberSuspension::BackgroundOp {
+                rx,
+                span: span.clone(),
+            },
+            span,
+        )
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn decode_background_result(
+        &mut self,
+        result: BackgroundOpResult,
+        span: &Span,
+    ) -> Result<VmValue, VmError> {
+        let value = match result {
+            BackgroundOpResult::Process(res) => {
+                let output = res.map_err(|message| error(span, message))?;
+                vm_string_key_map(vec![
+                    ("状态", VmValue::Number(f64::from(output.status))),
+                    ("成功", VmValue::Bool(output.success)),
+                    ("标准输出", VmValue::String(output.stdout)),
+                    ("标准错误", VmValue::String(output.stderr)),
+                ])
+            }
+            BackgroundOpResult::HttpText(res) => {
+                let response = res.map_err(|source| network_error(span, source))?;
+                let headers = VmValue::Map(Rc::new(RefCell::new(VmMap::from_entries(
+                    response
+                        .headers
+                        .into_iter()
+                        .map(|(name, value)| (VmValue::String(name), VmValue::String(value)))
+                        .collect(),
+                ))));
+                VmValue::Map(Rc::new(RefCell::new(VmMap::from_entries(vec![
+                    (
+                        VmValue::String("状态".into()),
+                        VmValue::Number(f64::from(response.status)),
+                    ),
+                    (
+                        VmValue::String("地址".into()),
+                        VmValue::String(response.url),
+                    ),
+                    (VmValue::String("首部".into()), headers),
+                    (
+                        VmValue::String("正文".into()),
+                        VmValue::String(response.body),
+                    ),
+                ]))))
+            }
+            BackgroundOpResult::HttpBytes(res) => {
+                let response = res.map_err(|source| network_error(span, source))?;
+                let headers = VmValue::Map(Rc::new(RefCell::new(VmMap::from_entries(
+                    response
+                        .headers
+                        .into_iter()
+                        .map(|(name, value)| (VmValue::String(name), VmValue::String(value)))
+                        .collect(),
+                ))));
+                vm_string_key_map(vec![
+                    ("状态", VmValue::Number(f64::from(response.status))),
+                    ("地址", VmValue::String(response.url)),
+                    ("首部", headers),
+                    ("正文", VmValue::Bytes(Rc::new(response.body))),
+                ])
+            }
+            BackgroundOpResult::HttpDownload(res) => {
+                let downloaded = res.map_err(|source| network_error(span, source))?;
+                let headers = VmValue::Map(Rc::new(RefCell::new(VmMap::from_entries(
+                    downloaded
+                        .headers
+                        .into_iter()
+                        .map(|(name, value)| (VmValue::String(name), VmValue::String(value)))
+                        .collect(),
+                ))));
+                vm_string_key_map(vec![
+                    ("状态", VmValue::Number(f64::from(downloaded.status))),
+                    ("地址", VmValue::String(downloaded.url)),
+                    ("字节数", VmValue::Number(downloaded.bytes as f64)),
+                    ("首部", headers),
+                ])
+            }
+            BackgroundOpResult::TcpConnect(res) => {
+                let socket = res.map_err(|source| socket_error(span, source))?;
+                VmValue::Socket(Rc::new(RefCell::new(socket)))
+            }
+        };
+        self.track_value_tree(&value);
+        Ok(value)
+    }
+
+    fn resume_fiber_with_error(&mut self, runtime_error: VmError) -> Result<VmValue, VmError> {
+        let mut exec = self.frames.last().expect("active frame").exec_chunk.clone();
+        let mut ip = self.frames.last().expect("active frame").ip;
+        let mut local_base = self.frames.last().expect("active frame").local_base;
+        let mut current_env = self
+            .frames
+            .last()
+            .expect("active frame")
+            .current_env
+            .clone();
+        let mut last = std::mem::replace(
+            &mut self.frames.last_mut().expect("active frame").last,
+            VmValue::Nil,
+        );
+        let mut pending_error = self
+            .frames
+            .last_mut()
+            .expect("active frame")
+            .pending_error
+            .take();
+        let mut directory = self.frames.last().expect("active frame").directory.clone();
+        self.handle_or_unwind(
+            runtime_error,
+            0,
+            &mut exec,
+            &mut ip,
+            &mut local_base,
+            &mut current_env,
+            &mut last,
+            &mut pending_error,
+            &mut directory,
+        )?;
+        let active = self.frames.last_mut().expect("active frame");
+        active.ip = ip;
+        active.current_env = current_env;
+        active.last = last;
+        active.pending_error = pending_error;
+        self.run_frames_until(0)
+    }
+
+    fn extract_task_list(
+        value: &VmValue,
+        op_name: &str,
+        span: &Span,
+    ) -> Result<Vec<Rc<RefCell<VmTask>>>, VmError> {
         let values = match value {
             VmValue::List(values) => values.borrow().clone(),
             VmValue::Tuple(values) => values.as_ref().clone(),
             value => {
                 return Err(error(
                     span,
-                    format!("“并候”须收任务列，不可收{}", value.type_name()),
+                    format!("“{op_name}”须收任务列，不可收{}", value.type_name()),
                 ));
             }
         };
-        let tasks = values
+        values
             .iter()
             .enumerate()
             .map(|(index, value)| match value {
@@ -4898,30 +5122,445 @@ impl Vm {
                 value => Err(error(
                     span,
                     format!(
-                        "“并候”第 {} 项须为任务，不可为{}",
+                        "“{op_name}”第 {} 项须为任务，不可为{}",
                         index + 1,
                         value.type_name()
                     ),
                 )),
             })
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut results = Vec::with_capacity(tasks.len());
+            .collect()
+    }
+
+    fn run_concurrent_tasks(
+        &mut self,
+        tasks: &[Rc<RefCell<VmTask>>],
+        span: &Span,
+        race: bool,
+    ) -> Result<VmValue, VmError> {
+        enum FiberState {
+            Ready,
+            #[cfg_attr(target_family = "wasm", allow(dead_code))]
+            ReadyError(VmError),
+            Suspended(FiberSuspension),
+            Done(Result<VmValue, VmError>),
+        }
+
+        struct Fiber {
+            task: Rc<RefCell<VmTask>>,
+            stack: Vec<VmValue>,
+            locals: Vec<VmValue>,
+            handlers: Vec<Handler>,
+            frames: Vec<CallFrame>,
+            state: FiberState,
+        }
+
+        let saved_stack = std::mem::take(&mut self.stack);
+        let saved_locals = std::mem::take(&mut self.locals);
+        let saved_handlers = std::mem::take(&mut self.handlers);
+        let saved_frames = std::mem::take(&mut self.frames);
+        let saved_utf8 = std::mem::take(&mut self.utf8_slot_cache);
+        let prev_in_scheduler = self.in_fiber_scheduler;
+        #[cfg(not(target_family = "wasm"))]
+        let prev_wake = self.fiber_wake.take();
+
+        self.in_fiber_scheduler = true;
+        #[cfg(not(target_family = "wasm"))]
+        let wake = std::sync::Arc::new((std::sync::Mutex::new(0u64), std::sync::Condvar::new()));
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.fiber_wake = Some(wake.clone());
+        }
+
+        let mut fibers = Vec::with_capacity(tasks.len());
+        let mut init_error: Option<(usize, VmError)> = None;
+
         for (index, task) in tasks.iter().enumerate() {
-            match self.await_task(task, span) {
-                Ok(value) => results.push(value),
-                Err(mut runtime_error) => {
-                    for pending in &tasks[index + 1..] {
-                        let mut pending = pending.borrow_mut();
-                        if matches!(pending.state, VmTaskState::Pending { .. }) {
-                            pending.state = VmTaskState::Cancelled;
+            let state = std::mem::replace(&mut task.borrow_mut().state, VmTaskState::Running);
+            match state {
+                VmTaskState::Pending {
+                    closure,
+                    instance,
+                    arguments,
+                    ..
+                } => {
+                    self.stack.clear();
+                    self.locals.clear();
+                    self.handlers.clear();
+                    self.frames.clear();
+                    match self.push_closure_frame(closure, instance, arguments, span) {
+                        Ok(()) => {
+                            fibers.push(Fiber {
+                                task: task.clone(),
+                                stack: std::mem::take(&mut self.stack),
+                                locals: std::mem::take(&mut self.locals),
+                                handlers: std::mem::take(&mut self.handlers),
+                                frames: std::mem::take(&mut self.frames),
+                                state: FiberState::Ready,
+                            });
+                        }
+                        Err(err) => {
+                            task.borrow_mut().state = VmTaskState::Failed(err.clone());
+                            if init_error.is_none() {
+                                init_error = Some((index, err.clone()));
+                            }
+                            fibers.push(Fiber {
+                                task: task.clone(),
+                                stack: Vec::new(),
+                                locals: Vec::new(),
+                                handlers: Vec::new(),
+                                frames: Vec::new(),
+                                state: FiberState::Done(Err(err)),
+                            });
                         }
                     }
-                    runtime_error.frames.push("结构化并候".into());
-                    return Err(runtime_error);
+                }
+                VmTaskState::Completed(value) => {
+                    task.borrow_mut().state = VmTaskState::Completed(value.clone());
+                    fibers.push(Fiber {
+                        task: task.clone(),
+                        stack: Vec::new(),
+                        locals: Vec::new(),
+                        handlers: Vec::new(),
+                        frames: Vec::new(),
+                        state: FiberState::Done(Ok(value)),
+                    });
+                }
+                VmTaskState::Failed(err) => {
+                    task.borrow_mut().state = VmTaskState::Failed(err.clone());
+                    if init_error.is_none() {
+                        init_error = Some((index, err.clone()));
+                    }
+                    fibers.push(Fiber {
+                        task: task.clone(),
+                        stack: Vec::new(),
+                        locals: Vec::new(),
+                        handlers: Vec::new(),
+                        frames: Vec::new(),
+                        state: FiberState::Done(Err(err)),
+                    });
+                }
+                VmTaskState::Cancelled => {
+                    task.borrow_mut().state = VmTaskState::Cancelled;
+                    let err = error(span, "任务已取消，不可等候");
+                    if init_error.is_none() {
+                        init_error = Some((index, err.clone()));
+                    }
+                    fibers.push(Fiber {
+                        task: task.clone(),
+                        stack: Vec::new(),
+                        locals: Vec::new(),
+                        handlers: Vec::new(),
+                        frames: Vec::new(),
+                        state: FiberState::Done(Err(err)),
+                    });
+                }
+                VmTaskState::Running => {
+                    task.borrow_mut().state = VmTaskState::Running;
+                    let err = error(span, "任务正在运行，不可自相等候");
+                    if init_error.is_none() {
+                        init_error = Some((index, err.clone()));
+                    }
+                    fibers.push(Fiber {
+                        task: task.clone(),
+                        stack: Vec::new(),
+                        locals: Vec::new(),
+                        handlers: Vec::new(),
+                        frames: Vec::new(),
+                        state: FiberState::Done(Err(err)),
+                    });
                 }
             }
         }
-        Ok(self.alloc_list(results))
+
+        let outcome: Result<VmValue, VmError> = 'scheduler: {
+            if race {
+                for (i, fiber) in fibers.iter().enumerate() {
+                    if let FiberState::Done(Ok(val)) = &fiber.state {
+                        let winner = val.clone();
+                        for (j, other) in fibers.iter_mut().enumerate() {
+                            if j != i {
+                                for frame in other.frames.drain(..) {
+                                    if frame.charged_call_depth {
+                                        self.resources.leave_call();
+                                    }
+                                }
+                                let mut t = other.task.borrow_mut();
+                                if matches!(
+                                    t.state,
+                                    VmTaskState::Pending { .. } | VmTaskState::Running
+                                ) {
+                                    t.state = VmTaskState::Cancelled;
+                                }
+                            }
+                        }
+                        break 'scheduler Ok(winner);
+                    }
+                }
+            } else if let Some((failed_idx, mut err)) = init_error {
+                for (j, other) in fibers.iter_mut().enumerate() {
+                    for frame in other.frames.drain(..) {
+                        if frame.charged_call_depth {
+                            self.resources.leave_call();
+                        }
+                    }
+                    if j != failed_idx {
+                        let mut t = other.task.borrow_mut();
+                        if matches!(t.state, VmTaskState::Pending { .. } | VmTaskState::Running) {
+                            t.state = VmTaskState::Cancelled;
+                        }
+                    }
+                }
+                err.frames.push("结构化并候".into());
+                break 'scheduler Err(err);
+            }
+
+            loop {
+                #[cfg(not(target_family = "wasm"))]
+                let seq_before_poll = *wake.0.lock().expect("fiber wake mutex");
+
+                // 1. Poll suspended fibers for readiness.
+                let now = std::time::Instant::now();
+                let mut earliest_deadline: Option<std::time::Instant> = None;
+                let mut any_suspended = false;
+                let mut any_ready = false;
+
+                for fiber in &mut fibers {
+                    let next_state = match std::mem::replace(&mut fiber.state, FiberState::Ready) {
+                        FiberState::Suspended(FiberSuspension::YieldOnce) => {
+                            fiber.stack.push(VmValue::Nil);
+                            any_ready = true;
+                            FiberState::Ready
+                        }
+                        FiberState::Suspended(FiberSuspension::SleepUntil { deadline }) => {
+                            if now >= deadline {
+                                fiber.stack.push(VmValue::Nil);
+                                any_ready = true;
+                                FiberState::Ready
+                            } else {
+                                any_suspended = true;
+                                earliest_deadline = Some(match earliest_deadline {
+                                    Some(prev) => prev.min(deadline),
+                                    None => deadline,
+                                });
+                                FiberState::Suspended(FiberSuspension::SleepUntil { deadline })
+                            }
+                        }
+                        #[cfg(not(target_family = "wasm"))]
+                        FiberState::Suspended(FiberSuspension::BackgroundOp { rx, span }) => {
+                            match rx.try_recv() {
+                                Ok(bg_result) => {
+                                    any_ready = true;
+                                    match self.decode_background_result(bg_result, &span) {
+                                        Ok(val) => {
+                                            fiber.stack.push(val);
+                                            FiberState::Ready
+                                        }
+                                        Err(err) => FiberState::ReadyError(err),
+                                    }
+                                }
+                                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                                    any_suspended = true;
+                                    FiberState::Suspended(FiberSuspension::BackgroundOp {
+                                        rx,
+                                        span,
+                                    })
+                                }
+                                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                    any_ready = true;
+                                    FiberState::ReadyError(error(&span, "并发工作线程意外中断"))
+                                }
+                            }
+                        }
+                        other => {
+                            if matches!(other, FiberState::Ready | FiberState::ReadyError(_)) {
+                                any_ready = true;
+                            }
+                            other
+                        }
+                    };
+                    fiber.state = next_state;
+                }
+
+                // 2. Run every ready fiber in round-robin order until it yields or finishes.
+                let mut made_progress = false;
+                for idx in 0..fibers.len() {
+                    let run_mode =
+                        match std::mem::replace(&mut fibers[idx].state, FiberState::Ready) {
+                            FiberState::Ready => Some(None),
+                            FiberState::ReadyError(err) => Some(Some(err)),
+                            other => {
+                                fibers[idx].state = other;
+                                None
+                            }
+                        };
+                    let Some(resume_err) = run_mode else {
+                        continue;
+                    };
+                    made_progress = true;
+                    std::mem::swap(&mut self.stack, &mut fibers[idx].stack);
+                    std::mem::swap(&mut self.locals, &mut fibers[idx].locals);
+                    std::mem::swap(&mut self.handlers, &mut fibers[idx].handlers);
+                    std::mem::swap(&mut self.frames, &mut fibers[idx].frames);
+                    self.utf8_slot_cache.clear();
+
+                    let step_outcome = match resume_err {
+                        Some(err) => self.resume_fiber_with_error(err),
+                        None => self.run_frames_until(0),
+                    };
+
+                    std::mem::swap(&mut self.stack, &mut fibers[idx].stack);
+                    std::mem::swap(&mut self.locals, &mut fibers[idx].locals);
+                    std::mem::swap(&mut self.handlers, &mut fibers[idx].handlers);
+                    std::mem::swap(&mut self.frames, &mut fibers[idx].frames);
+
+                    if let Some(suspension) = self.pending_suspension.take() {
+                        fibers[idx].state = FiberState::Suspended(suspension);
+                        continue;
+                    }
+
+                    match step_outcome {
+                        Ok(value) => {
+                            fibers[idx].task.borrow_mut().state =
+                                VmTaskState::Completed(value.clone());
+                            fibers[idx].state = FiberState::Done(Ok(value.clone()));
+                            if race {
+                                for (j, other) in fibers.iter_mut().enumerate() {
+                                    if j != idx {
+                                        for frame in other.frames.drain(..) {
+                                            if frame.charged_call_depth {
+                                                self.resources.leave_call();
+                                            }
+                                        }
+                                        let mut t = other.task.borrow_mut();
+                                        if matches!(
+                                            t.state,
+                                            VmTaskState::Pending { .. } | VmTaskState::Running
+                                        ) {
+                                            t.state = VmTaskState::Cancelled;
+                                        }
+                                    }
+                                }
+                                break 'scheduler Ok(value);
+                            }
+                        }
+                        Err(mut err) => {
+                            fibers[idx].task.borrow_mut().state = VmTaskState::Failed(err.clone());
+                            fibers[idx].state = FiberState::Done(Err(err.clone()));
+                            if !race {
+                                for (j, other) in fibers.iter_mut().enumerate() {
+                                    if j != idx {
+                                        for frame in other.frames.drain(..) {
+                                            if frame.charged_call_depth {
+                                                self.resources.leave_call();
+                                            }
+                                        }
+                                        let mut t = other.task.borrow_mut();
+                                        if matches!(
+                                            t.state,
+                                            VmTaskState::Pending { .. } | VmTaskState::Running
+                                        ) {
+                                            t.state = VmTaskState::Cancelled;
+                                        }
+                                    }
+                                }
+                                err.frames.push("结构化并候".into());
+                                break 'scheduler Err(err);
+                            }
+                        }
+                    }
+                }
+
+                // 3. Check termination.
+                if fibers
+                    .iter()
+                    .all(|f| matches!(f.state, FiberState::Done(_)))
+                {
+                    if race {
+                        let first_err = fibers.into_iter().find_map(|f| match f.state {
+                            FiberState::Done(Err(e)) => Some(e),
+                            _ => None,
+                        });
+                        let mut err =
+                            first_err.unwrap_or_else(|| error(span, "“任务.竞候”所有任务均失败"));
+                        err.frames.push("结构化竞候".into());
+                        break 'scheduler Err(err);
+                    }
+                    let mut results = Vec::with_capacity(fibers.len());
+                    for f in fibers {
+                        if let FiberState::Done(Ok(v)) = f.state {
+                            results.push(v);
+                        }
+                    }
+                    break 'scheduler Ok(self.alloc_list(results));
+                }
+
+                // 4. If nothing ran and fibers are suspended, block without busy-polling until wakeup/timer.
+                if !made_progress && !any_ready && any_suspended {
+                    #[cfg(not(target_family = "wasm"))]
+                    {
+                        let (lock, cvar) = &*wake;
+                        let guard = lock.lock().expect("fiber wake mutex");
+                        if *guard == seq_before_poll {
+                            if let Some(deadline) = earliest_deadline {
+                                let wait_for =
+                                    deadline.saturating_duration_since(std::time::Instant::now());
+                                if !wait_for.is_zero() {
+                                    drop(cvar.wait_timeout(guard, wait_for));
+                                }
+                            } else {
+                                drop(cvar.wait(guard));
+                            }
+                        }
+                    }
+                    #[cfg(target_family = "wasm")]
+                    if let Some(deadline) = earliest_deadline {
+                        let wait_for =
+                            deadline.saturating_duration_since(std::time::Instant::now());
+                        if !wait_for.is_zero() {
+                            std::thread::sleep(wait_for);
+                        }
+                    }
+                }
+            }
+        };
+
+        self.stack = saved_stack;
+        self.locals = saved_locals;
+        self.handlers = saved_handlers;
+        self.frames = saved_frames;
+        self.utf8_slot_cache = saved_utf8;
+        self.in_fiber_scheduler = prev_in_scheduler;
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.fiber_wake = prev_wake;
+        }
+        self.pending_suspension = None;
+        outcome
+    }
+
+    fn join_tasks(&mut self, value: &VmValue, span: &Span) -> Result<VmValue, VmError> {
+        let tasks = Self::extract_task_list(value, "并候", span)?;
+        if tasks.is_empty() {
+            return Ok(self.alloc_list(Vec::new()));
+        }
+        if tasks.len() == 1 {
+            return match self.await_task(&tasks[0], span) {
+                Ok(value) => Ok(self.alloc_list(vec![value])),
+                Err(mut runtime_error) => {
+                    runtime_error.frames.push("结构化并候".into());
+                    Err(runtime_error)
+                }
+            };
+        }
+        self.run_concurrent_tasks(&tasks, span, false)
+    }
+
+    fn race_tasks(&mut self, value: &VmValue, span: &Span) -> Result<VmValue, VmError> {
+        let tasks = Self::extract_task_list(value, "任务.竞候", span)?;
+        if tasks.is_empty() {
+            return Err(error(span, "“任务.竞候”不可接收空任务列"));
+        }
+        self.run_concurrent_tasks(&tasks, span, true)
     }
 
     fn call_standard_native(
@@ -5194,6 +5833,11 @@ impl Vm {
                 let seconds = number(&arguments[0], span)?;
                 if !(0.0..=60.0).contains(&seconds) {
                     return Err(error(span, "“等待”秒数须在 0 至 60 之间"));
+                }
+                if self.fiber_yield_allowed && seconds > 0.0 {
+                    let deadline =
+                        std::time::Instant::now() + std::time::Duration::from_secs_f64(seconds);
+                    return self.suspend_fiber(FiberSuspension::SleepUntil { deadline }, span);
                 }
                 std::thread::sleep(std::time::Duration::from_secs_f64(seconds));
                 Ok(VmValue::Nil)
@@ -5478,16 +6122,35 @@ impl Vm {
                 let body = vm_string(&arguments[2], "网络.请求", span)?;
                 let timeout = vm_positive_u64(&arguments[3], "网络.请求", "超时毫秒", span)?;
                 let max_bytes = vm_positive_u64(&arguments[4], "网络.请求", "最大字节", span)?;
+                let budget = crate::stdlib::HttpRequestBudget::new(
+                    timeout,
+                    max_bytes,
+                    self.resources.host_limits(),
+                );
+                #[cfg(not(target_family = "wasm"))]
+                if self.fiber_yield_allowed {
+                    let method = method.to_owned();
+                    let url = url.to_owned();
+                    let body = body.to_owned();
+                    let permissions = self.permissions.clone();
+                    return self.spawn_fiber_background(span, move || {
+                        BackgroundOpResult::HttpText(
+                            crate::stdlib::http_request_with_options_and_limits_guarded(
+                                &method,
+                                &url,
+                                Some(&body),
+                                &permissions,
+                                budget,
+                            ),
+                        )
+                    });
+                }
                 let response = crate::stdlib::http_request_with_options_and_limits_guarded(
                     method,
                     url,
                     Some(body),
                     &self.permissions,
-                    crate::stdlib::HttpRequestBudget::new(
-                        timeout,
-                        max_bytes,
-                        self.resources.host_limits(),
-                    ),
+                    budget,
                 )
                 .map_err(|source| network_error(span, source))?;
                 let headers = VmValue::Map(Rc::new(RefCell::new(VmMap::from_entries(
@@ -5535,17 +6198,37 @@ impl Vm {
                 };
                 let timeout = vm_positive_u64(&arguments[4], "网络.请求字节", "超时毫秒", span)?;
                 let max_bytes = vm_positive_u64(&arguments[5], "网络.请求字节", "最大字节", span)?;
+                let budget = crate::stdlib::HttpRequestBudget::new(
+                    timeout,
+                    max_bytes,
+                    self.resources.host_limits(),
+                );
+                #[cfg(not(target_family = "wasm"))]
+                if self.fiber_yield_allowed {
+                    let method = method.to_owned();
+                    let url = url.to_owned();
+                    let body = body.map(|b| b.as_ref().clone());
+                    let permissions = self.permissions.clone();
+                    return self.spawn_fiber_background(span, move || {
+                        BackgroundOpResult::HttpBytes(
+                            crate::stdlib::http_request_bytes_with_options_and_limits_guarded(
+                                &method,
+                                &url,
+                                &headers,
+                                body.as_deref(),
+                                &permissions,
+                                budget,
+                            ),
+                        )
+                    });
+                }
                 let response = crate::stdlib::http_request_bytes_with_options_and_limits_guarded(
                     method,
                     url,
                     &headers,
                     body.as_deref().map(Vec::as_slice),
                     &self.permissions,
-                    crate::stdlib::HttpRequestBudget::new(
-                        timeout,
-                        max_bytes,
-                        self.resources.host_limits(),
-                    ),
+                    budget,
                 )
                 .map_err(|source| network_error(span, source))?;
                 let headers = VmValue::Map(Rc::new(RefCell::new(VmMap::from_entries(
@@ -5565,6 +6248,20 @@ impl Vm {
             Std::SocketTcpConnect => {
                 let address = vm_string(&arguments[0], "套接字.TCP连接", span)?;
                 let timeout = vm_socket_timeout(&arguments[1], "套接字.TCP连接", span)?;
+                #[cfg(not(target_family = "wasm"))]
+                if self.fiber_yield_allowed {
+                    let address = address.to_owned();
+                    let permissions = self.permissions.clone();
+                    let quota = self.socket_quota.clone();
+                    return self.spawn_fiber_background(span, move || {
+                        BackgroundOpResult::TcpConnect(crate::stdlib::socket_tcp_connect_guarded(
+                            &address,
+                            timeout,
+                            &permissions,
+                            &quota,
+                        ))
+                    });
+                }
                 crate::stdlib::socket_tcp_connect_guarded(
                     address,
                     timeout,
@@ -5888,6 +6585,19 @@ impl Vm {
                     }
                 };
                 let timeout = vm_nonnegative_safe_u64(&arguments[3], "进程.执行", span)?;
+                #[cfg(not(target_family = "wasm"))]
+                if self.fiber_yield_allowed {
+                    let program = program.to_owned();
+                    let directory = directory.map(str::to_owned);
+                    return self.spawn_fiber_background(span, move || {
+                        BackgroundOpResult::Process(crate::stdlib::process_run(
+                            &program,
+                            &process_arguments,
+                            directory.as_deref(),
+                            timeout,
+                        ))
+                    });
+                }
                 let output =
                     crate::stdlib::process_run(program, &process_arguments, directory, timeout)
                         .map_err(|message| error(span, message))?;
@@ -5919,6 +6629,21 @@ impl Vm {
                 };
                 let stdin_input = vm_string(&arguments[3], "进程.执行带输入", span)?;
                 let timeout = vm_nonnegative_safe_u64(&arguments[4], "进程.执行带输入", span)?;
+                #[cfg(not(target_family = "wasm"))]
+                if self.fiber_yield_allowed {
+                    let program = program.to_owned();
+                    let directory = directory.map(str::to_owned);
+                    let stdin_input = stdin_input.to_owned();
+                    return self.spawn_fiber_background(span, move || {
+                        BackgroundOpResult::Process(crate::stdlib::process_run_with_stdin(
+                            &program,
+                            &process_arguments,
+                            directory.as_deref(),
+                            &stdin_input,
+                            timeout,
+                        ))
+                    });
+                }
                 let output = crate::stdlib::process_run_with_stdin(
                     program,
                     &process_arguments,
@@ -6433,6 +7158,365 @@ impl Vm {
                 span,
             )?)
             .map_or(VmValue::Nil, |millis| VmValue::Number(millis as f64))),
+            Std::MathRem => {
+                let left = number(&arguments[0], span)?;
+                let right = number(&arguments[1], span)?;
+                if right == 0.0 {
+                    return Err(error(span, "“数学.取模”除数不可为零"));
+                }
+                Ok(VmValue::Number(left % right))
+            }
+            Std::FileCreateDirExclusive => {
+                let path = vm_string(&arguments[0], "文件.创建单目录", span)?;
+                crate::stdlib_v15::file_create_dir_exclusive(path, &self.permissions)
+                    .map(|()| VmValue::Nil)
+                    .map_err(|message| error(span, message))
+            }
+            Std::FileStreamOpen => {
+                let path = vm_string(&arguments[0], "文件.打开", span)?;
+                let mode = vm_string(&arguments[1], "文件.打开", span)?;
+                self.file_streams
+                    .open(path, mode, &self.permissions)
+                    .map(|id| VmValue::Number(id as f64))
+                    .map_err(|message| error(span, message))
+            }
+            Std::FileStreamRead => {
+                let handle = vm_nonnegative_safe_u64(&arguments[0], "文件.流读", span)?;
+                let max_bytes = vm_nonnegative_usize(
+                    &arguments[1],
+                    "文件.流读",
+                    crate::stdlib::BYTES_MAX_VALUE_BYTES,
+                    span,
+                )?;
+                self.file_streams
+                    .read(handle, max_bytes)
+                    .map(|bytes| VmValue::Bytes(Rc::new(bytes)))
+                    .map_err(|message| error(span, message))
+            }
+            Std::FileStreamWrite => {
+                let handle = vm_nonnegative_safe_u64(&arguments[0], "文件.流写", span)?;
+                let written = match &arguments[1] {
+                    VmValue::Bytes(bytes) => self.file_streams.write(handle, bytes.as_ref()),
+                    VmValue::String(text) => self.file_streams.write(handle, text.as_bytes()),
+                    value => {
+                        return Err(error(
+                            span,
+                            format!(
+                                "“文件.流写”第二参数须为字节串或文，不可为{}",
+                                value.type_name()
+                            ),
+                        ));
+                    }
+                };
+                written
+                    .map(|count| VmValue::Number(count as f64))
+                    .map_err(|message| error(span, message))
+            }
+            Std::FileStreamSeek => {
+                let handle = vm_nonnegative_safe_u64(&arguments[0], "文件.流定位", span)?;
+                let offset_num = number(&arguments[1], span)?;
+                if !offset_num.is_finite() || offset_num.fract() != 0.0 {
+                    return Err(error(span, "“文件.流定位”偏移须为整数"));
+                }
+                let whence = vm_string(&arguments[2], "文件.流定位", span)?;
+                self.file_streams
+                    .seek(handle, offset_num as i64, whence)
+                    .map(|pos| VmValue::Number(pos as f64))
+                    .map_err(|message| error(span, message))
+            }
+            Std::FileStreamFlush => {
+                let handle = vm_nonnegative_safe_u64(&arguments[0], "文件.流刷新", span)?;
+                self.file_streams
+                    .flush(handle)
+                    .map(|()| VmValue::Nil)
+                    .map_err(|message| error(span, message))
+            }
+            Std::FileStreamClose => {
+                let handle = vm_nonnegative_safe_u64(&arguments[0], "文件.流关闭", span)?;
+                self.file_streams
+                    .close(handle)
+                    .map(|()| VmValue::Nil)
+                    .map_err(|message| error(span, message))
+            }
+            Std::HttpDownloadToFile => {
+                let method = vm_string(&arguments[0], "网络.下载到文件", span)?;
+                let url = vm_string(&arguments[1], "网络.下载到文件", span)?;
+                let headers = vm_string_map(&arguments[2], "网络.下载到文件", span)?;
+                let body = match &arguments[3] {
+                    VmValue::Nil => None,
+                    VmValue::Bytes(bytes) => Some(bytes.clone()),
+                    value => {
+                        return Err(bytes_error(
+                            span,
+                            "BYTES_TYPE",
+                            format!(
+                                "“网络.下载到文件”第 4 参数须为字节串或空，不可为{}",
+                                value.type_name()
+                            ),
+                        ));
+                    }
+                };
+                let dest = vm_string(&arguments[4], "网络.下载到文件", span)?;
+                let timeout = vm_positive_u64(&arguments[5], "网络.下载到文件", "超时毫秒", span)?;
+                #[cfg(not(target_family = "wasm"))]
+                if self.fiber_yield_allowed {
+                    let method = method.to_owned();
+                    let url = url.to_owned();
+                    let body = body.map(|b| b.as_ref().clone());
+                    let dest = dest.to_owned();
+                    let permissions = self.permissions.clone();
+                    return self.spawn_fiber_background(span, move || {
+                        BackgroundOpResult::HttpDownload(
+                            crate::stdlib::http_download_to_file_guarded(
+                                &method,
+                                &url,
+                                &headers,
+                                body.as_deref(),
+                                &dest,
+                                timeout,
+                                &permissions,
+                            ),
+                        )
+                    });
+                }
+                let downloaded = crate::stdlib::http_download_to_file_guarded(
+                    method,
+                    url,
+                    &headers,
+                    body.as_deref().map(Vec::as_slice),
+                    dest,
+                    timeout,
+                    &self.permissions,
+                )
+                .map_err(|source| network_error(span, source))?;
+                let resp_headers = VmValue::Map(Rc::new(RefCell::new(VmMap::from_entries(
+                    downloaded
+                        .headers
+                        .into_iter()
+                        .map(|(name, value)| (VmValue::String(name), VmValue::String(value)))
+                        .collect(),
+                ))));
+                Ok(vm_string_key_map(vec![
+                    ("状态", VmValue::Number(f64::from(downloaded.status))),
+                    ("地址", VmValue::String(downloaded.url)),
+                    ("字节数", VmValue::Number(downloaded.bytes as f64)),
+                    ("首部", resp_headers),
+                ]))
+            }
+            Std::SocketTlsListen => {
+                let address = vm_string(&arguments[0], "套接字.TLS监听", span)?;
+                let cert_path = vm_string(&arguments[1], "套接字.TLS监听", span)?;
+                let key_path = vm_string(&arguments[2], "套接字.TLS监听", span)?;
+                crate::stdlib::socket_tls_listen_guarded(
+                    address,
+                    cert_path,
+                    key_path,
+                    &self.permissions,
+                    &self.socket_quota,
+                )
+                .map(|socket| VmValue::Socket(Rc::new(RefCell::new(socket))))
+                .map_err(|source| socket_error(span, source))
+            }
+            Std::BitAnd => crate::stdlib_v15::bit_and(
+                number(&arguments[0], span)?,
+                number(&arguments[1], span)?,
+            )
+            .map(VmValue::Number)
+            .map_err(|message| error(span, message)),
+            Std::BitOr => crate::stdlib_v15::bit_or(
+                number(&arguments[0], span)?,
+                number(&arguments[1], span)?,
+            )
+            .map(VmValue::Number)
+            .map_err(|message| error(span, message)),
+            Std::BitXor => crate::stdlib_v15::bit_xor(
+                number(&arguments[0], span)?,
+                number(&arguments[1], span)?,
+            )
+            .map(VmValue::Number)
+            .map_err(|message| error(span, message)),
+            Std::BitNot => crate::stdlib_v15::bit_not(number(&arguments[0], span)?)
+                .map(VmValue::Number)
+                .map_err(|message| error(span, message)),
+            Std::BitShl => crate::stdlib_v15::bit_shl(
+                number(&arguments[0], span)?,
+                number(&arguments[1], span)?,
+            )
+            .map(VmValue::Number)
+            .map_err(|message| error(span, message)),
+            Std::BitShr => crate::stdlib_v15::bit_shr(
+                number(&arguments[0], span)?,
+                number(&arguments[1], span)?,
+            )
+            .map(VmValue::Number)
+            .map_err(|message| error(span, message)),
+            Std::BitUshr => crate::stdlib_v15::bit_ushr(
+                number(&arguments[0], span)?,
+                number(&arguments[1], span)?,
+            )
+            .map(VmValue::Number)
+            .map_err(|message| error(span, message)),
+            Std::BitRotl => crate::stdlib_v15::bit_rotl(
+                number(&arguments[0], span)?,
+                number(&arguments[1], span)?,
+            )
+            .map(VmValue::Number)
+            .map_err(|message| error(span, message)),
+            Std::BitRotr => crate::stdlib_v15::bit_rotr(
+                number(&arguments[0], span)?,
+                number(&arguments[1], span)?,
+            )
+            .map(VmValue::Number)
+            .map_err(|message| error(span, message)),
+            Std::Int64Parse => {
+                crate::stdlib_v15::int64_parse(vm_string(&arguments[0], "整64.解析", span)?)
+                    .map(VmValue::String)
+                    .map_err(|message| error(span, message))
+            }
+            Std::Int64FromNumber => {
+                crate::stdlib_v15::int64_from_number(number(&arguments[0], span)?)
+                    .map(VmValue::String)
+                    .map_err(|message| error(span, message))
+            }
+            Std::Int64Add => crate::stdlib_v15::int64_add(
+                vm_string(&arguments[0], "整64.加", span)?,
+                vm_string(&arguments[1], "整64.加", span)?,
+            )
+            .map(VmValue::String)
+            .map_err(|message| error(span, message)),
+            Std::Int64Sub => crate::stdlib_v15::int64_sub(
+                vm_string(&arguments[0], "整64.减", span)?,
+                vm_string(&arguments[1], "整64.减", span)?,
+            )
+            .map(VmValue::String)
+            .map_err(|message| error(span, message)),
+            Std::Int64Mul => crate::stdlib_v15::int64_mul(
+                vm_string(&arguments[0], "整64.乘", span)?,
+                vm_string(&arguments[1], "整64.乘", span)?,
+            )
+            .map(VmValue::String)
+            .map_err(|message| error(span, message)),
+            Std::Int64Div => crate::stdlib_v15::int64_div(
+                vm_string(&arguments[0], "整64.除", span)?,
+                vm_string(&arguments[1], "整64.除", span)?,
+            )
+            .map(VmValue::String)
+            .map_err(|message| error(span, message)),
+            Std::Int64Rem => crate::stdlib_v15::int64_rem(
+                vm_string(&arguments[0], "整64.取模", span)?,
+                vm_string(&arguments[1], "整64.取模", span)?,
+            )
+            .map(VmValue::String)
+            .map_err(|message| error(span, message)),
+            Std::Int64Cmp => crate::stdlib_v15::int64_cmp(
+                vm_string(&arguments[0], "整64.比较", span)?,
+                vm_string(&arguments[1], "整64.比较", span)?,
+            )
+            .map(VmValue::Number)
+            .map_err(|message| error(span, message)),
+            Std::Int64And => crate::stdlib_v15::int64_and(
+                vm_string(&arguments[0], "整64.与", span)?,
+                vm_string(&arguments[1], "整64.与", span)?,
+            )
+            .map(VmValue::String)
+            .map_err(|message| error(span, message)),
+            Std::Int64Or => crate::stdlib_v15::int64_or(
+                vm_string(&arguments[0], "整64.或", span)?,
+                vm_string(&arguments[1], "整64.或", span)?,
+            )
+            .map(VmValue::String)
+            .map_err(|message| error(span, message)),
+            Std::Int64Xor => crate::stdlib_v15::int64_xor(
+                vm_string(&arguments[0], "整64.异或", span)?,
+                vm_string(&arguments[1], "整64.异或", span)?,
+            )
+            .map(VmValue::String)
+            .map_err(|message| error(span, message)),
+            Std::Int64Shl => crate::stdlib_v15::int64_shl(
+                vm_string(&arguments[0], "整64.左移", span)?,
+                number(&arguments[1], span)?,
+            )
+            .map(VmValue::String)
+            .map_err(|message| error(span, message)),
+            Std::Int64Shr => crate::stdlib_v15::int64_shr(
+                vm_string(&arguments[0], "整64.右移", span)?,
+                number(&arguments[1], span)?,
+            )
+            .map(VmValue::String)
+            .map_err(|message| error(span, message)),
+            Std::TaskSleep => {
+                let millis = number(&arguments[0], span)?;
+                if !millis.is_finite() || !(0.0..=60_000.0).contains(&millis) {
+                    return Err(error(span, "“任务.休眠”毫秒数须在 0 至 60000 之间"));
+                }
+                if self.fiber_yield_allowed && millis > 0.0 {
+                    let deadline = std::time::Instant::now()
+                        + std::time::Duration::from_secs_f64(millis / 1000.0);
+                    return self.suspend_fiber(FiberSuspension::SleepUntil { deadline }, span);
+                }
+                if millis > 0.0 {
+                    std::thread::sleep(std::time::Duration::from_secs_f64(millis / 1000.0));
+                }
+                Ok(VmValue::Nil)
+            }
+            Std::TaskYield => {
+                if self.fiber_yield_allowed {
+                    return self.suspend_fiber(FiberSuspension::YieldOnce, span);
+                }
+                Ok(VmValue::Nil)
+            }
+            Std::TaskState => match &arguments[0] {
+                VmValue::Task(task) => {
+                    let label = match &task.borrow().state {
+                        VmTaskState::Pending { .. } => "待行",
+                        VmTaskState::Running => "运行中",
+                        VmTaskState::Completed(_) => "已成",
+                        VmTaskState::Failed(_) => "已败",
+                        VmTaskState::Cancelled => "已取消",
+                    };
+                    Ok(VmValue::String(label.into()))
+                }
+                value => Err(error(
+                    span,
+                    format!("“任务.状态”须收任务，不可收{}", value.type_name()),
+                )),
+            },
+            Std::TaskCancel => match &arguments[0] {
+                VmValue::Task(task) => {
+                    let mut state = task.borrow_mut();
+                    if matches!(state.state, VmTaskState::Pending { .. }) {
+                        state.state = VmTaskState::Cancelled;
+                        Ok(VmValue::Bool(true))
+                    } else {
+                        Ok(VmValue::Bool(false))
+                    }
+                }
+                value => Err(error(
+                    span,
+                    format!("“任务.取消”须收任务，不可收{}", value.type_name()),
+                )),
+            },
+            Std::TaskIsDone => match &arguments[0] {
+                VmValue::Task(task) => Ok(VmValue::Bool(matches!(
+                    task.borrow().state,
+                    VmTaskState::Completed(_) | VmTaskState::Failed(_) | VmTaskState::Cancelled
+                ))),
+                value => Err(error(
+                    span,
+                    format!("“任务.是否完成”须收任务，不可收{}", value.type_name()),
+                )),
+            },
+            Std::TaskIsCancelled => match &arguments[0] {
+                VmValue::Task(task) => Ok(VmValue::Bool(matches!(
+                    task.borrow().state,
+                    VmTaskState::Cancelled
+                ))),
+                value => Err(error(
+                    span,
+                    format!("“任务.是否取消”须收任务，不可收{}", value.type_name()),
+                )),
+            },
+            Std::TaskRace => self.race_tasks(&arguments[0], span),
         }
     }
 
@@ -7025,6 +8109,7 @@ impl Vm {
                 ("余弦", 1, NativeKind::Standard(StandardNative::Cos)),
                 ("最小", 2, NativeKind::Standard(StandardNative::Min)),
                 ("最大", 2, NativeKind::Standard(StandardNative::Max)),
+                ("取模", 2, NativeKind::Standard(StandardNative::MathRem)),
             ],
             "文字" => &[
                 ("修剪", 1, NativeKind::Standard(StandardNative::Trim)),
@@ -7140,6 +8225,41 @@ impl Vm {
                     1,
                     NativeKind::Standard(StandardNative::CreateDirectory),
                 ),
+                (
+                    "创建单目录",
+                    1,
+                    NativeKind::Standard(StandardNative::FileCreateDirExclusive),
+                ),
+                (
+                    "打开",
+                    2,
+                    NativeKind::Standard(StandardNative::FileStreamOpen),
+                ),
+                (
+                    "流读",
+                    2,
+                    NativeKind::Standard(StandardNative::FileStreamRead),
+                ),
+                (
+                    "流写",
+                    2,
+                    NativeKind::Standard(StandardNative::FileStreamWrite),
+                ),
+                (
+                    "流定位",
+                    3,
+                    NativeKind::Standard(StandardNative::FileStreamSeek),
+                ),
+                (
+                    "流刷新",
+                    1,
+                    NativeKind::Standard(StandardNative::FileStreamFlush),
+                ),
+                (
+                    "流关闭",
+                    1,
+                    NativeKind::Standard(StandardNative::FileStreamClose),
+                ),
                 ("删除", 2, NativeKind::Standard(StandardNative::RemovePath)),
                 (
                     "快照",
@@ -7185,6 +8305,11 @@ impl Vm {
                     6,
                     NativeKind::Standard(StandardNative::HttpBytesRequest),
                 ),
+                (
+                    "下载到文件",
+                    6,
+                    NativeKind::Standard(StandardNative::HttpDownloadToFile),
+                ),
             ],
             "套接字" => &[
                 (
@@ -7196,6 +8321,11 @@ impl Vm {
                     "TCP监听",
                     1,
                     NativeKind::Standard(StandardNative::SocketTcpListen),
+                ),
+                (
+                    "TLS监听",
+                    3,
+                    NativeKind::Standard(StandardNative::SocketTlsListen),
                 ),
                 (
                     "接受",
@@ -7645,6 +8775,61 @@ impl Vm {
                     1,
                     NativeKind::Standard(StandardNative::ParseHttpDate),
                 ),
+            ],
+            "位运算" => &[
+                ("按位与", 2, NativeKind::Standard(StandardNative::BitAnd)),
+                ("按位或", 2, NativeKind::Standard(StandardNative::BitOr)),
+                ("按位异或", 2, NativeKind::Standard(StandardNative::BitXor)),
+                ("按位非", 1, NativeKind::Standard(StandardNative::BitNot)),
+                ("左移", 2, NativeKind::Standard(StandardNative::BitShl)),
+                ("右移", 2, NativeKind::Standard(StandardNative::BitShr)),
+                (
+                    "无符号右移",
+                    2,
+                    NativeKind::Standard(StandardNative::BitUshr),
+                ),
+                ("循环左移", 2, NativeKind::Standard(StandardNative::BitRotl)),
+                ("循环右移", 2, NativeKind::Standard(StandardNative::BitRotr)),
+            ],
+            "整64" => &[
+                ("解析", 1, NativeKind::Standard(StandardNative::Int64Parse)),
+                (
+                    "从数",
+                    1,
+                    NativeKind::Standard(StandardNative::Int64FromNumber),
+                ),
+                ("相加", 2, NativeKind::Standard(StandardNative::Int64Add)),
+                ("相减", 2, NativeKind::Standard(StandardNative::Int64Sub)),
+                ("相乘", 2, NativeKind::Standard(StandardNative::Int64Mul)),
+                ("相除", 2, NativeKind::Standard(StandardNative::Int64Div)),
+                ("取模", 2, NativeKind::Standard(StandardNative::Int64Rem)),
+                ("比较", 2, NativeKind::Standard(StandardNative::Int64Cmp)),
+                ("按位与", 2, NativeKind::Standard(StandardNative::Int64And)),
+                ("按位或", 2, NativeKind::Standard(StandardNative::Int64Or)),
+                (
+                    "按位异或",
+                    2,
+                    NativeKind::Standard(StandardNative::Int64Xor),
+                ),
+                ("左移", 2, NativeKind::Standard(StandardNative::Int64Shl)),
+                ("右移", 2, NativeKind::Standard(StandardNative::Int64Shr)),
+            ],
+            "任务" => &[
+                ("休眠", 1, NativeKind::Standard(StandardNative::TaskSleep)),
+                ("让出", 0, NativeKind::Standard(StandardNative::TaskYield)),
+                ("状态", 1, NativeKind::Standard(StandardNative::TaskState)),
+                ("取消", 1, NativeKind::Standard(StandardNative::TaskCancel)),
+                (
+                    "是否完成",
+                    1,
+                    NativeKind::Standard(StandardNative::TaskIsDone),
+                ),
+                (
+                    "是否取消",
+                    1,
+                    NativeKind::Standard(StandardNative::TaskIsCancelled),
+                ),
+                ("竞候", 1, NativeKind::Standard(StandardNative::TaskRace)),
             ],
             _ => return Err(error(span, format!("VM 未有标准模块“{name}”"))),
         };

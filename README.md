@@ -4,7 +4,7 @@
 [![Release](https://img.shields.io/github/v/release/YanXuLang/yanxu?include_prereleases)](https://github.com/YanXuLang/yanxu/releases)
 [![License](https://img.shields.io/badge/license-MIT-c43b2f)](LICENSE)
 
-言序是一门面向现代软件工程的中文编程语言。它使用中文关键字、标识符与诊断信息，同时提供静态检查、模块与包、结构化错误、字节码虚拟机、自包含应用和可嵌入运行时。1.4.0 在严格保持 1.x 向后兼容的前提下，将 CLI、测试运行器、DAP 调试器与 REPL 全面收敛至字节码 VM 默认执行，实现全容器循环引用 GC 与安全点自动回收、零拷贝 O(1) 字符串索引与切片、紧凑二进制 YXB 打包、`compile --target` 跨平台分发、保留注释与优先级感知的格式化器、`package protocol --stdin`、补齐类型检查健全性与 CLI/OS/文件系统/归档/正则标准库原语，并全面增强 LSP 监听失效与 REPL 交互体验。
+言序是一门面向现代软件工程的中文编程语言。它使用中文关键字、标识符与诊断信息，同时提供静态检查、模块与包、结构化错误、字节码虚拟机、自包含应用和可嵌入运行时。1.5.0 在严格保持 1.x 向后兼容的前提下，补齐真正的并发与生产级基础设施：字节码 VM 引入零忙等协作纤程调度与 OS 后台并发 I/O（支撑 `并候` 与 `标准:任务.竞候` 真正并行）、原生 TLS 1.3 服务端监听（`标准:套接字.TLS监听`）与 OS 级就绪轮询、流式文件与大文件流式 HTTP 下载、安全原生扩展 SDK `yanxu-native-sdk` 与完整 WASM/WASI JSON 桥接，并新增 `标准:位运算`、`标准:整64`、`标准:任务` 与长链式表达式解析，全面支撑 `yanbao 1.0` 正式稳定版与真实工程开发。
 
 - [官方网站](https://yanxu.dev/)
 - [语言文档](https://docs.yanxu.dev/)
