@@ -103,10 +103,7 @@ impl Parser {
             self.advance();
         }
         while !self.check(&TokenKind::Eof) {
-            if matches!(
-                self.previous().kind,
-                TokenKind::Semicolon | TokenKind::End
-            ) {
+            if matches!(self.previous().kind, TokenKind::Semicolon | TokenKind::End) {
                 return;
             }
             if matches!(

@@ -72,9 +72,7 @@ fn serve_io<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> io::Result<()
             "workspace/didChangeWatchedFiles" => {
                 let mut invalidate_all = false;
                 let mut touched_uris = Vec::new();
-                if let Some(changes) = message
-                    .pointer("/params/changes")
-                    .and_then(Value::as_array)
+                if let Some(changes) = message.pointer("/params/changes").and_then(Value::as_array)
                 {
                     for change in changes {
                         if let Some(uri) = change.get("uri").and_then(Value::as_str) {
@@ -3209,7 +3207,11 @@ fn apply_content_changes(initial: &str, changes: &[Value]) -> String {
     text
 }
 
-fn utf16_position_to_byte_offset(source: &str, target_line: usize, target_utf16_col: usize) -> usize {
+fn utf16_position_to_byte_offset(
+    source: &str,
+    target_line: usize,
+    target_utf16_col: usize,
+) -> usize {
     let mut offset = 0usize;
     for (line, segment) in source.split_inclusive('\n').enumerate() {
         if line == target_line {
@@ -3337,7 +3339,10 @@ fn encode_semantic_tokens(source: &str, uri: &str, index: Option<&SemanticIndex>
                 if symbol.kind == SymbolKind::Constant {
                     modifiers |= 2; // readonly
                 }
-                symbol_at.insert((occurrence.span.line, occurrence.span.column), (token_type, modifiers));
+                symbol_at.insert(
+                    (occurrence.span.line, occurrence.span.column),
+                    (token_type, modifiers),
+                );
             }
         }
     }

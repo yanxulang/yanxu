@@ -129,7 +129,10 @@ fn lsp_supports_incremental_sync_watched_files_code_actions_and_semantic_tokens(
 
     let responses = parse_framed(&output.stdout);
     let init = responses.iter().find(|m| m["id"] == 1).unwrap();
-    assert_eq!(init["result"]["capabilities"]["textDocumentSync"]["change"], 2);
+    assert_eq!(
+        init["result"]["capabilities"]["textDocumentSync"]["change"],
+        2
+    );
     assert_eq!(init["result"]["capabilities"]["codeActionProvider"], true);
     assert_eq!(
         init["result"]["capabilities"]["semanticTokensProvider"]["full"],
@@ -239,9 +242,7 @@ fn dap_supports_expression_evaluation_container_expansion_streaming_stdout_and_a
     let first_stdout_idx = events
         .iter()
         .position(|m| {
-            m["type"] == "event"
-                && m["event"] == "output"
-                && m["body"]["output"] == "第一行\n"
+            m["type"] == "event" && m["event"] == "output" && m["body"]["output"] == "第一行\n"
         })
         .expect("missing streamed stdout");
     let stopped_idx = events
@@ -273,10 +274,9 @@ fn dap_supports_expression_evaluation_container_expansion_streaming_stdout_and_a
     let var_list = vars_resp["body"]["variables"].as_array().unwrap();
     let mut ref_by_name = std::collections::HashMap::new();
     for item in var_list {
-        if let (Some(name), Some(vref)) = (
-            item["name"].as_str(),
-            item["variablesReference"].as_u64(),
-        ) {
+        if let (Some(name), Some(vref)) =
+            (item["name"].as_str(), item["variablesReference"].as_u64())
+        {
             ref_by_name.insert(name.to_owned(), vref);
         }
     }
@@ -296,15 +296,25 @@ fn dap_supports_expression_evaluation_container_expansion_streaming_stdout_and_a
                 .iter()
         })
         .collect();
-    assert!(expanded_all.iter().any(|v| v["name"] == "横" && v["value"] == "3"));
-    assert!(expanded_all.iter().any(|v| v["name"] == "[0]" && v["value"] == "10"));
-    assert!(expanded_all.iter().any(|v| v["name"] == "甲" && v["value"] == "7"));
+    assert!(
+        expanded_all
+            .iter()
+            .any(|v| v["name"] == "横" && v["value"] == "3")
+    );
+    assert!(
+        expanded_all
+            .iter()
+            .any(|v| v["name"] == "[0]" && v["value"] == "10")
+    );
+    assert!(
+        expanded_all
+            .iter()
+            .any(|v| v["name"] == "甲" && v["value"] == "7")
+    );
 
     // Args passed via launch.arguments.args must reach 标准:环境.参数()
     assert!(events.iter().any(|m| {
-        m["type"] == "event"
-            && m["event"] == "output"
-            && m["body"]["output"] == "2\n"
+        m["type"] == "event" && m["event"] == "output" && m["body"]["output"] == "2\n"
     }));
 
     fs::remove_dir_all(root).ok();
@@ -389,8 +399,12 @@ fn function_level_vm_test_runner_and_assert_throws_work() {
 
 #[test]
 fn repl_handles_protocol_multiline_and_updated_builtins() {
-    assert!(yanxu::repl::needs_more_input("协 可序列化 则\n    法 编码（）：文；"));
-    assert!(!yanxu::repl::needs_more_input("协 可序列化 则\n    法 编码（）：文；\n终"));
+    assert!(yanxu::repl::needs_more_input(
+        "协 可序列化 则\n    法 编码（）：文；"
+    ));
+    assert!(!yanxu::repl::needs_more_input(
+        "协 可序列化 则\n    法 编码（）：文；\n终"
+    ));
     let comps = yanxu::repl::completions("按", &[]);
     assert!(comps.iter().any(|c| c == "按排序"), "{comps:?}");
 }

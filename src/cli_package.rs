@@ -101,10 +101,7 @@ fn module_manifest_error(error: yanxu::package::ManifestError) -> String {
     }
 }
 
-pub(crate) fn run_file_vm(
-    vm: &mut Vm,
-    path: impl AsRef<Path>,
-) -> Result<ExitCode, String> {
+pub(crate) fn run_file_vm(vm: &mut Vm, path: impl AsRef<Path>) -> Result<ExitCode, String> {
     let requested = path.as_ref();
     let requested_absolute = if requested.is_absolute() {
         requested.to_path_buf()
@@ -347,7 +344,10 @@ fn resolve_standalone_runtime(
     if let Some(dir) = env::var_os("YANXU_RUNTIME_DIR").filter(|value| !value.is_empty()) {
         let base = PathBuf::from(dir);
         searched.push(base.join(target).join(&runtime_name));
-        searched.push(base.join(format!("yanxu-runtime-{target}{}", target_exe_suffix(target))));
+        searched.push(base.join(format!(
+            "yanxu-runtime-{target}{}",
+            target_exe_suffix(target)
+        )));
     }
     if let Ok(current) = env::current_exe()
         && let Some(parent) = current.parent()
@@ -447,14 +447,12 @@ pub(crate) fn compile_command(arguments: &[String]) -> ExitCode {
     if runtime.is_some() && !bundle && !standalone {
         return fail("--runtime 只可与 --standalone 或 --bundle 一同使用");
     }
-    let archive = match yanxu::application::compile_application_for_target(
-        input,
-        profile,
-        target.as_deref(),
-    ) {
-        Ok(archive) => archive,
-        Err(error) => return fail(error.to_string()),
-    };
+    let archive =
+        match yanxu::application::compile_application_for_target(input, profile, target.as_deref())
+        {
+            Ok(archive) => archive,
+            Err(error) => return fail(error.to_string()),
+        };
     let output = match output {
         Some(output) => output,
         None if bundle => match yanxu::gui_bundle::default_output(&archive) {

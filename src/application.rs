@@ -1882,7 +1882,8 @@ fn macho64_has_code_signature(bytes: &[u8]) -> bool {
             break;
         }
         let cmd = u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
-        let cmdsize = u32::from_le_bytes(bytes[offset + 4..offset + 8].try_into().unwrap()) as usize;
+        let cmdsize =
+            u32::from_le_bytes(bytes[offset + 4..offset + 8].try_into().unwrap()) as usize;
         if cmd == 0x1d {
             return true;
         }
@@ -1895,7 +1896,10 @@ fn macho64_has_code_signature(bytes: &[u8]) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-fn ensure_macos_base_runtime_signed(bytes: Vec<u8>, temp_dir: &Path) -> Result<Vec<u8>, ApplicationError> {
+fn ensure_macos_base_runtime_signed(
+    bytes: Vec<u8>,
+    temp_dir: &Path,
+) -> Result<Vec<u8>, ApplicationError> {
     if !bytes.starts_with(&[0xcf, 0xfa, 0xed, 0xfe]) || macho64_has_code_signature(&bytes) {
         return Ok(bytes);
     }
@@ -1903,10 +1907,7 @@ fn ensure_macos_base_runtime_signed(bytes: Vec<u8>, temp_dir: &Path) -> Result<V
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let sign_path = temp_dir.join(format!(
-        ".yanxu-sign-{}-{nonce}",
-        std::process::id()
-    ));
+    let sign_path = temp_dir.join(format!(".yanxu-sign-{}-{nonce}", std::process::id()));
     fs::write(&sign_path, &bytes).map_err(io_error)?;
     let status = std::process::Command::new("codesign")
         .args(["-s", "-", "--force"])
@@ -1957,10 +1958,7 @@ pub fn write_standalone(
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("yanxu-standalone");
-    let temp_output = parent.join(format!(
-        ".{file_name}.tmp-{}-{nonce}",
-        std::process::id()
-    ));
+    let temp_output = parent.join(format!(".{file_name}.tmp-{}-{nonce}", std::process::id()));
     fs::write(&temp_output, bytes).map_err(io_error)?;
     #[cfg(unix)]
     {

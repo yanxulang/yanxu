@@ -2654,11 +2654,7 @@ impl Vm {
     }
 
     #[cold]
-    fn vm_rich_debug_snapshot(
-        &self,
-        current_span: &Span,
-        active_env: &EnvRef,
-    ) -> VmDebugSnapshot {
+    fn vm_rich_debug_snapshot(&self, current_span: &Span, active_env: &EnvRef) -> VmDebugSnapshot {
         let total = self.frames.len();
         let frames = self
             .frames
@@ -2834,9 +2830,7 @@ impl Vm {
                 );
             }
         }
-        eval_vm
-            .execute(&chunk)
-            .map_err(|error| error.message)
+        eval_vm.execute(&chunk).map_err(|error| error.message)
     }
 
     pub(crate) fn format_debug_value(value: &VmValue) -> String {

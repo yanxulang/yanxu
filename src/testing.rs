@@ -205,7 +205,11 @@ pub fn run_with_options(
                 let Some(path) = path else {
                     break;
                 };
-                let _ = sender.send(run_file_cases_with_timeout(path, timeout, filter.as_deref()));
+                let _ = sender.send(run_file_cases_with_timeout(
+                    path,
+                    timeout,
+                    filter.as_deref(),
+                ));
             }
         }));
     }
@@ -299,7 +303,8 @@ fn run_file_cases_with_timeout(
         .map_err(|error| format!("不能读取“{}”：{error}", canonical.display()))?;
     let expected = expectations(&source);
     let expected_failure = expected_failure(&source);
-    if expected.is_empty() && expected_failure.is_none()
+    if expected.is_empty()
+        && expected_failure.is_none()
         && let Ok(statements) = crate::parse_named(&source, canonical.display().to_string())
     {
         let functions = discover_test_functions(&statements);
@@ -365,9 +370,9 @@ fn run_function_case_with_timeout(
         let execution = match crate::parse_named(&combined, canonical.display().to_string()) {
             Ok(statements) => match bytecode::compile(&statements) {
                 Ok(chunk) => {
-                    let remaining = timeout
-                        .checked_sub(started.elapsed())
-                        .ok_or_else(|| "EXECUTION_TIMEOUT：读取和解析已耗尽测试时间预算".to_string())?;
+                    let remaining = timeout.checked_sub(started.elapsed()).ok_or_else(|| {
+                        "EXECUTION_TIMEOUT：读取和解析已耗尽测试时间预算".to_string()
+                    })?;
                     if remaining.is_zero() {
                         return Err("EXECUTION_TIMEOUT：读取和解析已耗尽测试时间预算".into());
                     }
@@ -384,7 +389,11 @@ fn run_function_case_with_timeout(
             Err(error) => Err(error.to_string()),
         };
         let (passed, status, detail) = match execution {
-            Ok(_) => (true, TestStatus::Passed, format!("测试函数 {func_name} 通过")),
+            Ok(_) => (
+                true,
+                TestStatus::Passed,
+                format!("测试函数 {func_name} 通过"),
+            ),
             Err(error) => (false, TestStatus::Failed, error),
         };
         Ok(TestCaseResult {
@@ -460,7 +469,15 @@ fn run_loaded_case_with_timeout(
     let path = canonical.clone();
     let started = Instant::now();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run_case(canonical, opened_roots, source, expected, expected_failure, started, timeout)
+        run_case(
+            canonical,
+            opened_roots,
+            source,
+            expected,
+            expected_failure,
+            started,
+            timeout,
+        )
     }))
     .unwrap_or_else(|_| {
         Ok(TestCaseResult {

@@ -567,7 +567,9 @@ impl<R: BufRead + 'static, W: Write + 'static> Protocol<R, W> {
                         }),
                     );
                 }
-                let scope_vars = selected_frame.map(|frame| frame.variables.as_slice()).unwrap_or(&[]);
+                let scope_vars = selected_frame
+                    .map(|frame| frame.variables.as_slice())
+                    .unwrap_or(&[]);
                 match Vm::evaluate_debug_expression(scope_vars, expression) {
                     Ok(value) => {
                         let var_ref = self.register_expandable(&value);

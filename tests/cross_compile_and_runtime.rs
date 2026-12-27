@@ -90,7 +90,9 @@ fn cross_compile_yxb_and_standalone_validate_target_and_discover_cached_runtime(
     );
     let win_exe = out_dir.join("跨端示例.exe");
     assert!(win_exe.is_file(), "expected {}", win_exe.display());
-    let embedded_win = yanxu::application::read_embedded(&win_exe).unwrap().unwrap();
+    let embedded_win = yanxu::application::read_embedded(&win_exe)
+        .unwrap()
+        .unwrap();
     assert_eq!(embedded_win.target, "x86_64-pc-windows-msvc");
 
     // 3. 架构不匹配的运行时必须被拒绝（用 ARM64 PE 假装 x86_64）
@@ -119,9 +121,7 @@ fn cross_compile_yxb_and_standalone_validate_target_and_discover_cached_runtime(
 
     // 4. 自动发现 YANXU_RUNTIME_DIR/<target>/yanxu-runtime 缓存并交叉打包 macOS arm64
     let cache_dir = root.join("runtime-cache");
-    let mac_runtime = cache_dir
-        .join("aarch64-apple-darwin")
-        .join("yanxu-runtime");
+    let mac_runtime = cache_dir.join("aarch64-apple-darwin").join("yanxu-runtime");
     fs::create_dir_all(mac_runtime.parent().unwrap()).unwrap();
     fs::write(&mac_runtime, minimal_macho64_binary(0x0100_000c)).unwrap();
     let mac_out = root.join("cross-mac-arm64");
@@ -138,7 +138,9 @@ fn cross_compile_yxb_and_standalone_validate_target_and_discover_cached_runtime(
         "{}",
         String::from_utf8_lossy(&compile_mac.stderr)
     );
-    let embedded_mac = yanxu::application::read_embedded(&mac_out).unwrap().unwrap();
+    let embedded_mac = yanxu::application::read_embedded(&mac_out)
+        .unwrap()
+        .unwrap();
     assert_eq!(embedded_mac.target, "aarch64-apple-darwin");
 
     // 5. 二次覆盖写入同一输出路径（原子新 inode 重命名）保持合法，且拒绝二次嵌套打包已有 YXB 载荷的制品
@@ -155,7 +157,11 @@ fn cross_compile_yxb_and_standalone_validate_target_and_discover_cached_runtime(
         "{}",
         String::from_utf8_lossy(&compile_mac_again.stderr)
     );
-    assert!(yanxu::application::read_embedded(&mac_out).unwrap().is_some());
+    assert!(
+        yanxu::application::read_embedded(&mac_out)
+            .unwrap()
+            .is_some()
+    );
 
     let double_embed = yanxu::application::write_standalone(&mac_out, &archive, root.join("dup"));
     assert!(double_embed.is_err());
@@ -172,7 +178,12 @@ fn cross_compile_yxb_and_standalone_validate_target_and_discover_cached_runtime(
         .env("HOME", root.join("empty-home"))
         .args(["compile"])
         .arg(&pkg)
-        .args(["--standalone", "--target", "aarch64-unknown-linux-gnu", "-o"])
+        .args([
+            "--standalone",
+            "--target",
+            "aarch64-unknown-linux-gnu",
+            "-o",
+        ])
         .arg(root.join("missing"))
         .output()
         .unwrap();
