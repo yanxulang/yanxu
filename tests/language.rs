@@ -272,8 +272,10 @@ fn tree_interpreter_executes_cross_module_oop_and_facades() {
         言 根 是 基础.可描述；
         言 根 是 界面.控件.按钮；
         言 包装后 是 基础.视图；
-        言 根.点击数；
-        言 根.所属视图 是 基础.视图；
+        若 （根 是 界面.控件.按钮） 则
+            言 根.点击数；
+            言 根.所属视图 是 基础.视图；
+        终
         言 基础.视图.种类（）；
     "#;
     let root = multi_file_project(
