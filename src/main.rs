@@ -587,12 +587,14 @@ fn migration_command(arguments: &[String]) -> ExitCode {
     let mut path = None;
     let mut mode = MigrationMode::Diff;
     let mut json = false;
+    let mut compat_15 = false;
     for argument in arguments {
         match argument.as_str() {
             "--检查" | "--check" => mode = MigrationMode::Check,
             "--差异" | "--diff" => mode = MigrationMode::Diff,
             "--写" | "--write" => mode = MigrationMode::Write,
             "--json" => json = true,
+            "--兼容1.5" | "--compat-15" => compat_15 = true,
             argument if argument.starts_with('-') => {
                 return fail(format!("不识迁移选项“{argument}”"));
             }
@@ -636,6 +638,7 @@ fn migration_command(arguments: &[String]) -> ExitCode {
     let mut total_auto_fixes = 0usize;
     let mut total_advisories = 0usize;
     let mut files_changed = 0usize;
+    let options = yanxu::migration::MigrateOptions { compat_15 };
 
     for file_path in &files {
         let display_path = if files.len() == 1 && !target.is_dir() {
@@ -647,7 +650,7 @@ fn migration_command(arguments: &[String]) -> ExitCode {
             Ok(source) => source,
             Err(error) => return fail(error),
         };
-        let plan = yanxu::migration::migrate_v2(&source);
+        let plan = yanxu::migration::migrate_v2_with_options(&source, options);
         let auto_count = plan.items.iter().filter(|i| i.auto_fixable).count();
         let adv_count = plan.items.len() - auto_count;
         total_auto_fixes += auto_count;
@@ -1172,7 +1175,7 @@ fn help() {
   yanxu 试 [目录] [--筛 词] [--并发 N] [--超时 ms] [--json]
                          以字节码 VM 运行 .yx 规格测试
   yanxu 兼容 [目录] [--json]  验证兼容语料与字节码序列化回环一致性
-  yanxu 迁移 [--检查|--差异|--写] [--json] <文卷或目录>
+  yanxu 迁移 [--检查|--差异|--写] [--兼容1.5] [--json] <文卷或目录>
                          检查或自动迁移 1.x 源码至言序 2.0（同 `迁` / `migrate`）
   yanxu 版本 --json       显示版本、构建、格式、ABI 与权限能力
   yanxu 标准库 [--json]   显示版本化标准库 API 清单

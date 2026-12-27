@@ -482,6 +482,76 @@ fn yanxu_migrate_cli_handles_project_directory_diff_json_write_and_idempotency()
 }
 
 #[test]
+fn yanxu_migrate_compat_15_and_for_loop_nested_map_regression() {
+    let root = temp_dir("migrate-compat15");
+    let file = root.join("库.yx");
+    fs::write(
+        &file,
+        r#"定 数值：列 为 【1，2，3】；
+定 嵌套配置：典 为 {「类型」：「据」，「属性」：{「名」：{「类型」：「文」，「最短」：1}，「龄」：{「最小」：0}}}；
+令 动态表：典 为 {「状态」：200}；
+置 动态表【「消息」】 为 「正常」；
+逐 项：典 于 【{「键」：「甲」}】 则
+    言 项【「键」】；
+终
+若 动态表【「状态」】 等于 200 则
+    言 「成」；
+否则
+    若 动态表【「状态」】 等于 404 则
+        言 「无」；
+    终
+终
+"#,
+    )
+    .unwrap();
+
+    let write_out = Command::new(yanxu_bin())
+        .args(["迁移", "--兼容1.5", "--写", file.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        write_out.status.success(),
+        "migrate --兼容1.5 --写 failed: {}",
+        String::from_utf8_lossy(&write_out.stderr)
+    );
+    let content = fs::read_to_string(&file).unwrap();
+    assert!(
+        content.contains("定 数值：列<数> 为 【1，2，3】；"),
+        "{content}"
+    );
+    assert!(
+        content.contains("定 嵌套配置：典<文，任意> 为"),
+        "{content}"
+    );
+    assert!(content.contains("令 动态表：典<文，任意> 为"), "{content}");
+    assert!(content.contains("逐 项：典<文，任意> 于"), "{content}");
+    assert!(
+        !content.contains("否则若"),
+        "compat-15 must preserve 否则/若: {content}"
+    );
+
+    // Passes strict V2 typecheck and executes cleanly.
+    let check_cmd = Command::new(yanxu_bin())
+        .args(["查", file.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        check_cmd.status.success(),
+        "compat-15 migrated file failed yanxu 查:\n{}\n{}",
+        String::from_utf8_lossy(&check_cmd.stdout),
+        String::from_utf8_lossy(&check_cmd.stderr)
+    );
+    let run_cmd = Command::new(yanxu_bin())
+        .args([file.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(run_cmd.status.success());
+    assert_eq!(String::from_utf8_lossy(&run_cmd.stdout).trim(), "甲\n成");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn cross_module_readonly_list_summary_cache_v5_and_yxb_roundtrip() {
     let root = temp_dir("cross-readonly");
     let cache_dir = root.join("cache");
