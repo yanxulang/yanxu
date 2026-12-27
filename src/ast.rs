@@ -267,11 +267,17 @@ pub enum StmtKind {
         target: Expr,
         value: Expr,
     },
+    CompoundSet {
+        target: Expr,
+        operator: TokenKind,
+        value: Expr,
+    },
     Print(Expr),
     Expression(Expr),
     If {
         condition: Expr,
         then_branch: Vec<Stmt>,
+        else_if_branches: Vec<(Expr, Vec<Stmt>)>,
         else_branch: Vec<Stmt>,
     },
     While {
@@ -284,6 +290,8 @@ pub enum StmtKind {
         iterable: Expr,
         body: Vec<Stmt>,
     },
+    Break,
+    Continue,
     Function {
         name: String,
         params: Vec<Parameter>,
@@ -313,8 +321,9 @@ pub enum StmtKind {
     },
     Try {
         try_branch: Vec<Stmt>,
-        error_name: String,
+        error_name: Option<String>,
         catch_branch: Vec<Stmt>,
+        finally_branch: Option<Vec<Stmt>>,
     },
     Throw(Expr),
     Return(Option<Expr>),

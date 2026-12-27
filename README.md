@@ -4,7 +4,7 @@
 [![Release](https://img.shields.io/github/v/release/YanXuLang/yanxu?include_prereleases)](https://github.com/YanXuLang/yanxu/releases)
 [![License](https://img.shields.io/badge/license-MIT-c43b2f)](LICENSE)
 
-言序是一门面向现代软件工程的中文编程语言。它使用中文关键字、标识符与诊断信息，同时提供静态检查、模块与包、结构化错误、字节码虚拟机、自包含应用和可嵌入运行时。当前 `main` 分支已进入演进式 V2 周期 **`2.0.0-alpha.1`**（稳定生产版本请使用 `release/1.5-lts` / **`v1.5.0 LTS`**）：在保留 1.5.0 成熟的字节码 VM、协作纤程调度、原生 TLS 1.3、`yanxu-native-sdk` 与完整工具链的前提下，完成单 VM + 原生 ABI v2 收敛、AST `#[non_exhaustive]` 与一等 `ImportMembers` 节点、包核心模块化与精简独立运行时，为 V2 现代语法与类型系统奠基（详见 [`proposals/YXP-0001-evolutionary-v2.md`](proposals/YXP-0001-evolutionary-v2.md)）。
+言序是一门面向现代软件工程的中文编程语言。它使用中文关键字、标识符与诊断信息，同时提供静态检查、模块与包、结构化错误、字节码虚拟机、自包含应用和可嵌入运行时。当前 `main` 分支处于演进式 V2 周期 **`2.0.0-alpha.2`**（稳定生产版本请使用 `release/1.5-lts` / **`v1.5.0 LTS`**）：在 M7 单 VM 与原生 ABI v2 收敛基础上，完成 M8 D1 现代控制流（`跳出`、`继续`、`否则若`/`或若`、`试/救/终了`）、取模与位运算/移位及复合赋值操作符（`%`、`&`、`|`、`^`、`~`、`<<`、`>>`、`>>>`、`+=`..`>>>=`）、多进制与分隔符数值字面量、优先级爬坡解析器与嵌套泛型 `>>`/`>>>` 闭合（详见 [`proposals/YXP-0001-evolutionary-v2.md`](proposals/YXP-0001-evolutionary-v2.md) 与 [`proposals/YXP-0002-control-flow-and-operators.md`](proposals/YXP-0002-control-flow-and-operators.md)）。
 
 - [官方网站](https://yanxu.dev/)
 - [语言文档](https://docs.yanxu.dev/)

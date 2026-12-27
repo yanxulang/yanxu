@@ -16,9 +16,49 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
 const KEYWORDS: &[&str] = &[
-    "令", "定", "置", "为", "言", "若", "则", "否则", "终", "当", "逐", "于", "异", "候", "法",
-    "归", "类", "承", "父", "协", "纳", "域", "公", "私", "只", "静", "此", "引", "试", "救", "抛",
-    "真", "假", "空", "是", "且", "或", "非",
+    "令",
+    "定",
+    "置",
+    "为",
+    "言",
+    "若",
+    "则",
+    "否则若",
+    "或若",
+    "否则",
+    "终",
+    "当",
+    "逐",
+    "于",
+    "跳出",
+    "继续",
+    "异",
+    "候",
+    "法",
+    "归",
+    "类",
+    "承",
+    "父",
+    "协",
+    "纳",
+    "域",
+    "公",
+    "私",
+    "只",
+    "静",
+    "此",
+    "引",
+    "试",
+    "救",
+    "终了",
+    "抛",
+    "真",
+    "假",
+    "空",
+    "是",
+    "且",
+    "或",
+    "非",
 ];
 
 pub fn serve() -> io::Result<()> {
@@ -3412,6 +3452,25 @@ fn classify_semantic_token(
         | TokenKind::Minus
         | TokenKind::Star
         | TokenKind::Slash
+        | TokenKind::Percent
+        | TokenKind::Ampersand
+        | TokenKind::Pipe
+        | TokenKind::Caret
+        | TokenKind::Tilde
+        | TokenKind::LessLess
+        | TokenKind::GreaterGreater
+        | TokenKind::GreaterGreaterGreater
+        | TokenKind::PlusEqual
+        | TokenKind::MinusEqual
+        | TokenKind::StarEqual
+        | TokenKind::SlashEqual
+        | TokenKind::PercentEqual
+        | TokenKind::AmpersandEqual
+        | TokenKind::PipeEqual
+        | TokenKind::CaretEqual
+        | TokenKind::LessLessEqual
+        | TokenKind::GreaterGreaterEqual
+        | TokenKind::GreaterGreaterGreaterEqual
         | TokenKind::Bang
         | TokenKind::EqualEqual
         | TokenKind::BangEqual
@@ -3429,11 +3488,14 @@ fn classify_semantic_token(
         | TokenKind::Print
         | TokenKind::If
         | TokenKind::Then
+        | TokenKind::ElseIf
         | TokenKind::Else
         | TokenKind::End
         | TokenKind::While
         | TokenKind::For
         | TokenKind::In
+        | TokenKind::Break
+        | TokenKind::Continue
         | TokenKind::Async
         | TokenKind::Await
         | TokenKind::Function
@@ -3453,6 +3515,7 @@ fn classify_semantic_token(
         | TokenKind::As
         | TokenKind::Try
         | TokenKind::Catch
+        | TokenKind::Finally
         | TokenKind::Throw
         | TokenKind::True
         | TokenKind::False

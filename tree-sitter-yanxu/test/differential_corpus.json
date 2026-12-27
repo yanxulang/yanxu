@@ -23,6 +23,10 @@
     {
       "name": "comments_and_ascii_quotes",
       "source": "# 井号注释\n// 双斜杠注释\n定 路径：文 为 \"a/b.yx\"；\n定 值：理 为 非 假 或 真；\n"
+    },
+    {
+      "name": "v2_m8_d1_modern_control_flow_bitwise_and_literals",
+      "source": "定 矩阵：列<列<数>> 为 【【0xff，0b1010_0101】，【0o755，1_000_000】】；\n定 极小：数 为 1.5e-3；\n令 累加：数 为 0；\n逐 行 于 矩阵 则\n    逐 项 于 行 则\n        若 项 % 2 等于 0 则\n            继续；\n        否则若 （项 & 0x0f） 不等于 0 则\n            累加 += （项 << 1） ^ ~0；\n        否则\n            跳出；\n        终\n    终\n终\n试 则\n    累加 %= 97；\n终了 则\n    言 累加；\n终\n"
     }
   ],
   "reject": [
@@ -53,6 +57,14 @@
     {
       "name": "stray_else_without_if",
       "source": "否则\n    言 1；\n终\n"
+    },
+    {
+      "name": "stray_else_if_without_if",
+      "source": "否则若 真 则\n    言 1；\n终\n"
+    },
+    {
+      "name": "try_without_catch_or_finally",
+      "source": "试 则\n    言 1；\n终\n"
     },
     {
       "name": "unclosed_string_literal",

@@ -453,6 +453,36 @@ impl<W: Write> BinWriter<W> {
             }
             Instruction::Throw => self.write_u8(45),
             Instruction::Halt => self.write_u8(46),
+            Instruction::Dup => self.write_u8(47),
+            Instruction::Dup2 => self.write_u8(48),
+            Instruction::Modulo => self.write_u8(49),
+            Instruction::BitNot => self.write_u8(50),
+            Instruction::BitAnd => self.write_u8(51),
+            Instruction::BitOr => self.write_u8(52),
+            Instruction::BitXor => self.write_u8(53),
+            Instruction::ShiftLeft => self.write_u8(54),
+            Instruction::ShiftRight => self.write_u8(55),
+            Instruction::UnsignedShiftRight => self.write_u8(56),
+            Instruction::FinallyBegin(target) => {
+                self.write_u8(57)?;
+                self.write_usize(*target)
+            }
+            Instruction::FinallyNormal => self.write_u8(58),
+            Instruction::FinallyEnd => self.write_u8(59),
+            Instruction::LoopExit {
+                target,
+                target_env_depth,
+                target_handler_depth,
+                target_finally_depth,
+                pop_stack,
+            } => {
+                self.write_u8(60)?;
+                self.write_usize(*target)?;
+                self.write_usize(*target_env_depth)?;
+                self.write_usize(*target_handler_depth)?;
+                self.write_usize(*target_finally_depth)?;
+                self.write_usize(*pop_stack)
+            }
         }
     }
 
@@ -1043,6 +1073,26 @@ impl<'a> BinReader<'a> {
             44 => Ok(Instruction::BindError(self.read_str()?)),
             45 => Ok(Instruction::Throw),
             46 => Ok(Instruction::Halt),
+            47 => Ok(Instruction::Dup),
+            48 => Ok(Instruction::Dup2),
+            49 => Ok(Instruction::Modulo),
+            50 => Ok(Instruction::BitNot),
+            51 => Ok(Instruction::BitAnd),
+            52 => Ok(Instruction::BitOr),
+            53 => Ok(Instruction::BitXor),
+            54 => Ok(Instruction::ShiftLeft),
+            55 => Ok(Instruction::ShiftRight),
+            56 => Ok(Instruction::UnsignedShiftRight),
+            57 => Ok(Instruction::FinallyBegin(self.read_usize(usize::MAX)?)),
+            58 => Ok(Instruction::FinallyNormal),
+            59 => Ok(Instruction::FinallyEnd),
+            60 => Ok(Instruction::LoopExit {
+                target: self.read_usize(usize::MAX)?,
+                target_env_depth: self.read_usize(usize::MAX)?,
+                target_handler_depth: self.read_usize(usize::MAX)?,
+                target_finally_depth: self.read_usize(usize::MAX)?,
+                pop_stack: self.read_usize(usize::MAX)?,
+            }),
             _ => Err(application_error("二进制归档字节码指令非法")),
         }
     }

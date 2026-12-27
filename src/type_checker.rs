@@ -1341,26 +1341,125 @@ impl Checker {
                     self.require(&expected, &actual, &value.span, "成员".into());
                 }
             }
+            StmtKind::CompoundSet {
+                target,
+                operator,
+                value,
+            } => {
+                let right_type = self.expression(value, scope);
+                let left_type = if let ExprKind::Variable(name) = &target.kind {
+                    match scope.get(name) {
+                        Some(item) if !item.mutable => {
+                            self.error(format!("“{name}”乃定值，不可改写"), target.span.clone());
+                            item.ty.clone()
+                        }
+                        Some(item) => item.ty.clone(),
+                        None => {
+                            self.error(format!("不可改写未定义之名“{name}”"), target.span.clone());
+                            TypeSet::any()
+                        }
+                    }
+                } else {
+                    if let ExprKind::Get { object, name } = &target.kind
+                        && let Some(member) = self.direct_member(object, name, scope)
+                        && member.readonly
+                        && self.current_class.as_ref() != Some(&member.owner)
+                    {
+                        self.error(format!("只读成员“{name}”不可改写"), target.span.clone());
+                    }
+                    self.expression(target, scope)
+                };
+                let result_type = match operator {
+                    TokenKind::Plus => {
+                        let valid = (left_type.contains("数") && right_type.contains("数"))
+                            || (left_type.contains("文") && right_type.contains("文"));
+                        if !valid {
+                            self.error(
+                                format!("不可以{} 与 {} 相加", left_type, right_type),
+                                statement.span.clone(),
+                            );
+                            TypeSet::any()
+                        } else {
+                            left_type.clone()
+                        }
+                    }
+                    TokenKind::Minus | TokenKind::Star | TokenKind::Slash | TokenKind::Percent => {
+                        let number = TypeSet::named("数");
+                        self.require(&number, &left_type, &target.span, "算术左值".into());
+                        self.require(&number, &right_type, &value.span, "算术右值".into());
+                        number
+                    }
+                    TokenKind::Ampersand
+                    | TokenKind::Pipe
+                    | TokenKind::Caret
+                    | TokenKind::LessLess
+                    | TokenKind::GreaterGreater
+                    | TokenKind::GreaterGreaterGreater => {
+                        let number = TypeSet::named("数");
+                        self.require(&number, &left_type, &target.span, "位运算左值".into());
+                        self.require(&number, &right_type, &value.span, "位运算右值".into());
+                        number
+                    }
+                    _ => TypeSet::any(),
+                };
+                if let ExprKind::Variable(name) = &target.kind {
+                    if let Some(item) = scope.get(name)
+                        && item.mutable
+                    {
+                        let expected = item.declared_ty.clone().unwrap_or_else(|| item.ty.clone());
+                        self.require(
+                            &expected,
+                            &result_type,
+                            &value.span,
+                            format!("变量“{name}”"),
+                        );
+                        if let Some(entry) = scope.get_mut(name) {
+                            entry.ty = expected;
+                            entry.function = entry.ty.function();
+                        }
+                        let prefix = format!("\0prop:{name}.");
+                        scope.retain(|key, _| !key.starts_with(&prefix));
+                    }
+                } else {
+                    if let Some(prop_key) = property_narrow_key(target) {
+                        let sub_prefix = format!("{prop_key}.");
+                        scope.retain(|key, _| key != &prop_key && !key.starts_with(&sub_prefix));
+                    }
+                    self.require(&left_type, &result_type, &value.span, "成员".into());
+                }
+            }
             StmtKind::Print(expr) | StmtKind::Expression(expr) | StmtKind::Throw(expr) => {
                 self.expression(expr, scope);
             }
             StmtKind::If {
                 condition,
                 then_branch,
+                else_if_branches,
                 else_branch,
             } => {
                 self.expression(condition, scope);
                 let mut then_scope = scope.clone();
-                let mut else_scope = scope.clone();
+                let mut running_else_scope = scope.clone();
                 self.narrow_condition(condition, &mut then_scope, true);
-                self.narrow_condition(condition, &mut else_scope, false);
+                self.narrow_condition(condition, &mut running_else_scope, false);
                 self.check_scope(then_branch, then_scope, expected_return);
-                self.check_scope(else_branch, else_scope, expected_return);
-                let then_exits = branch_always_exits(then_branch);
+                let mut all_preceding_exit = branch_always_exits(then_branch);
+                for (elif_condition, elif_body) in else_if_branches {
+                    self.expression(elif_condition, &running_else_scope);
+                    let mut branch_scope = running_else_scope.clone();
+                    self.narrow_condition(elif_condition, &mut branch_scope, true);
+                    self.narrow_condition(elif_condition, &mut running_else_scope, false);
+                    self.check_scope(elif_body, branch_scope, expected_return);
+                    all_preceding_exit &= branch_always_exits(elif_body);
+                }
+                self.check_scope(else_branch, running_else_scope, expected_return);
                 let else_exits = !else_branch.is_empty() && branch_always_exits(else_branch);
-                if then_exits && else_branch.is_empty() {
+                if all_preceding_exit && else_branch.is_empty() {
                     self.narrow_condition(condition, scope, false);
-                } else if else_exits && then_branch.is_empty() {
+                    for (elif_condition, _) in else_if_branches {
+                        self.narrow_condition(elif_condition, scope, false);
+                    }
+                } else if else_exits && then_branch.is_empty() && else_if_branches.is_empty() {
                     self.narrow_condition(condition, scope, true);
                 }
             }
@@ -1388,6 +1487,7 @@ impl Checker {
                 child.insert(name.clone(), binding(declared.unwrap_or(inferred), false));
                 self.check_scope(body, child, expected_return);
             }
+            StmtKind::Break | StmtKind::Continue => {}
             StmtKind::Function {
                 name,
                 params,
@@ -1462,11 +1562,17 @@ impl Checker {
                 try_branch,
                 error_name,
                 catch_branch,
+                finally_branch,
             } => {
                 self.check_scope(try_branch, scope.clone(), expected_return);
-                let mut child = scope.clone();
-                child.insert(error_name.clone(), binding(TypeSet::named("误"), false));
-                self.check_scope(catch_branch, child, expected_return);
+                if let Some(error_name) = error_name {
+                    let mut child = scope.clone();
+                    child.insert(error_name.clone(), binding(TypeSet::named("误"), false));
+                    self.check_scope(catch_branch, child, expected_return);
+                }
+                if let Some(finally_branch) = finally_branch {
+                    self.check_scope(finally_branch, scope.clone(), expected_return);
+                }
             }
             StmtKind::Return(value) => {
                 let actual = value
@@ -1569,6 +1675,14 @@ impl Checker {
                         "求负".into(),
                     );
                     TypeSet::named("数")
+                } else if matches!(operator, TokenKind::Tilde) {
+                    self.require(
+                        &TypeSet::named("数"),
+                        &right_type,
+                        &right.span,
+                        "按位取反".into(),
+                    );
+                    TypeSet::named("数")
                 } else {
                     TypeSet::named("理")
                 }
@@ -1604,10 +1718,21 @@ impl Checker {
                             left_type
                         }
                     }
-                    TokenKind::Minus | TokenKind::Star | TokenKind::Slash => {
+                    TokenKind::Minus | TokenKind::Star | TokenKind::Slash | TokenKind::Percent => {
                         let number = TypeSet::named("数");
                         self.require(&number, &left_type, &left.span, "算术左值".into());
                         self.require(&number, &right_type, &right.span, "算术右值".into());
+                        number
+                    }
+                    TokenKind::Ampersand
+                    | TokenKind::Pipe
+                    | TokenKind::Caret
+                    | TokenKind::LessLess
+                    | TokenKind::GreaterGreater
+                    | TokenKind::GreaterGreaterGreater => {
+                        let number = TypeSet::named("数");
+                        self.require(&number, &left_type, &left.span, "位运算左值".into());
+                        self.require(&number, &right_type, &right.span, "位运算右值".into());
                         number
                     }
                     TokenKind::Greater
@@ -3975,7 +4100,7 @@ fn binding(ty: TypeSet, mutable: bool) -> Binding {
 fn collect_implicit_this_fields(statements: &[Stmt], out: &mut Vec<String>) {
     for statement in statements {
         match &statement.kind {
-            StmtKind::Set { target, .. } => {
+            StmtKind::Set { target, .. } | StmtKind::CompoundSet { target, .. } => {
                 if let ExprKind::Get { object, name } = &target.kind
                     && matches!(object.kind, ExprKind::This)
                     && !out.contains(name)
@@ -3985,10 +4110,14 @@ fn collect_implicit_this_fields(statements: &[Stmt], out: &mut Vec<String>) {
             }
             StmtKind::If {
                 then_branch,
+                else_if_branches,
                 else_branch,
                 ..
             } => {
                 collect_implicit_this_fields(then_branch, out);
+                for (_, elif_body) in else_if_branches {
+                    collect_implicit_this_fields(elif_body, out);
+                }
                 collect_implicit_this_fields(else_branch, out);
             }
             StmtKind::While { body, .. }
@@ -3999,10 +4128,14 @@ fn collect_implicit_this_fields(statements: &[Stmt], out: &mut Vec<String>) {
             StmtKind::Try {
                 try_branch,
                 catch_branch,
+                finally_branch,
                 ..
             } => {
                 collect_implicit_this_fields(try_branch, out);
                 collect_implicit_this_fields(catch_branch, out);
+                if let Some(finally_branch) = finally_branch {
+                    collect_implicit_this_fields(finally_branch, out);
+                }
             }
             _ => {}
         }
@@ -4011,21 +4144,30 @@ fn collect_implicit_this_fields(statements: &[Stmt], out: &mut Vec<String>) {
 
 fn branch_always_exits(statements: &[Stmt]) -> bool {
     statements.iter().any(|statement| match &statement.kind {
-        StmtKind::Return(_) | StmtKind::Throw(_) => true,
+        StmtKind::Return(_) | StmtKind::Throw(_) | StmtKind::Break | StmtKind::Continue => true,
         StmtKind::If {
             then_branch,
+            else_if_branches,
             else_branch,
             ..
         } => {
             !else_branch.is_empty()
                 && branch_always_exits(then_branch)
+                && else_if_branches
+                    .iter()
+                    .all(|(_, elif_body)| branch_always_exits(elif_body))
                 && branch_always_exits(else_branch)
         }
         StmtKind::Try {
             try_branch,
+            error_name,
             catch_branch,
-            ..
-        } => branch_always_exits(try_branch) && branch_always_exits(catch_branch),
+            finally_branch,
+        } => {
+            finally_branch.as_deref().is_some_and(branch_always_exits)
+                || (branch_always_exits(try_branch)
+                    && (error_name.is_none() || branch_always_exits(catch_branch)))
+        }
         _ => false,
     })
 }

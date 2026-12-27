@@ -279,6 +279,15 @@ impl Default for PropIc {
 }
 
 #[derive(Clone, Copy)]
+pub(super) struct LoopExitSpec {
+    pub(super) target: usize,
+    pub(super) target_env_depth: usize,
+    pub(super) target_handler_depth: usize,
+    pub(super) target_finally_depth: usize,
+    pub(super) pop_stack: usize,
+}
+
+#[derive(Clone, Copy)]
 pub(super) enum ExecOp {
     Constant(u32),
     LoadLocal(u16),
@@ -301,13 +310,23 @@ pub(super) enum ExecOp {
     ExitScope,
     Nop,
     Pop,
+    Dup,
+    Dup2,
     Print,
     Negate,
     Not,
+    BitNot,
     Add,
     Subtract,
     Multiply,
     Divide,
+    Modulo,
+    BitAnd,
+    BitOr,
+    BitXor,
+    ShiftLeft,
+    ShiftRight,
+    UnsignedShiftRight,
     Equal,
     NotEqual,
     Greater,
@@ -346,6 +365,7 @@ pub(super) enum ExecOp {
     JumpIfFalse(u32),
     JumpIfTrue(u32),
     Jump(u32),
+    LoopExit(u32),
     MakeClosure(u32),
     Call(u32),
     Await,
@@ -360,6 +380,9 @@ pub(super) enum ExecOp {
     },
     TryBegin(u32),
     TryEnd,
+    FinallyBegin(u32),
+    FinallyNormal,
+    FinallyEnd,
     BindError(u32),
     BindErrorLocal(u16),
     Throw,
@@ -409,6 +432,7 @@ pub(super) struct ExecChunk {
     pub(super) constants: Vec<VmValue>,
     pub(super) names: Vec<Rc<str>>,
     pub(super) types: Vec<FastType>,
+    pub(super) loop_exits: Vec<LoopExitSpec>,
     pub(super) functions: Vec<Rc<ExecFunction>>,
     pub(super) classes: Vec<Rc<CompiledClassPrototype>>,
     pub(super) protocols: Vec<ProtocolPrototype>,
@@ -497,6 +521,7 @@ impl ExecChunk {
         let mut names = Vec::<Rc<str>>::new();
         let mut name_map = FastMap::<String, u32>::default();
         let mut types = Vec::<FastType>::new();
+        let mut loop_exits = Vec::<LoopExitSpec>::new();
         let mut env_ic_count = 0_u32;
         let mut prop_ic_count = 0_u32;
 
@@ -650,18 +675,20 @@ impl ExecChunk {
                             other,
                             &mut intern_name,
                             &mut push_type,
+                            &mut loop_exits,
                             &mut prop_ic_count,
                         ),
                     };
                     temp_ops.push(op);
                 }
                 if ok {
-                    fuse_fast_slot_ops(&mut temp_ops);
+                    fuse_fast_slot_ops(&mut temp_ops, &loop_exits);
                     ops = temp_ops;
                     uses_fast_slots = true;
                     has_this_slot = want_this;
                 } else {
                     local_meta.clear();
+                    loop_exits.clear();
                     env_ic_count = 0;
                     prop_ic_count = 0;
                 }
@@ -672,6 +699,7 @@ impl ExecChunk {
 
         if !uses_fast_slots {
             ops.clear();
+            loop_exits.clear();
             let mut push_type = |rt: Option<&RuntimeType>| -> u32 {
                 match rt {
                     Some(rt) => {
@@ -721,9 +749,13 @@ impl ExecChunk {
                             ExecOp::ExitScope
                         }
                     }
-                    other => {
-                        lower_common_op(other, &mut intern_name, &mut push_type, &mut prop_ic_count)
-                    }
+                    other => lower_common_op(
+                        other,
+                        &mut intern_name,
+                        &mut push_type,
+                        &mut loop_exits,
+                        &mut prop_ic_count,
+                    ),
                 };
                 ops.push(op);
             }
@@ -738,6 +770,7 @@ impl ExecChunk {
             constants,
             names,
             types,
+            loop_exits,
             functions,
             classes,
             protocols: chunk.protocols.clone(),
@@ -782,17 +815,28 @@ fn lower_common_op(
     instruction: &Instruction,
     intern_name: &mut impl FnMut(&str) -> u32,
     push_type: &mut impl FnMut(Option<&RuntimeType>) -> u32,
+    loop_exits: &mut Vec<LoopExitSpec>,
     prop_ic_count: &mut u32,
 ) -> ExecOp {
     match instruction {
         Instruction::Pop => ExecOp::Pop,
+        Instruction::Dup => ExecOp::Dup,
+        Instruction::Dup2 => ExecOp::Dup2,
         Instruction::Print => ExecOp::Print,
         Instruction::Negate => ExecOp::Negate,
         Instruction::Not => ExecOp::Not,
+        Instruction::BitNot => ExecOp::BitNot,
         Instruction::Add => ExecOp::Add,
         Instruction::Subtract => ExecOp::Subtract,
         Instruction::Multiply => ExecOp::Multiply,
         Instruction::Divide => ExecOp::Divide,
+        Instruction::Modulo => ExecOp::Modulo,
+        Instruction::BitAnd => ExecOp::BitAnd,
+        Instruction::BitOr => ExecOp::BitOr,
+        Instruction::BitXor => ExecOp::BitXor,
+        Instruction::ShiftLeft => ExecOp::ShiftLeft,
+        Instruction::ShiftRight => ExecOp::ShiftRight,
+        Instruction::UnsignedShiftRight => ExecOp::UnsignedShiftRight,
         Instruction::Equal => ExecOp::Equal,
         Instruction::NotEqual => ExecOp::NotEqual,
         Instruction::Greater => ExecOp::Greater,
@@ -822,6 +866,23 @@ fn lower_common_op(
         Instruction::JumpIfFalse(target) => ExecOp::JumpIfFalse(*target as u32),
         Instruction::JumpIfTrue(target) => ExecOp::JumpIfTrue(*target as u32),
         Instruction::Jump(target) => ExecOp::Jump(*target as u32),
+        Instruction::LoopExit {
+            target,
+            target_env_depth,
+            target_handler_depth,
+            target_finally_depth,
+            pop_stack,
+        } => {
+            let idx = loop_exits.len() as u32;
+            loop_exits.push(LoopExitSpec {
+                target: *target,
+                target_env_depth: *target_env_depth,
+                target_handler_depth: *target_handler_depth,
+                target_finally_depth: *target_finally_depth,
+                pop_stack: *pop_stack,
+            });
+            ExecOp::LoopExit(idx)
+        }
         Instruction::MakeClosure(index) => ExecOp::MakeClosure(*index as u32),
         Instruction::Call(count) => ExecOp::Call(*count as u32),
         Instruction::Await => ExecOp::Await,
@@ -836,6 +897,9 @@ fn lower_common_op(
         },
         Instruction::TryBegin(target) => ExecOp::TryBegin(*target as u32),
         Instruction::TryEnd => ExecOp::TryEnd,
+        Instruction::FinallyBegin(target) => ExecOp::FinallyBegin(*target as u32),
+        Instruction::FinallyNormal => ExecOp::FinallyNormal,
+        Instruction::FinallyEnd => ExecOp::FinallyEnd,
         Instruction::BindError(name) => ExecOp::BindError(intern_name(name)),
         Instruction::Throw => ExecOp::Throw,
         Instruction::Halt => ExecOp::Halt,
@@ -855,7 +919,7 @@ fn can_use_fast_slots(code: &[Instruction]) -> bool {
     let mut scope_paths: Vec<Vec<u32>> = Vec::with_capacity(len + 1);
     let mut active: Vec<u32> = vec![0];
     let mut next_scope_id = 1_u32;
-    let mut jumps: Vec<(usize, usize)> = Vec::new();
+    let mut jumps: Vec<(usize, usize, bool)> = Vec::new();
     let mut defines_at: Vec<(usize, Vec<u32>)> = Vec::new();
     let mut try_catch_outer: HashMap<usize, Vec<u32>> = HashMap::new();
 
@@ -872,7 +936,10 @@ fn can_use_fast_slots(code: &[Instruction]) -> bool {
             Instruction::MakeClosure(_)
             | Instruction::DefineClass(_)
             | Instruction::DefineProtocol(_)
-            | Instruction::Import { .. } => return false,
+            | Instruction::Import { .. }
+            | Instruction::FinallyBegin(_)
+            | Instruction::FinallyNormal
+            | Instruction::FinallyEnd => return false,
             Instruction::EnterScope => {
                 active.push(next_scope_id);
                 next_scope_id += 1;
@@ -903,7 +970,13 @@ fn can_use_fast_slots(code: &[Instruction]) -> bool {
                 if *target > len {
                     return false;
                 }
-                jumps.push((ip, *target));
+                jumps.push((ip, *target, false));
+            }
+            Instruction::LoopExit { target, .. } => {
+                if *target > len {
+                    return false;
+                }
+                jumps.push((ip, *target, true));
             }
             _ => {}
         }
@@ -913,17 +986,21 @@ fn can_use_fast_slots(code: &[Instruction]) -> bool {
         return false;
     }
 
-    for (src, dst) in jumps {
+    for (src, dst, is_loop_exit) in jumps {
         let src_path = &scope_paths[src];
         let dst_path = &scope_paths[dst];
-        if src_path != dst_path {
+        if is_loop_exit {
+            if !src_path.starts_with(dst_path) {
+                return false;
+            }
+        } else if src_path != dst_path {
             return false;
         }
         let lo = src.min(dst);
         let hi = src.max(dst);
-        // Reject if any jump skips over or loops back past a Define/BindError at the exact same scope path.
+        // Reject if any jump skips over or loops back past a Define/BindError at the destination scope path.
         for (def_ip, def_path) in &defines_at {
-            if *def_ip >= lo && *def_ip < hi && def_path == src_path {
+            if *def_ip >= lo && *def_ip < hi && def_path == dst_path {
                 return false;
             }
         }
@@ -933,7 +1010,7 @@ fn can_use_fast_slots(code: &[Instruction]) -> bool {
 
 /// Fuses common local-slot indexing and slicing sequences into zero-clone super-ops
 /// without shifting instruction offsets or invalidating any jump/handler targets.
-fn fuse_fast_slot_ops(ops: &mut [ExecOp]) {
+fn fuse_fast_slot_ops(ops: &mut [ExecOp], loop_exits: &[LoopExitSpec]) {
     let len = ops.len();
     let mut is_jump_target = vec![false; len + 1];
     for op in ops.iter() {
@@ -942,7 +1019,9 @@ fn fuse_fast_slot_ops(ops: &mut [ExecOp]) {
             | ExecOp::JumpIfFalse(target)
             | ExecOp::JumpIfTrue(target)
             | ExecOp::IteratorNext(target)
-            | ExecOp::TryBegin(target) => Some(target as usize),
+            | ExecOp::TryBegin(target)
+            | ExecOp::FinallyBegin(target) => Some(target as usize),
+            ExecOp::LoopExit(idx) => loop_exits.get(idx as usize).map(|spec| spec.target),
             _ => None,
         };
         if let Some(target) = target
@@ -998,6 +1077,14 @@ fn fuse_fast_slot_ops(ops: &mut [ExecOp]) {
 /// not crossed by jumps, so they can be lowered to `ExecOp::Nop` (preserving step counts).
 fn find_empty_scope_pairs(code: &[Instruction]) -> Vec<bool> {
     let len = code.len();
+    if code.iter().any(|op| {
+        matches!(
+            op,
+            Instruction::LoopExit { .. } | Instruction::FinallyBegin(_)
+        )
+    }) {
+        return vec![false; len];
+    }
     let mut nop = vec![false; len];
     let mut stack: Vec<(usize, bool)> = Vec::new();
     let mut pairs: Vec<(usize, usize, bool)> = Vec::new();
