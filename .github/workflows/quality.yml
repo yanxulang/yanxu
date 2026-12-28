@@ -249,13 +249,16 @@ jobs:
         with:
           ref: ${{ inputs.ref || github.sha }}
           fetch-depth: 0
+      - name: 绑定构建提交哈希
+        shell: bash
+        run: echo "YANXU_BUILD_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: 24
           cache: npm
           cache-dependency-path: tree-sitter-yanxu/package-lock.json
       - name: 构建命令行
-        run: YANXU_BUILD_SHA="$(git rev-parse HEAD)" cargo build --locked
+        run: cargo build --locked
       - name: 校验 SemVer 公开面
         env:
           YANXU_REQUIRE_SEMVER_BASELINE: "1"
@@ -298,7 +301,7 @@ jobs:
       - name: 验证共享包发布制品与核心 release 构建
         run: |
           cargo package -p yanxu-package --locked
-          YANXU_BUILD_SHA="$(git rev-parse HEAD)" cargo build -p yanxu --release --locked
+          cargo build -p yanxu --release --locked
       - name: 验证共享包构建元数据
         shell: bash
         env:
