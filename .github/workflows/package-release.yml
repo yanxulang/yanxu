@@ -342,8 +342,25 @@ jobs:
             "$prefix/Cargo.toml.orig" \
             "$prefix/LICENSE" \
             "$prefix/src/lib.rs" \
-            "$prefix/src/package/archive.rs" \
             "$prefix/src/package.rs" \
+            "$prefix/src/package/archive.rs" \
+            "$prefix/src/package/discovery.rs" \
+            "$prefix/src/package/git.rs" \
+            "$prefix/src/package/github_release.rs" \
+            "$prefix/src/package/manifest.rs" \
+            "$prefix/src/package/model.rs" \
+            "$prefix/src/package/pack.rs" \
+            "$prefix/src/package/registry.rs" \
+            "$prefix/src/package/resolver.rs" \
+            "$prefix/src/package/security.rs" \
+            "$prefix/src/package/snapshot.rs" \
+            "$prefix/src/package/tests.rs" \
+            "$prefix/src/package/tests/pack_snapshot.rs" \
+            "$prefix/src/package/tests/registry_vendor.rs" \
+            "$prefix/src/package/tests/resolution.rs" \
+            "$prefix/src/package/tests/security_git.rs" \
+            "$prefix/src/package/tests/unit_coverage.rs" \
+            "$prefix/src/package/vendor.rs" \
             "$prefix/src/path_policy.rs" \
             "$prefix/src/permissions.rs" \
             "$prefix/src/storage.rs" \
@@ -357,7 +374,7 @@ jobs:
           mkdir -p "$extracted"
           tar -xzf "dist/$crate" -C "$extracted"
           package_root="$extracted/$prefix"
-          test "$(find "$package_root" -type f | wc -l)" -eq 12
+          test "$(find "$package_root" -type f | wc -l)" -eq 29
           jq -e --arg commit "$COMMIT_SHA" \
             '.git.sha1 == $commit and (.git.dirty // false) == false
              and .path_in_vcs == "crates/yanxu-package"' \
@@ -525,8 +542,25 @@ jobs:
             "$prefix/Cargo.toml.orig" \
             "$prefix/LICENSE" \
             "$prefix/src/lib.rs" \
-            "$prefix/src/package/archive.rs" \
             "$prefix/src/package.rs" \
+            "$prefix/src/package/archive.rs" \
+            "$prefix/src/package/discovery.rs" \
+            "$prefix/src/package/git.rs" \
+            "$prefix/src/package/github_release.rs" \
+            "$prefix/src/package/manifest.rs" \
+            "$prefix/src/package/model.rs" \
+            "$prefix/src/package/pack.rs" \
+            "$prefix/src/package/registry.rs" \
+            "$prefix/src/package/resolver.rs" \
+            "$prefix/src/package/security.rs" \
+            "$prefix/src/package/snapshot.rs" \
+            "$prefix/src/package/tests.rs" \
+            "$prefix/src/package/tests/pack_snapshot.rs" \
+            "$prefix/src/package/tests/registry_vendor.rs" \
+            "$prefix/src/package/tests/resolution.rs" \
+            "$prefix/src/package/tests/security_git.rs" \
+            "$prefix/src/package/tests/unit_coverage.rs" \
+            "$prefix/src/package/vendor.rs" \
             "$prefix/src/path_policy.rs" \
             "$prefix/src/permissions.rs" \
             "$prefix/src/storage.rs" \
